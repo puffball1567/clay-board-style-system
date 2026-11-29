@@ -197,6 +197,22 @@ proc validRect(value: Rect): bool {.inline.} =
   value.x.finite and value.y.finite and value.w.finite and value.h.finite and
     value.w > 0 and value.h > 0
 
+proc validPlacement(request: GpuDirectCompositeRequest): bool =
+  request.destination.validRect and request.context.targetBounds.validRect and
+    request.opacity.finite and request.opacity >= 0 and request.opacity <= 1
+
+proc gpuDirectSourceInfo*(
+    host: GpuHost; request: GpuDirectCompositeRequest
+): Option[GpuPresentableResourceInfo] =
+  let frame = request.frame
+  try:
+    let info = host.gpuPresentableResourceInfo(frame.resource)
+    if info.kind == frame.resource.kind and info.width == frame.width and
+        info.height == frame.height and info.format == frame.format:
+      result = some(info)
+  except GpuHostError:
+    discard
+
 proc handlePresent(handle: GpuResourceHandle): bool {.inline.} =
   handle.resource.resourceIdValue() != 0
 
@@ -300,7 +316,7 @@ proc physicalBounds(
     target: Rect;
     scaleX, scaleY: float64;
     width, height: uint32
-): tuple[viewport: GpuViewport, empty: bool] =
+): GpuViewport =
   let left = floorToInt64Saturated(
     (float64(logical.x) - float64(target.x)) * scaleX
   )
@@ -320,15 +336,12 @@ proc physicalBounds(
   let clippedRight = clamp(right, 0'i64, int64(width))
   let clippedBottom = clamp(bottom, 0'i64, int64(height))
   if clippedRight <= clippedLeft or clippedBottom <= clippedTop:
-    return (GpuViewport(), true)
-  (
-    GpuViewport(
-      x: uint32(clippedLeft),
-      y: uint32(clippedTop),
-      width: uint32(clippedRight - clippedLeft),
-      height: uint32(clippedBottom - clippedTop)
-    ),
-    false
+    return GpuViewport()
+  GpuViewport(
+    x: uint32(clippedLeft),
+    y: uint32(clippedTop),
+    width: uint32(clippedRight - clippedLeft),
+    height: uint32(clippedBottom - clippedTop)
   )
 
 proc uvRect(
@@ -368,6 +381,34 @@ proc intersectPixels(bounds, clip: GpuViewport): GpuViewport =
   let bottom = min(bounds.y + bounds.height, clip.y + clip.height)
   if right > left and bottom > top:
     result = GpuViewport(x: left, y: top, width: right - left, height: bottom - top)
+
+proc clippedViewport(
+    request: GpuDirectCompositeRequest;
+    scaleX, scaleY: float64;
+    width, height: uint32
+): GpuViewport =
+  let context = request.context
+  var visible = request.destination.intersection(context.targetBounds)
+  if context.clipPixelBounds.isNone and context.clipBounds.isSome:
+    visible = visible.intersection(context.clipBounds.get)
+  if visible.isEmpty:
+    return GpuViewport()
+  result = physicalBounds(visible, context.targetBounds, scaleX, scaleY, width, height)
+  if context.clipPixelBounds.isSome:
+    result = result.intersectPixels(context.clipPixelBounds.get)
+
+proc isGpuDirectDrawFullyClipped*(
+    request: GpuDirectCompositeRequest; width, height: uint32
+): bool =
+  ## Preflight a capability-validated request before acquiring an external
+  ## target. Exact extents and a physical clip keep this in sync with drawing.
+  let context = request.context
+  if context.clipPixelBounds.isNone or context.targetPixelWidth != width or
+      context.targetPixelHeight != height or not request.validPlacement:
+    return false
+  let viewport = request.clippedViewport(width.float64 / context.targetBounds.w.float64,
+    height.float64 / context.targetBounds.h.float64, width, height)
+  viewport.width == 0 or viewport.height == 0
 
 proc clipMaskUniformValues(
     context: GpuDirectCompositeContext;
@@ -437,24 +478,15 @@ proc newGpuHostDirectCompositor*(
         return gdcsUnsupported
       if not host.hasActiveGpuFrame():
         return gdcsRetry
-      if not request.destination.validRect or
-          not request.context.targetBounds.validRect or
-          not request.opacity.finite or request.opacity < 0 or
-          request.opacity > 1:
+      if not request.validPlacement:
         return gdcsFailed
       if request.frame.alphaMode notin info.directPresentationAlphaModes:
         return gdcsUnsupported
 
-      var sourceInfo: GpuPresentableResourceInfo
-      try:
-        sourceInfo = host.gpuPresentableResourceInfo(request.frame.resource)
-      except GpuHostError:
+      let source = host.gpuDirectSourceInfo(request)
+      if source.isNone:
         return gdcsUnsupported
-      if sourceInfo.kind != request.frame.resource.kind or
-          sourceInfo.width != request.frame.width or
-          sourceInfo.height != request.frame.height or
-          sourceInfo.format != request.frame.format:
-        return gdcsUnsupported
+      let sourceInfo = source.get
 
       var passTarget: GpuResourceHandle
       var targetPixelWidth, targetPixelHeight: uint32
@@ -498,26 +530,9 @@ proc newGpuHostDirectCompositor*(
           not matchesPhysicalExtent(targetBounds.h, request.context.pixelScale, targetPixelHeight):
         return gdcsUnsupported
 
-      var visible = request.destination.intersection(targetBounds)
-      let pixelClip = request.context.clipPixelBounds
-      if pixelClip.isNone and request.context.clipBounds.isSome:
-        visible = visible.intersection(request.context.clipBounds.get)
-      if visible.isEmpty:
+      var viewport = request.clippedViewport(scaleX, scaleY, targetPixelWidth, targetPixelHeight)
+      if viewport.width == 0 or viewport.height == 0:
         return gdcsPresented
-      let bounds = physicalBounds(
-        visible,
-        targetBounds,
-        scaleX, scaleY,
-        targetPixelWidth,
-        targetPixelHeight
-      )
-      if bounds.empty:
-        return gdcsPresented
-      var viewport = bounds.viewport
-      if pixelClip.isSome:
-        viewport = viewport.intersectPixels(pixelClip.get)
-        if viewport.width == 0 or viewport.height == 0:
-          return gdcsPresented
       let sampled = viewport.sampledLogicalBounds(
         targetBounds, scaleX, scaleY
       )

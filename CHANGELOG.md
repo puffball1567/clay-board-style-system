@@ -9,6 +9,9 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Changed
 
+- SDL3 skips shared OpenGL context handoffs and bgfx frame submissions for
+  direct draws fully outside the output-pixel clip.
+
 - Expanded GPU Gaussian blur and drop-shadow radii from 4 to 16 pixels with
   normalized binomial weights and bounded sample counts.
 

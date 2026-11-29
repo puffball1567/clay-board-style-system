@@ -112,6 +112,9 @@ ARC and ORC.
 The mixed-layer fixture also compares direct bgfx pixels with SDL paint under
 a fractional rectangular clip. It checks both an isolated layer and the
 retained target at unit and unequal fractional output scales.
+Fully clipped and empty-clip draws leave the target pixels unchanged and
+submit no GPU frames. A fractional draw inside the physical clip still
+reaches the compositor.
 
 On 2026-11-29, the texture sharing and mixed-layer fixture passed on AMD
 Renoir with Mesa's RadeonSI EGL/OpenGL driver under ARC and ORC. The run also
