@@ -1002,11 +1002,11 @@ active host frame. It provides portable shader source, opacity/alpha uniforms,
 rectangular viewport/UV clipping, and a separate bounded antialiased pipeline
 for nested rounded clips without a CPU readback. A GPU-native renderer may also
 provide a live compositor-owned CBSS `RenderTarget` for direct offscreen
-composition; raw backend handles never enter the context. SDL texture-backed
-layers still fail closed because they are not same-host targets. Visible
-real-GPU conformance, SDL/GPU layer interop, and in-place restoration in a
-production GPU adapter remain release work. The host provides deterministic
-namespace restoration and failed-owner rollback.
+composition. On Linux EGL/OpenGL, the opt-in SDL layer compositor imports
+compatible SDL textures as typed targets in a shared context. Other SDL
+targets can use the readback fallback. The owned bgfx adapter recreates its
+runtime after a reported device loss before namespace restoration and
+failed-owner rollback. A borrowed runtime is recreated by its owner.
 
 Direct Surface negotiation exposes typed limitation reasons for unavailable
 hosts, unsupported presentation paths, formats, alpha modes, buffer counts,
@@ -1018,5 +1018,7 @@ The NOOP fixture validates that native resource calls coexist with host
 ownership and budget accounting. Because the NOOP renderer does not advertise
 portable blit or readback capabilities, public transfer calls fail closed
 there. Deterministic C fixtures advertise those capabilities and cover the
-complete typed copy/readback path under ARC and ORC; visible real-renderer
-qualification remains a GPU Canvas release gate.
+complete typed copy/readback path under ARC and ORC. Linux Mesa OpenGL CI
+and recorded AMD Renoir runs cover visible rendering. Recovery after an
+actual driver loss, sustained GPU-memory pressure, and additional drivers
+remain open in the [GPU surface test matrix](gpu-surface-test-matrix.md).

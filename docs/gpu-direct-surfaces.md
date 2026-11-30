@@ -1,7 +1,8 @@
 # GPU Display Surfaces
 
-Status: `Same-host direct draw path and asynchronous readback fallback implemented;
-visible real-GPU qualification pending`
+Status: `Same-host direct drawing, asynchronous readback, and hybrid display
+are implemented. Linux OpenGL pixel CI and AMD Renoir runs cover direct
+presentation and mixed SDL/bgfx layers. Broader qualification remains open.`
 
 The normal, failure, edge-case, and pending hardware coverage is tracked in
 [GPU Surface Quality Matrix](gpu-surface-test-matrix.md).
@@ -31,9 +32,10 @@ let view = ui.gpuDisplaySurface(display, viewportStyle)
 
 Set `config.fallback = gdsfRequireDirect` only when the application has selected
 a paint adapter that consumes `pcDrawGpuDirectSurface` from the same
-`GpuHost`. The standard bgfx same-host compositor supports its qualified
-final-window target. SDL texture-backed offscreen layers have a separate SDL
-texture and cannot pass it as a typed bgfx `RenderTarget`.
+`GpuHost`. The standard bgfx same-host compositor supports qualified
+final-window and typed offscreen targets. The opt-in
+[SDL OpenGL layer compositor](#sdl-opengl-layer-composition) imports a
+compatible SDL target as a typed bgfx `RenderTarget`.
 
 When a Canvas may be painted inside an SDL texture-backed transform, opacity,
 filter, or cached layer, set `config.fallback = gdsfRequireReadback` before
@@ -653,8 +655,10 @@ After a window resize or DPI change, a stale context returns `gdcsUnsupported`
 instead of drawing with the old coordinate mapping.
 When the renderer supplies both `targetPixelWidth` and `targetPixelHeight`,
 the compositor checks them against the live GPU target and derives each axis
-from that physical extent and the logical bounds. This handles pixel rounding
-at fractional display scales.
+from that physical extent and the logical bounds. SDL3 supplies
+`clipPixelBounds` for its active output-pixel scissor. The compositor crops
+the viewport to those pixels and derives the texture coordinates from the
+cropped viewport, including at fractional display scales.
 
 New integrations should wrap their callback with `newGpuDirectCompositor()` and
 declare `GpuDirectCompositeCapabilities`. Target kinds, rectangular clipping,
@@ -775,11 +779,12 @@ renderer.setGpuDirectCompositor(
   newSdl3BgfxOpenGlLayerCompositor(shared, host, material))
 ```
 
-Each direct command flushes earlier SDL paint, orders access with OpenGL
+Each visible direct command flushes earlier SDL paint, orders access with OpenGL
 fences, borrows the active RGBA32 texture for one bgfx draw, and retires the
 import before later SDL paint. Scoping the import to one command lets SDL
 reuse or destroy its texture as usual. The import adds a separate retirement
-frame per command. SDL continues to present the window. Direct commands
+frame per command. A fully clipped draw skips the context handoff and frame
+submission. SDL continues to present the window. Direct commands
 targeting the window itself and unsupported targets use the command's
 readback fallback when available.
 Reserve space in the compositor namespace for the largest imported RGBA32
@@ -920,14 +925,10 @@ RenderTarget attachment is invalid. Construction also rejects a mismatched GPU
 host API version, non-bgfx context, or nil submit callback. These checks prevent
 an ordinary UI node from becoming a general raw-handle escape hatch.
 
-These hooks are an adapter boundary, not a claim that SDL's high-level renderer can
-import an arbitrary bgfx texture. A direct adapter must still share the actual
-GPU device and presentation ordering. SDL textures used for transform, opacity,
-and cached layers are not bgfx render targets; the context exposes these cases
-so a compositor can fail closed rather than draw into the wrong target. Until
-visible pixel tests satisfy that contract, the default profile continues to
-make display surfaces select the readback path. Constructing the same-host
-compositor does not implicitly enable or broaden a backend profile.
+A direct adapter must share the GPU device and presentation ordering.
+The Linux EGL/OpenGL bridge supports shared RGBA32 SDL targets. The
+default bgfx profile selects the readback path. Each application opts into
+direct display by installing a compositor and declaring its qualified profile.
 
 For an SDL-created native window, use
 `bgfxPlatformDataFromSdl3Window()` before opening the bgfx host. This removes
@@ -946,7 +947,8 @@ The deterministic mock suite covers the host, cross-namespace presentation
 binding, clip/UV calculation, RenderTarget attachment resolution, and UI state
 machine under ARC and ORC. The standard shader pair is compiled with official
 bgfx `shaderc` and exercised by the Linux Mesa OpenGL pixel fixture, including
-offscreen direct composition and native-window resize. The test matrix also
-records a physical AMD OpenGL run. Mixed SDL/GPU layers and broader hardware
-coverage remain production qualification work. See the
+offscreen direct composition and native-window resize. A separate Linux
+fixture tests mixed SDL/bgfx layers. The test matrix records AMD Renoir runs
+for both paths and tracks the open broader hardware, device-loss, and
+sustained-load tests. See the
 [GPU surface test matrix](gpu-surface-test-matrix.md).
