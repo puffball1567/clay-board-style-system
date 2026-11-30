@@ -1,4 +1,5 @@
 ## Opt-in zero-copy composition into the active SDL OpenGL layer.
+import std/options
 import ../../paint/[gpu_direct_compositor, gpu_host_compositor]
 import ../../runtime/gpu_host
 import ./[sdl3_opengl_context, sdl3_opengl_target]
@@ -29,6 +30,10 @@ proc newSdl3BgfxOpenGlLayerCompositor*(
         return gdcsRetry
       try:
         let source = describeActiveSdl3OpenGlTarget(native)
+        if request.context.clipPixelBounds.isSome and
+            capabilities.supports(request.context) and capabilities.supports(request.frame) and
+            request.isGpuDirectDrawFullyClipped(source.descriptor.width, source.descriptor.height):
+          return if host.gpuDirectSourceInfo(request).isSome: gdcsPresented else: gdcsUnsupported
         context.withSdl3BgfxOpenGlContext:
           let target = context.importSdl3OpenGlTarget(host, material.namespace, source)
           try:

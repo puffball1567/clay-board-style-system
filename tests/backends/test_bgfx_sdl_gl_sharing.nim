@@ -219,6 +219,55 @@ proc verifyFractionalClip(renderer: var Sdl3Renderer; surface: GpuDirectSurface)
         "SDL and bgfx clip coverage differs at " & $dimensions &
           " (isolated layer: " & $isolated & ")"
 
+proc verifyClippedDraws(
+    renderer: var Sdl3Renderer;
+    shared: Sdl3BgfxOpenGlContext;
+    host: GpuHost;
+    surface: GpuDirectSurface
+) =
+  proc frameNumber(): uint64 =
+    shared.withSdl3BgfxOpenGlContext:
+      let probe = host.beginGpuFrame()
+      host.endGpuFrame(probe)
+      result = probe.number
+
+  let background = rgb(0, 0, 1)
+  let clip = rect(7.75, 5.25, 9, 7)
+  let hidden = [
+    pushLayer(rect(4, 4, 20, 20)),
+    fillRect(rect(4, 4, 20, 20), background),
+    pushClip(clip),
+    drawGpuDirectSurface(NodeId(10), surface, rect(16.25, 5, 8, 8)),
+    popClip(),
+    pushClip(rect(8, 5, 0, 7)),
+    drawGpuDirectSurface(NodeId(11), surface, rect(6, 4, 12, 10)),
+    popClip(),
+    popLayer()]
+  let before = frameNumber()
+  renderer.requestFrameCapture()
+  renderer.render(hidden, background)
+  let after = frameNumber()
+  doAssert after == before + 1, "fully clipped draws submitted " &
+    $(after - before - 1) & " GPU frames"
+  doAssert renderer.gpuDirectCompositionStats().presented == 2
+  let frame = renderer.capturedFrame().get
+  for channel, value in frame.pixels:
+    doAssert value == (if channel mod 3 == 2: 255'u8 else: 0'u8)
+
+  # SDL's physical clip includes x = 7 even though the logical clip starts
+  # at 7.75. A fractional draw in that pixel still reaches the compositor.
+  let edge = [
+    pushLayer(rect(4, 4, 20, 20)),
+    pushClip(clip),
+    drawGpuDirectSurface(NodeId(12), surface, rect(7.25, 4, 0.25, 18)),
+    popClip(),
+    popLayer()]
+  renderer.requestFrameCapture()
+  renderer.render(edge, background)
+  let edgeFrame = renderer.capturedFrame().get
+  doAssert edgeFrame.pixel(7, 6) == [255'u8, 0, 0]
+  doAssert edgeFrame.pixel(8, 6) == [0'u8, 0, 255]
+
 proc verifyMotionAndCompute(
     renderer: var Sdl3Renderer;
     shared: Sdl3BgfxOpenGlContext;
@@ -576,6 +625,7 @@ proc testRendererComposition() =
     doAssert host.gpuNamespaceUsage(composition).persistentBytes == usage.persistentBytes
 
   renderer.verifyFractionalClip(surface)
+  renderer.verifyClippedDraws(shared, host, surface)
 
   let filteredCommands = [
     pushClip(rect(5, 5, 20, 19)),
