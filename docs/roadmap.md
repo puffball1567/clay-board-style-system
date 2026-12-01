@@ -1038,10 +1038,10 @@ an enum-only API.
 
 ## GPU Canvas Capability
 
-Status: `Version 0.7.0 GPU foundation released on 2026-09-19. Optional 2D GPU
-Canvas, batched Motion Scene, GPU filter chains, and opt-in SDL layer composition
-and Style filters on Linux EGL/OpenGL are implemented. Additional UI effects and
-broader hardware qualification remain open.`
+Status: `Version 0.7.0 GPU foundation released on 2026-09-19. Current devel
+implements optional 2D GPU Canvas, batched Motion Scene, GPU filter chains,
+and opt-in SDL layer composition and Style filters on Linux EGL/OpenGL.
+Broader production qualification and further scene features remain open.`
 
 CBSS supports optional GPU-backed drawing inside the standard Canvas
 element. This is a capability for game scenes, charts, visualizations, image
@@ -1053,11 +1053,11 @@ canonical visual contract.
 
 | Area | Implemented | Remaining |
 | --- | --- | --- |
-| Canvas in ordinary UI | Bounded asynchronous readback, optional same-host direct presentation, opt-in zero-copy SDL EGL/OpenGL layer composition on Linux, and hybrid fallback | Mixed-layer coverage beyond the qualified OpenGL configuration |
+| Canvas in ordinary UI | Bounded asynchronous readback, optional same-host direct presentation, opt-in zero-copy SDL EGL/OpenGL layer composition on Linux, and hybrid fallback. Mixed drawing uses SDL's output-pixel clip and skips GPU handoff for fully clipped draws. | Mixed-layer coverage beyond the tested Linux X11/EGL/OpenGL configuration |
 | Filters | Ordered GPU filter chains for Canvas, Motion Scene, and explicit raster or GPU inputs. Style subtrees support RGB matrices, bounded Gaussian blur, and packaged fragment shaders with typed parameters, up to four additional textures, owned float animations, bounded effect outsets, and CPU fallback on Linux EGL/OpenGL. SDL reuses eligible source textures across uniform-only frames. | Broader hardware qualification |
-| Motion Scene | Batched 2D shapes, images and atlas sprites, timelines, direct and filtered display | General paths and text as scene objects and further scene composition capabilities |
+| Motion Scene | Batched 2D shapes including rings, sectors and simple concave polygons, images and atlas sprites, transform and visibility tracks, and direct and filtered display | General paths and text as scene objects and further scene composition capabilities |
 | SDL3 drawing | Output-pixel coverage for solid backgrounds, borders and outlines, and Canvas path fills and strokes. Rounded affine layers, texture sampling, gradient repeats, solid fills, borders, and paths have pixel regression coverage at unit, uneven fractional, and doubled scales. | Wider desktop GPU and driver coverage |
-| Qualification | Linux Mesa OpenGL pixel CI under ARC and ORC covers direct presentation, native-window resize, and a mixed SDL layer with Motion Scene and independent compute. Separate AMD Renoir OpenGL runs cover bgfx direct presentation, mixed SDL/bgfx layers, and SDL3 drawing. Mock and bgfx NOOP tests cover recovery behavior. | Additional GPU and driver coverage, physical device-loss recovery, and sustained GPU-memory pressure |
+| Qualification | Linux X11/Mesa OpenGL pixel CI under ARC and ORC covers direct presentation, native-window resize, bounded multi-producer load, GPU Canvas readback cancellation, and a mixed SDL layer with Motion Scene and independent compute. Separate AMD Renoir OpenGL runs cover direct presentation, mixed SDL/bgfx layers, and SDL3 drawing. Mock and bgfx NOOP tests cover recovery behavior. | More GPU/driver combinations, recovery from actual device loss, direct-frame cancellation and teardown under physical load, and sustained GPU-memory pressure testing |
 
 See the [GPU surface test matrix](gpu-surface-test-matrix.md) for the tested
 combinations and the remaining production qualification cases.
@@ -1197,10 +1197,9 @@ changes while the raster revision stays fixed.
 The filtered raster can also serve as a Style-owned Custom Paint underlay,
 overlay, or alpha mask without an extra UI node. Underlays and overlays use
 direct/readback/hybrid presentation; masks use completed raster pixels in a
-readback or hybrid path. Collection invalidates only material consumers. It is
-an explicit raster-content path. Full GPU
-filtering of ordinary Style
-subtrees remains dependent on a shared GPU offscreen composition target.
+readback or hybrid path. Collection invalidates only material consumers.
+Ordinary Style subtrees use a shared SDL offscreen target for RGB matrix,
+Gaussian blur, and packaged fragment filters on Linux EGL/OpenGL.
 
 Bounded static/dynamic instanced draws now carry 1–5 packed vec4 values per
 instance through the host and bgfx adapter, with typed vertex-shader inputs,
@@ -1230,11 +1229,11 @@ window. A versioned `GpuHost` supports either CBSS-owned resources or a
 compatible application-owned host borrowed under explicit lifetime rules;
 ownership is never inferred. Independent Nim GPU packages retain cross-frame
 resources through budgeted owner-specific namespaces and submit work through
-the shared frame scheduler rather than creating another swapchain or hidden
-queue policy. Release qualification includes a same-process real-GPU fixture
-combining CBSS Motion rendering and an independent compute package, including
-device loss, cancellation, teardown order, version mismatch, and GPU-memory
-limits.
+the shared frame scheduler. The mixed-layer fixture combines CBSS Motion
+rendering and independent compute in one process and verifies that the scene
+survives compute namespace teardown. Linux Mesa CI and AMD Renoir cover that
+fixture. Recovery from an actual device loss and sustained GPU-memory
+pressure remain production qualification work.
 
 The complete staged plan, including GPU Canvas composition, visualization APIs,
 application compute coexistence, game UI, external engine integration, and
@@ -1411,8 +1410,7 @@ Dependency order is deliberate:
    Nim packages rather than hard-coding an After Effects, chart, or game
    product into CBSS core.
 
-Implementation starts after declarative transitions, but these constraints
-apply immediately so transition work does not close the path:
+These constraints apply to the implemented CPU and bgfx Motion Scene paths.
 
 - UI transitions and Motion Scene tracks use one monotonic time model and
   compatible typed interpolation rules.
@@ -2348,9 +2346,9 @@ RasterSurface, direct/fallback display-surface, and typed shader-authoring
 baseline shipped in Version 0.7.0 on 2026-09-19. Remaining items continue in
 Version 0.7 patch releases.`
 
-Version 0.7 combines the CPU and GPU expression tracks so applications and
-component libraries receive one coherent visual release rather than separate
-backend-shaped feature sets. Its release gates are:
+Version 0.7 combines the CPU and GPU expression tracks. The original visual
+scope is listed below. [GPU Canvas Capability](#gpu-canvas-capability) tracks
+implemented GPU features and remaining production qualification.
 
 - complete CSS-inspired color authoring and defined interpolation behavior for
   gradients, transitions, Canvas, ICC-managed source colors, and GPU materials;

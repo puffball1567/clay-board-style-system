@@ -355,13 +355,11 @@ closure for the standard CPU/SDL 2D profile and the target's full profile.
 
 ## Phase 3: bgfx GPU Canvas Capability
 
-Status: `In progress; GpuHost ownership, budget accounting, mapped static and
-dynamic Texture with checked partial updates, Buffer, owned color RenderTarget,
-precompiled Shader, typed Uniform and
-Sampler resources, sampled-texture and compute storage-image bindings,
-dependency-safe Graphics and Compute Pipeline resources, bounded Draw/Dispatch
-submission, typed texture copy, asynchronous readback, and the optional bgfxim
-lifecycle adapter are implemented`
+Status: `The optional bgfx host and 2D GPU Canvas path are implemented.
+Direct and hybrid display, mixed SDL layers, and Style filters have Linux
+X11/EGL/OpenGL pixel coverage under ARC and ORC. Production qualification
+continues across additional drivers, physical device loss, and sustained
+GPU-memory pressure.`
 
 bgfx provides portable graphics and compute primitives across the GPU APIs
 selected for each target. CBSS exposes it as an optional capability of the
