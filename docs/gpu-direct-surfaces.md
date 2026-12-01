@@ -571,6 +571,10 @@ frames to the latest revision, retires older resources after active leases end,
 and invalidates only `ddPaint` for the attached UI node. This supports standard
 double and triple buffering without rebuilding layout or hit regions.
 
+Close hybrid displays between host frames after readbacks have drained and
+presentation leases have been released. A close request during an active
+frame returns `false` and leaves both paths available.
+
 ## Capability Contract
 
 `GpuBackendInfo` reports direct Texture, RenderTarget, and compute-output

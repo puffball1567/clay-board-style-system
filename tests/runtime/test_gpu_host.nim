@@ -7020,6 +7020,13 @@ suite "GPU display surface negotiation and UI":
     let image = render(gpuCommands, 2, 1, rgb(0, 0, 0))
     check image.pixels[0 .. 5] == @[255'u8, 0, 0, 0, 255, 0]
 
+    let closingFrame = host.beginGpuFrame()
+    check not display.closeGpuDisplaySurface()
+    check not display.directSurface().isClosed
+    check not display.readbackSurface().isClosed
+    check host.isGpuResourcePresentationRetained(source)
+    host.endGpuFrame(closingFrame)
+
     check display.closeGpuDisplaySurface()
     check host.releaseGpuResource(source)
     host.close()

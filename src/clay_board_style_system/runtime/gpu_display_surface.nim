@@ -298,6 +298,7 @@ proc collectGpuDisplayFrame*(surface: GpuDisplaySurface): bool {.discardable.} =
     directChanged or rasterChanged
 
 proc closeGpuDisplaySurface*(surface: GpuDisplaySurface): bool {.discardable.} =
+  ## Defer hybrid shutdown until both paths can close together.
   if surface.isNil or surface.closedValue:
     return false
   result =
@@ -307,7 +308,8 @@ proc closeGpuDisplaySurface*(surface: GpuDisplaySurface): bool {.discardable.} =
     of gdspReadback:
       surface.readbackValue.closeGpuCanvasSurface()
     of gdspHybrid:
-      if surface.readbackValue.pendingFrameCount() > 0:
+      if surface.host.hasActiveGpuFrame() or
+          surface.readbackValue.pendingFrameCount() > 0:
         false
       elif not surface.directValue.closeGpuDirectSurface():
         false
