@@ -21,6 +21,9 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Fixed
 
+- Hybrid GPU displays defer closing during an active host frame so both
+  display paths remain usable until the caller can retry.
+
 - Direct bgfx drawing into SDL3 layers uses SDL3's output-pixel clip, preserving
   the clip edge and texture sampling at fractional coordinates and scales.
 

@@ -320,14 +320,14 @@ proc verifyHybridDisplayPixels(host: GpuHost) =
   config.fallback = gdsfRequireHybrid
   let display = host.newGpuDisplaySurface(ns, config)
   doAssert display.path == gdspHybrid
+  let expectedRows = rgbaPixels(4, 2, proc(x, y: int): Pixel =
+    discard x
+    if y == 0: Pixel(red: 255, alpha: 255)
+    else: Pixel(blue: 255, alpha: 255))
   let rows = host.createGpuTexture(ns, GpuTextureDescriptor(
     width: 4, height: 2, format: gtfRgba8,
     usage: {gtuSampled, gtuBlitSource}, access: gtaStatic,
-    label: "hybrid-row-source"),
-    rgbaPixels(4, 2, proc(x, y: int): Pixel =
-      discard x
-      if y == 0: Pixel(red: 255, alpha: 255)
-      else: Pixel(blue: 255, alpha: 255)))
+    label: "hybrid-row-source"), expectedRows)
   let target = host.createGpuRenderTarget(ns, GpuRenderTargetDescriptor(
     width: 4, height: 2, format: gtfRgba8,
     usage: {gtuRenderTarget, gtuSampled, gtuBlitSource},
@@ -377,11 +377,29 @@ proc verifyHybridDisplayPixels(host: GpuHost) =
   var targetFrame = display.directSurface().acquireGpuDirectSurfaceFrame().get
   doAssert targetFrame.resource == target
   doAssert targetFrame.release()
+
+  # Once readbacks have drained, an active frame is the only reason closing
+  # would fail. Both display paths must still work after the attempt.
+  let next = host.beginGpuFrame()
+  try:
+    doAssert not display.closeGpuDisplaySurface()
+    doAssert display.directSurface().presentedRevision == 2
+    doAssert host.isGpuResourcePresentationRetained(target)
+    doAssert display.queueGpuDisplayFrame(rows, next)
+  finally:
+    host.endGpuFrame(next)
+  drain(3)
+  doAssert display.readbackSurface().rasterSurface.publish()
+  doAssert display.readbackSurface().rasterSurface.pixels == expectedRows
+  var reusedFrame = display.directSurface().acquireGpuDirectSurfaceFrame().get
+  doAssert reusedFrame.resource == rows
+  doAssert not display.closeGpuDisplaySurface()
+  doAssert reusedFrame.release()
   doAssert display.closeGpuDisplaySurface()
   doAssert host.releaseGpuResource(rows)
   doAssert host.releaseGpuResource(target)
   doAssert host.closeGpuNamespace(ns)
-  echo "Hybrid GPU display: Texture and RenderTarget direct/readback pixels passed"
+  echo "Hybrid GPU display: direct/readback pixels and rejected close recovery passed"
 
 proc verifyGpuColorMatrixPixels(host: GpuHost;
     shaderc, shaderIncludes, workDirectory: string) =
@@ -2605,6 +2623,7 @@ proc checkProducerPressure(
   var sources: array[2, Source]
   var resources: array[2, seq[GpuResourceHandle]]
   var current: array[2, int]
+  var queuedRevisions = [1'u64, 1'u64]
   var leases: array[2, GpuDirectSurfaceFrame]
   var expected: array[2, Pixel]
   let bounds = rect(0, 0, 4, 2)
@@ -2682,8 +2701,9 @@ proc checkProducerPressure(
 
       for producer in 0 .. 1:
         let surface = sources[producer].surface
+        queuedRevisions[producer] += uint64(bufferCount - 1)
         doAssert surface.collectGpuDirectSurfaceFrame()
-        doAssert surface.presentedRevision == uint64(1 + cycle * (bufferCount - 1))
+        doAssert surface.presentedRevision == queuedRevisions[producer]
         doAssert surface.pendingFrameCount == 0
         doAssert surface.retainedFrameCount == 2
         doAssert host.isGpuResourcePresentationRetained(leases[producer].resource)
@@ -2696,6 +2716,39 @@ proc checkProducerPressure(
         let usage = host.gpuNamespaceUsage(namespaces[producer])
         doAssert usage.resourceCount == uint32(bufferCount + 1)
         doAssert usage.persistentBytes == uint64((bufferCount + 1) * 4)
+
+      if cycle mod 8 == 0:
+        var cancelled: array[2, GpuResourceHandle]
+        let withdrawal = host.beginGpuFrame()
+        try:
+          for producer in 0 .. 1:
+            let surface = sources[producer].surface
+            let next = (current[producer] + 1) mod resources[producer].len
+            cancelled[producer] = resources[producer][next]
+            host.updateGpuTexture(cancelled[producer], solid(255, 0, 255))
+            doAssert surface.queueGpuDirectSurfaceFrame(cancelled[producer], withdrawal)
+          # The first producer withdraws its frame before the boundary. Its
+          # texture and queue slot must remain reserved until then.
+          let surface = sources[0].surface
+          doAssert surface.cancelGpuDirectSurfaceFrame(cancelled[0])
+          doAssert not surface.collectGpuDirectSurfaceFrame()
+          doAssert surface.pendingFrameCount == 1
+          doAssert host.isGpuResourcePresentationRetained(cancelled[0])
+          doAssert not surface.closeGpuDirectSurface()
+        finally:
+          host.endGpuFrame(withdrawal)
+
+        # The second producer can release its accepted frame immediately.
+        doAssert sources[1].surface.cancelGpuDirectSurfaceFrame(cancelled[1])
+        doAssert sources[1].surface.pendingFrameCount == 0
+        for producer in 0 .. 1:
+          let surface = sources[producer].surface
+          doAssert not surface.collectGpuDirectSurfaceFrame()
+          doAssert surface.presentedRevision == queuedRevisions[producer]
+          doAssert surface.pendingFrameCount == 0
+          doAssert surface.retainedFrameCount == 1
+          doAssert not host.isGpuResourcePresentationRetained(cancelled[producer])
+          inc queuedRevisions[producer]
 
       let compose = host.beginGpuFrame()
       for producer in 0 .. 1:
@@ -2725,6 +2778,8 @@ proc checkProducerPressure(
     for y in 0 .. 1:
       for x in 0 .. 3:
         pixels.requirePixel(x, y, expected[1], "surviving producer")
+    echo "GPU direct cancellation: pressure cycles and teardown passed with ",
+      bufferCount, " buffers"
   finally:
     for producer in 0 .. 1:
       discard leases[producer].release()
