@@ -21,6 +21,9 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Fixed
 
+- Hybrid GPU displays can close after device loss with uncollected frames
+  from the previous host generation.
+
 - Hybrid GPU displays defer closing during an active host frame so both
   display paths remain usable until the caller can retry.
 
