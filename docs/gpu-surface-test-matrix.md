@@ -45,7 +45,7 @@ jobs and must not be replaced by a mock-only success.
 | Motion Scene and independent compute | a premultiplied Motion Scene RenderTarget and a compute-written RGBA8 texture compose with SDL paint under one window owner | a compute view starts without the previous graphics view's clear or framebuffer | compute revisions leave the Motion Scene pixels intact; Motion Scene updates after the compute namespace closes; the SDL clip and overlay preserve paint order | Linux Mesa OpenGL pixel CI under ARC and ORC; AMD Renoir run on 2026-11-29 |
 | Partial texture upload pixels | tight and padded updates preserve row colors and untouched columns | malformed spans are rejected in the adapter contract matrix | unaligned 7-byte pitch; pitches 65534, 65535, 65536; a single row with UINT32_MAX stride | Linux Mesa OpenGL pixel CI under ARC and ORC |
 | Bounded producer pressure | 64 update/composition cycles each with double and triple buffering; two independent producer namespaces; buffer reuse across eight frames between readbacks | a saturated queue rejects the extra resource without retaining it; an outstanding lease prevents close | latest-ready coalescing, cancellation and retirement, fixed resource/byte accounting, every pixel at batch boundaries, surviving producer after peer teardown | Linux Mesa OpenGL pixel CI and AMD Renoir under ARC and ORC |
-| Hardware stress | sustained physical-device presentation | actual device loss, direct-frame cancellation, and teardown races under sustained load | GPU-memory pressure and additional drivers | Pending physical stress coverage |
+| Hardware stress | two producers cycle large sampled RenderTargets through double and triple buffering | namespace byte budget rejects an extra allocation; cancellation preserves the visible frame; closing one producer before output collection preserves the submitted pixels | 256 cycles each with 96 MiB and 128 MiB of producer allocations; remaining producer draws after peer teardown | Opt-in AMD Renoir RadeonSI OpenGL under ARC and ORC; wider driver coverage and device-wide memory exhaustion remain open |
 
 The primary executable matrix lives in
 `tests/runtime/test_gpu_host.nim`. The same test unit is included in ARC, ORC,
@@ -82,6 +82,9 @@ resource accounting, and surviving-source pixels after the other owner closes.
 At each batch boundary, the two producers cancel unpublished direct frames on
 opposite sides of the ordered GPU frame boundary. The fixture checks when the
 slots are released and samples the last published pixels after cancellation.
+The fixture fills each producer's byte budget, checks that another allocation
+is rejected, and closes one producer after submitting the last composite and
+before polling its pixels. The surviving producer then draws another frame.
 The hybrid fixture also retries close after an active frame, publishes another
 frame through both paths, and checks close again with a presentation lease.
 The same fixture covers direct, filtered, and readback Motion Scene output,
@@ -109,6 +112,15 @@ open.
 On 2026-12-03 AMD Renoir RadeonSI OpenGL passed the sampled Canvas target
 shutdown and readback ring reuse fixture under ARC and ORC. The same
 fixture passed on Mesa llvmpipe with Xvfb under both memory models.
+
+Set `CBSS_GPU_PIXEL_STRESS=1` when running `nimble testBgfxPixels` to add the
+large-RenderTarget pressure checks. Both producers clear and reuse 2048 × 2048
+RGBA8 RenderTargets for 256 cycles per buffering mode, with a spare target per
+producer for testing queue rejection. The combined producer allocations are
+96 MiB for double buffering and 128 MiB for triple buffering. The fixture
+collects a 4 × 2 composite every eight cycles. The default run uses the smaller
+texture workload. The large-RenderTarget checks passed on AMD Renoir RadeonSI
+OpenGL under ARC and ORC on 2026-12-03.
 
 The pixel fixtures run on Linux X11/OpenGL. The portable adapter jobs cover
 native-window mappings and backend contracts across Linux, Windows, and macOS.
@@ -257,7 +269,7 @@ values, and damage bounds under a transform and ancestor clip.
 The same-host draw path is implemented. The remaining production
 qualification focuses on more physical GPU drivers for direct presentation
 and mixed SDL/bgfx layers, device-loss recovery, and sustained presentation
-under GPU-memory pressure.
+as a device approaches its total GPU-memory limit.
 Qualified Linux GPU runs need to demonstrate all of the following:
 
 - one SDL window, one GPU device/queue, and one presentation owner;
