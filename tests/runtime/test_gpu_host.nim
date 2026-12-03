@@ -7069,6 +7069,47 @@ suite "GPU display surface negotiation and UI":
     check host.releaseGpuResource(source)
     host.close()
 
+  test "hybrid close discards pending work from a lost generation":
+    for restoreFirst in [false, true]:
+      let context = newContext()
+      context.enableDirectPresentation(maxBuffers = 2)
+      let host = openGpuHost(context.backend, ghoOwned)
+      defer: host.close()
+      let namespace = host.createGpuNamespace("hybrid-device-loss",
+        GpuResourceBudget(persistentBytes: 32, readbackBytesPerFrame: 8,
+          workUnitsPerFrame: 2, maxResources: 4))
+      var config = defaultGpuDisplaySurfaceConfig(2, 1)
+      config.bufferCount = 2
+      config.fallback = gdsfRequireHybrid
+      let display = host.newGpuDisplaySurface(namespace, config)
+      let direct = display.directSurface()
+      let canvas = display.readbackSurface()
+      let source = host.createGpuRenderTarget(namespace, renderTargetDescriptor(2, 1,
+        usage = {gtuRenderTarget, gtuSampled, gtuBlitSource}))
+      let frame = host.beginGpuFrame()
+      require display.queueGpuDisplayFrame(source, frame)
+      host.endGpuFrame(frame)
+      check canvas.pendingFrameCount == 1
+      check not display.closeGpuDisplaySurface()
+
+      require host.markGpuDeviceLost()
+      var replacement: GpuDisplaySurface
+      if restoreFirst:
+        host.restoreGpuHost()
+        replacement = host.newGpuDisplaySurface(namespace, config)
+      let usage = host.gpuNamespaceUsage(namespace)
+      check host.pendingGpuReadbackCount(namespace) == 0
+      check not host.isGpuResourceLive(source)
+      check display.closeGpuDisplaySurface()
+      check direct.isClosed and canvas.isClosed
+      check direct.retainedFrameCount == 0 and canvas.pendingFrameCount == 0
+      check host.gpuNamespaceUsage(namespace).resourceCount == usage.resourceCount
+      check host.gpuNamespaceUsage(namespace).persistentBytes == usage.persistentBytes
+      if restoreFirst:
+        check host.isGpuResourceLive(replacement.readbackSurface().renderTarget())
+        check replacement.closeGpuDisplaySurface()
+      check host.closeGpuNamespace(namespace)
+
   test "required direct mode and unsupported fallback formats fail closed":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)

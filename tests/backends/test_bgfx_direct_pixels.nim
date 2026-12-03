@@ -401,6 +401,51 @@ proc verifyHybridDisplayPixels(host: GpuHost) =
   doAssert host.closeGpuNamespace(ns)
   echo "Hybrid GPU display: direct/readback pixels and rejected close recovery passed"
 
+proc verifyHybridDisplayRecovery(host: GpuHost) =
+  let ns = host.createGpuNamespace("hybrid-display-recovery", budget())
+  var config = defaultGpuDisplaySurfaceConfig(2, 2)
+  config.bufferCount = 2
+  config.fallback = gdsfRequireHybrid
+  let display = host.newGpuDisplaySurface(ns, config)
+  let direct = display.directSurface()
+  let canvas = display.readbackSurface()
+  let source = host.createGpuRenderTarget(ns, GpuRenderTargetDescriptor(
+    width: 2, height: 2, format: gtfRgba8,
+    usage: {gtuRenderTarget, gtuSampled, gtuBlitSource}))
+
+  let frame = host.beginGpuFrame()
+  host.clearGpuGraphicsPass(ns, GpuGraphicsPassDescriptor(
+    viewport: GpuViewport(width: 2, height: 2), renderTarget: source,
+    clearColorEnabled: true, clearColor: GpuClearColor(red: 1, alpha: 1)))
+  doAssert display.queueGpuDisplayFrame(source, frame)
+  host.endGpuFrame(frame)
+  doAssert direct.collectGpuDirectSurfaceFrame()
+  var lease = direct.acquireGpuDirectSurfaceFrame().get
+
+  # Collect a later same-queue readback before marking loss. The display
+  # still holds an uncollected result, and the backend has finished writing it.
+  let settled = host.readPixels(ns, source, 2, 2)
+  settled.requirePixel(0, 0, Pixel(red: 255, alpha: 255), "pre-restore output")
+  doAssert canvas.pendingFrameCount == 1
+  doAssert not display.closeGpuDisplaySurface()
+  let generation = host.generation()
+  let viewport = host.config()
+  doAssert host.markGpuDeviceLost()
+  let report = host.restoreGpuHostWithReport()
+  doAssert report.previousGeneration == generation and report.generation == generation + 1
+  doAssert host.config().width == viewport.width and host.config().height == viewport.height
+  doAssert not host.isGpuResourceLive(source)
+  doAssert host.pendingGpuReadbackCount(ns) == 0
+  doAssert not direct.acquireGpuDirectSurfaceFrame().isSome
+  doAssert not lease.release()
+  doAssert display.closeGpuDisplaySurface(),
+    "an uncollected readback from the previous generation blocked hybrid close"
+  doAssert direct.isClosed and canvas.isClosed
+  doAssert host.gpuNamespaceUsage(ns).resourceCount == 0
+  doAssert host.closeGpuNamespace(ns)
+  host.verifyHybridDisplayPixels()
+  echo "GPU recovery: stale hybrid display closed and replacement pixels passed"
+
 proc verifyGpuColorMatrixPixels(host: GpuHost;
     shaderc, shaderIncludes, workDirectory: string) =
   let ns = host.createGpuNamespace("gpu-color-matrix-pixels", budget())
@@ -3523,6 +3568,7 @@ proc run() =
     )
     for bufferCount in [2, 3]:
       host.checkProducerPressure(compositor, compositorNamespace, bufferCount)
+    host.verifyHybridDisplayRecovery()
     echo "CBSS bgfx direct pixel conformance passed (", host.backendInfo.rendererName,
       ")"
   finally:
