@@ -308,11 +308,8 @@ proc closeGpuDisplaySurface*(surface: GpuDisplaySurface): bool {.discardable.} =
     of gdspReadback:
       surface.readbackValue.closeGpuCanvasSurface()
     of gdspHybrid:
-      # Both paths belong to the same host generation. Old readbacks cannot
-      # complete after the host invalidates that generation.
-      let waitingForReadback = not surface.directValue.isStale() and
-        surface.readbackValue.pendingFrameCount() > 0
-      if surface.host.hasActiveGpuFrame() or waitingForReadback:
+      if surface.host.hasActiveGpuFrame() or
+          not surface.readbackValue.canCloseGpuCanvasSurface():
         false
       elif not surface.directValue.closeGpuDirectSurface():
         false

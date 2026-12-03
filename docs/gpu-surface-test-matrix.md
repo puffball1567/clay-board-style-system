@@ -17,7 +17,7 @@ jobs and must not be replaced by a mock-only success.
 | Direct frame queueing | queue, complete, collect, acquire, release; cancel unpublished output before or after frame-boundary acceptance | duplicate resource, foreign namespace, wrong shape/format/usage/token; cancellation retains in-flight resources through their ordered frame boundary and never publishes them | queue saturation, cancelled-slot reuse, and preservation of the last visible pixels | Automated mock, Linux OpenGL pixel CI, and AMD Renoir under ARC/ORC |
 | Frame selection | ordered publication and latest-ready coalescing | incomplete frame cannot publish | thousands of monotonic revisions | Automated |
 | Lifetime | presented resources stay retained | write, destroy, namespace close, host close while retained | multiple leases and retirement after last release | Automated |
-| Shutdown | close an idle or completed surface | incomplete work and active leases block close; an active host frame blocks hybrid close | both hybrid paths keep working after a rejected close; completed direct frames can close without collection | Automated mock, Linux OpenGL pixel CI, and AMD Renoir under ARC/ORC |
+| Shutdown | close an idle or completed surface | incomplete work and active leases block close; an active host frame or a presentation-retained Canvas target defers Canvas and hybrid close | both hybrid paths stay open when close is deferred; the Canvas readback ring keeps its resources and can be reused; completed direct frames can close without collection | Automated mock and Linux OpenGL pixel CI under ARC/ORC; hardware runs described below |
 | Device loss | stale frames and resources invalidate, and old hybrid displays can close | stale generation cannot queue or acquire | an uncollected readback and an outstanding direct lease at marked loss; replacement pixels after runtime recreation | Automated mock, bgfx NOOP, Linux OpenGL pixel CI, and AMD Renoir under ARC/ORC |
 | Direct compositor | all compositor statuses propagate; SDL normal, text and layered paths invoke the bridge; standard same-host draw accepts retained Texture and RenderTarget sources across producer/compositor namespaces; bgfx resolves both to sampled textures; nested rounded clips use the masked pipeline; typed compositor-owned offscreen RenderTargets receive direct passes | callback exception releases lease; unretained source, duplicate stage, detached host, wrong provider, mismatched resource tag, invalid attachment, malformed masks, incomplete masked materials, foreign/stale offscreen targets, dimension mismatch, and source/target feedback fail closed | no active frame returns retry; rectangular clipping crops viewport and UV; exactly eight rounded masks are accepted and the ninth fails closed; nil compositor or submit, mismatched backend API; per-frame bounded status counters | Automated |
 | Native-window data | X11, Wayland, Win32 and Cocoa map to typed bgfx platform data | missing window or required display fails before bgfx initialization | display is optional only for Win32 and Cocoa; non-Wayland systems use the default bgfx handle type | Automated portable mapping on Linux, Windows and macOS; SDL3 acquisition compiled on configured Linux backend |
@@ -66,6 +66,8 @@ textures and RenderTarget output, logical target origins, two-times pixel
 scale, deterministic draw ordering, a direct window pass, and retained-source
 composition after a native-window resize. Padded partial uploads additionally
 check transferred row colors and untouched pixels through asynchronous readback.
+The GPU Canvas fixture checks that attempting close while a direct display
+retains the sampled Canvas target leaves its readback ring allocated and usable.
 GPU Canvas cancellation checks that an in-flight readback drains without
 publishing its pixels, blocks early close, and leaves its slot reusable for a
 later frame. A cancelled newer frame cannot replace an older completed frame.
@@ -103,6 +105,10 @@ marking loss, then closes the old display with the result still uncollected.
 A replacement hybrid display publishes new pixels on the recreated host.
 Recovery after a driver-reported loss with GPU work still in flight remains
 open.
+
+On 2026-12-03 AMD Renoir RadeonSI OpenGL passed the sampled Canvas target
+shutdown and readback ring reuse fixture under ARC and ORC. The same
+fixture passed on Mesa llvmpipe with Xvfb under both memory models.
 
 The pixel fixtures run on Linux X11/OpenGL. The portable adapter jobs cover
 native-window mappings and backend contracts across Linux, Windows, and macOS.

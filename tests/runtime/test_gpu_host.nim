@@ -6046,6 +6046,48 @@ suite "GPU canvas composition bridge":
       check host.gpuNamespaceUsage(namespace).resourceCount == 0
       host.close()
 
+  test "canvas close preserves the ring while its target is retained":
+    let context = newContext()
+    context.enableDirectPresentation()
+    let host = openGpuHost(context.backend, ghoOwned)
+    defer: host.close()
+    let namespace = host.createGpuNamespace("gpu-canvas-retained-target",
+      GpuResourceBudget(persistentBytes: 12, readbackBytesPerFrame: 4,
+        workUnitsPerFrame: 2, maxResources: 3))
+    var config = defaultGpuCanvasConfig(1, 1)
+    config.sampledTarget = true
+    config.readbackSlots = 2
+    let canvas = host.newGpuCanvasSurface(namespace, config)
+    let target = canvas.renderTarget()
+    let direct = host.newGpuDirectSurface(namespace,
+      defaultGpuDirectSurfaceConfig(1, 1))
+    let frame = host.beginGpuFrame()
+    require direct.queueGpuDirectSurfaceFrame(target, frame)
+    host.endGpuFrame(frame)
+    require direct.collectGpuDirectSurfaceFrame()
+    var lease = direct.acquireGpuDirectSurfaceFrame().get
+    defer:
+      discard lease.release()
+      discard direct.closeGpuDirectSurface()
+    require not canvas.closeGpuCanvasSurface()
+    check host.gpuNamespaceUsage(namespace).resourceCount == 3
+    check host.gpuNamespaceUsage(namespace).persistentBytes == 12
+    check context.resourceDestroys == 0
+
+    require lease.release()
+    require direct.closeGpuDirectSurface()
+    let readback = host.beginGpuFrame()
+    check not canvas.closeGpuCanvasSurface()
+    require canvas.queueGpuCanvasFrame()
+    host.endGpuFrame(readback)
+    context.readbackReady = true
+    check canvas.collectGpuCanvasFrame()
+    require canvas.closeGpuCanvasSurface()
+    check host.gpuNamespaceUsage(namespace).resourceCount == 0
+    check host.gpuNamespaceUsage(namespace).persistentBytes == 0
+    check context.resourceDestroys == 3
+    check host.closeGpuNamespace(namespace)
+
   test "pending frames retain resources and device loss makes the canvas stale":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -7026,6 +7068,15 @@ suite "GPU display surface negotiation and UI":
     check not display.readbackSurface().isClosed
     check host.isGpuResourcePresentationRetained(source)
     host.endGpuFrame(closingFrame)
+
+    let canvasTarget = display.readbackSurface().renderTarget()
+    host.retainGpuResourceForPresentation(canvasTarget)
+    check not display.closeGpuDisplaySurface()
+    check not display.directSurface().isClosed
+    check not display.readbackSurface().isClosed
+    check host.isGpuResourcePresentationRetained(source)
+    check host.gpuNamespaceUsage(namespace).resourceCount == 4
+    check host.releaseGpuResourceFromPresentation(canvasTarget)
 
     check display.closeGpuDisplaySurface()
     check host.releaseGpuResource(source)
