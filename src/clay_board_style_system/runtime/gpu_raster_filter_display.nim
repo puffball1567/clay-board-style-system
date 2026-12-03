@@ -223,11 +223,16 @@ proc queueUpdatedGpuRasterFrame*(
 proc closeGpuRasterFilterDisplay*(
     surface: GpuRasterFilterDisplay
 ): bool {.discardable.} =
+  ## Shared outputs must be released by other presenters before closing.
   if surface.isClosed:
     return false
   if surface.host.hasActiveGpuFrame():
     raise newException(GpuHostError,
       "GPU raster filter display cannot close during a frame")
+  let direct = surface.display.directSurface()
+  for output in surface.outputs:
+    if surface.host.isGpuResourcePresentationRetainedOutside(output, direct):
+      return false
   if not surface.display.isClosed and
       not surface.display.closeGpuDisplaySurface():
     return false

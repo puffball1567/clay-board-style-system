@@ -21,6 +21,10 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Fixed
 
+- GPU filter displays and direct Motion Scene renderers preserve their output
+  rings while another surface presents a shared frame. Direct Motion Scene
+  renderers also defer closing during an active host frame.
+
 - GPU Canvas and hybrid display shutdown preserve the readback ring while
   another surface retains the Canvas target for presentation.
 

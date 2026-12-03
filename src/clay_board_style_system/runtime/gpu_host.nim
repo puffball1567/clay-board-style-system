@@ -2405,13 +2405,21 @@ proc releaseGpuResourceFromPresentation*(
   host.namespaces[handle.namespace] = namespace
   true
 
+proc gpuResourcePresentationRetainCount*(
+    host: GpuHost;
+    handle: GpuResourceHandle
+): uint32 {.inline.} =
+  ## Count presentation retains for a live resource.
+  if not host.isGpuResourceLive(handle):
+    return 0
+  host.namespaces[handle.namespace].resources[handle.resource]
+    .presentationRetainCount
+
 proc isGpuResourcePresentationRetained*(
     host: GpuHost;
     handle: GpuResourceHandle
 ): bool =
-  host.isGpuResourceLive(handle) and
-    host.namespaces[handle.namespace].resources[handle.resource]
-      .presentationRetainCount != 0
+  host.gpuResourcePresentationRetainCount(handle) != 0
 
 proc requireGpuResourceWritable(host: GpuHost; handle: GpuResourceHandle) =
   if host.isGpuResourcePresentationRetained(handle):

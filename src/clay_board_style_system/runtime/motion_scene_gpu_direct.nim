@@ -151,9 +151,13 @@ proc collectFrame*(renderer: GpuMotionSceneDirect): bool {.discardable.} =
   renderer.surfaceValue.collectGpuDirectSurfaceFrame()
 
 proc close*(renderer: GpuMotionSceneDirect): bool {.discardable.} =
-  ## Pending frames and presentation leases must drain before targets are freed.
-  if renderer.isNil or renderer.closedValue:
+  ## Close between host frames after pending frames and presentations drain.
+  if renderer.isNil or renderer.closedValue or renderer.host.hasActiveGpuFrame():
     return false
+  for target in renderer.targets:
+    if renderer.host.isGpuResourcePresentationRetainedOutside(
+        target, renderer.surfaceValue):
+      return false
   if not renderer.surfaceValue.isClosed and
       not renderer.surfaceValue.closeGpuDirectSurface():
     return false
