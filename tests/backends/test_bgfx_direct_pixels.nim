@@ -249,7 +249,17 @@ proc verifyCanvasReadbackCancellation(host: GpuHost) =
   let ns = host.createGpuNamespace("canvas-readback-cancel", budget())
   var config = defaultGpuCanvasConfig(2, 2)
   config.readbackSlots = 2
+  config.sampledTarget = true
   let canvas = host.newGpuCanvasSurface(ns, config)
+  let direct = host.newGpuDirectSurface(ns, defaultGpuDirectSurfaceConfig(2, 2))
+  let target = canvas.renderTarget()
+  host.publishSources(Source(surface: direct, resource: target))
+  let usage = host.gpuNamespaceUsage(ns)
+  doAssert not canvas.closeGpuCanvasSurface()
+  doAssert host.gpuNamespaceUsage(ns).resourceCount == usage.resourceCount
+  doAssert host.gpuNamespaceUsage(ns).persistentBytes == usage.persistentBytes
+  doAssert direct.closeGpuDirectSurface()
+
   proc source(color: Pixel; label: string): GpuResourceHandle =
     host.createGpuTexture(ns, GpuTextureDescriptor(
       width: 2, height: 2, format: gtfRgba8,
@@ -311,7 +321,7 @@ proc verifyCanvasReadbackCancellation(host: GpuHost) =
   doAssert host.releaseGpuResource(red)
   doAssert host.releaseGpuResource(blue)
   doAssert host.closeGpuNamespace(ns)
-  echo "GPU canvas: cancelled readbacks drain without publication; slots reuse cleanly"
+  echo "GPU canvas: retained-target close defers; cancelled readbacks drain and slots reuse cleanly"
 
 proc verifyHybridDisplayPixels(host: GpuHost) =
   let ns = host.createGpuNamespace("hybrid-display-pixels", budget())

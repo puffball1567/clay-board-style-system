@@ -572,9 +572,10 @@ and invalidates only `ddPaint` for the attached UI node. This supports standard
 double and triple buffering without rebuilding layout or hit regions.
 
 Close hybrid displays between host frames after readbacks have drained and
-presentation leases have been released. A close request during an active
-frame returns `false` and leaves both paths available. After device loss, an
-old display can close with uncollected frames from its previous generation.
+presentation leases have been released. Close returns `false` and leaves
+both paths available during an active frame or while the Canvas target is
+retained for presentation. After device loss, an old display can close with
+uncollected frames from its previous generation.
 Create a new display for the restored host.
 
 ## Capability Contract

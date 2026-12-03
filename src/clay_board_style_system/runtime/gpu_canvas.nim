@@ -420,19 +420,25 @@ proc collectGpuCanvasFrame*(canvas: GpuCanvasSurface): bool {.discardable.} =
   canvas.completedFrameNumber += uint64(completed)
   true
 
-proc closeGpuCanvasSurface*(canvas: GpuCanvasSurface): bool {.discardable.} =
+proc hasCurrentResources(canvas: GpuCanvasSurface): bool =
+  canvas.host.isReady() and canvas.generation == canvas.host.generation()
+
+proc canCloseGpuCanvasSurface*(canvas: GpuCanvasSurface): bool =
+  ## Return whether the Canvas can close immediately.
   if canvas.isNil or canvas.closedValue:
     return false
+  not canvas.hasCurrentResources() or
+    (not canvas.host.hasActiveGpuFrame() and canvas.pendingOrder.len == 0 and
+      not canvas.host.isGpuResourcePresentationRetained(canvas.target))
 
-  let resourcesAreCurrent =
-    canvas.host.isReady() and canvas.generation == canvas.host.generation()
-  if canvas.pendingOrder.len != 0 and resourcesAreCurrent:
+proc closeGpuCanvasSurface*(canvas: GpuCanvasSurface): bool {.discardable.} =
+  if not canvas.canCloseGpuCanvasSurface():
     return false
 
-  if resourcesAreCurrent:
+  if canvas.hasCurrentResources():
+    discard canvas.host.releaseGpuResource(canvas.target)
     for index in countdown(canvas.slots.high, 0):
       discard canvas.host.releaseGpuResource(canvas.slots[index].texture)
-    discard canvas.host.releaseGpuResource(canvas.target)
   canvas.pendingOrder.setLen(0)
   canvas.slots.setLen(0)
   canvas.closedValue = true

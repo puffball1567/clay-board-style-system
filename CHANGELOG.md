@@ -21,6 +21,9 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Fixed
 
+- GPU Canvas and hybrid display shutdown preserve the readback ring while
+  another surface retains the Canvas target for presentation.
+
 - Hybrid GPU displays can close after device loss with uncollected frames
   from the previous host generation.
 

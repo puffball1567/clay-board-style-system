@@ -853,7 +853,11 @@ keyboard, disabled-state, and accessibility target. The owner may use
 
 `GpuCanvasHandle` is a non-owning UI attachment. The application retains the
 `GpuCanvasSurface`, closes it after pending transfers drain, and owns the GPU
-host lifetime. A completed frame performs the existing Canvas revision and
+host lifetime. `closeGpuCanvasSurface()` returns `false` and leaves the canvas
+open during an active host frame, while readbacks remain pending, or while
+its target is retained for presentation. Retry when the frame has ended, the
+readbacks have drained, and the presenting surface has released the target.
+A completed frame performs the existing Canvas revision and
 paint-only subtree invalidation. Layout, clipping, transforms, opacity,
 stacking, hit testing, focus, keyboard behavior, accessibility semantics, and
 events remain owned by the surrounding CBSS component. GPU content does not
