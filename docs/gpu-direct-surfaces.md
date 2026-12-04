@@ -464,6 +464,9 @@ output is busy, it returns `false` before drawing and the caller can retry
 after collection. `replaceFilterChain` changes the effect without rebuilding
 the display or output ring. Close the adapter after display frames have
 drained; the caller still owns its source and filter materials.
+Both GPU and raster filter displays return `false` from close while another
+display retains an output RenderTarget. Their presentation paths and output
+ring stay open until the caller can retry.
 
 ## Raster input for filtered UI display
 

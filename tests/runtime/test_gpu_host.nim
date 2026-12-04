@@ -8923,6 +8923,18 @@ suite "GPU filter chain":
     doAssert host.closeGpuNamespace(namespace)
     host.close()
 
+proc mirrorGpuDirectFrame(host: GpuHost; namespace: GpuNamespaceId;
+    source: GpuDirectSurface): GpuDirectSurface =
+  result = host.newGpuDirectSurface(namespace, source.config())
+  var frame = source.acquireGpuDirectSurfaceFrame().get
+  defer: discard frame.release()
+  let token = host.beginGpuFrame()
+  try:
+    doAssert result.queueGpuDirectSurfaceFrame(frame.resource, token)
+  finally:
+    host.endGpuFrame(token)
+  doAssert result.collectGpuDirectSurfaceFrame()
+
 suite "GPU-owned filter display":
   test "owned output ring filters GPU revisions through hybrid UI display":
     let context = newContext()
@@ -8972,11 +8984,24 @@ suite "GPU-owned filter display":
     check ui.consumeInvalidation().domains == {ddPaint}
     check display.readbackSurface().rasterSurface().pixels ==
       @[64'u8, 128, 191, 4]
+    let mirror = host.mirrorGpuDirectFrame(namespace, display.directSurface())
+    let usage = host.gpuNamespaceUsage(namespace)
+    check not filtered.closeGpuFilterDisplay()
+    check not filtered.isStale
+    check not display.directSurface().isClosed
+    check not display.readbackSurface().isClosed
+    check host.gpuNamespaceUsage(namespace).resourceCount == usage.resourceCount
+    check host.gpuNamespaceUsage(namespace).persistentBytes == usage.persistentBytes
     let retry = host.beginGpuFrame()
     check filtered.queueGpuFilterDisplayFrame(source, retry)
     host.endGpuFrame(retry)
     check context.drawSubmits == 3
     check handle.collectGpuFrame()
+    # The mirror now holds an older output which the producer has retired.
+    check not filtered.closeGpuFilterDisplay()
+    check not filtered.isStale
+    check display.directSurface().presentedRevision == 3
+    check mirror.closeGpuDirectSurface()
     check filtered.closeGpuFilterDisplay()
     check not filtered.closeGpuFilterDisplay()
     material.release()
@@ -9518,6 +9543,15 @@ suite "GPU raster filter Style material":
     context.readbackReady = true
     check maskMaterial.collectGpuFrame()
     check ui.consumeInvalidation().roots == @[maskBox.id]
+    let display = filtered.displaySurface()
+    let mirror = host.mirrorGpuDirectFrame(namespace, display.directSurface())
+    let usage = host.gpuNamespaceUsage(namespace)
+    check not filtered.closeGpuRasterFilterDisplay()
+    check not filtered.isStale
+    check not display.readbackSurface().isClosed
+    check host.gpuNamespaceUsage(namespace).resourceCount == usage.resourceCount
+    check host.gpuNamespaceUsage(namespace).persistentBytes == usage.persistentBytes
+    check mirror.closeGpuDirectSurface()
     check maskMaterial.unregister()
     check material.unregister()
     check filtered.closeGpuRasterFilterDisplay()
@@ -10515,6 +10549,18 @@ suite "GPU instanced draws":
     check view.collectGpuFrame()
     check ui.consumeInvalidation().domains == {ddPaint}
     check renderer.surface().presentedRevision == 3
+    let closingFrame = host.beginGpuFrame()
+    check not renderer.close()
+    host.endGpuFrame(closingFrame)
+    check view.valid
+    let mirror = host.mirrorGpuDirectFrame(namespace, renderer.surface())
+    let usage = host.gpuNamespaceUsage(namespace)
+    check not renderer.close()
+    check view.valid
+    check renderer.surface().presentedRevision == 3
+    check host.gpuNamespaceUsage(namespace).resourceCount == usage.resourceCount
+    check host.gpuNamespaceUsage(namespace).persistentBytes == usage.persistentBytes
+    check mirror.closeGpuDirectSurface()
     check renderer.close()
     check not view.valid
     check host.gpuNamespaceUsage(namespace).resourceCount == 0

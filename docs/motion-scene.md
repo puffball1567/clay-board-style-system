@@ -253,9 +253,10 @@ discard renderer.close()
 This path requires premultiplied RGBA8 and direct render-target presentation. It
 owns one target per presentation buffer and never redraws a target while the
 surface retains it. A full ring applies backpressure; `collectGpuFrame` retries
-the latest scene revision when a target becomes free. Outstanding presentation
-leases must be released before closing the renderer. Unlike the GPU Canvas
-path, normal presentation does not copy pixels back to the CPU.
+the latest scene revision when a target becomes free. Close returns `false`
+during an active host frame, while a presentation lease remains open, or
+while another display retains a shared output. The renderer stays available
+until close can be retried. Normal direct presentation keeps pixels on the GPU.
 
 For a filtered scene, `motion_scene_gpu_filter_display` connects the same
 instanced shape batch to a `GpuFilterChain` and the negotiated direct, readback,

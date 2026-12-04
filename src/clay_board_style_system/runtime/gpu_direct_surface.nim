@@ -161,6 +161,23 @@ proc isStale*(surface: GpuDirectSurface): bool =
   surface.isNil or surface.closedValue or not surface.host.isReady() or
     surface.generation != surface.host.generation()
 
+proc isGpuResourcePresentationRetainedOutside*(
+    host: GpuHost;
+    resource: GpuResourceHandle;
+    surface: GpuDirectSurface
+): bool =
+  ## Check whether any presentation retention would outlive this surface.
+  let count = host.gpuResourcePresentationRetainCount(resource)
+  if count == 0:
+    return false
+  if count > 1 or surface.isStale() or surface.host != host:
+    return true
+  # A direct surface retains a resource once, independently of its lease count.
+  for slot in surface.slots:
+    if slot.state != gdssFree and slot.resource == resource:
+      return false
+  true
+
 proc pendingFrameCount*(surface: GpuDirectSurface): int =
   if surface.isNil:
     return 0

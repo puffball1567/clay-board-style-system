@@ -798,12 +798,27 @@ proc verifyOwnedGpuFilterDisplayPixels(host: GpuHost;
     "owned filter display publishes straight translucent UI pixels")
   var directFrame = display.directSurface().acquireGpuDirectSurfaceFrame().get
   doAssert directFrame.alphaMode == gcamPremultiplied
+  let mirror = host.newGpuDirectSurface(ns, display.directSurface().config())
+  host.publishSources(Source(surface: mirror, resource: directFrame.resource))
   doAssert directFrame.release()
+  let usage = host.gpuNamespaceUsage(ns)
+  doAssert not filtered.closeGpuFilterDisplay()
+  doAssert not display.directSurface().isClosed
+  doAssert not display.readbackSurface().isClosed
+  doAssert host.gpuNamespaceUsage(ns).resourceCount == usage.resourceCount
+  doAssert host.gpuNamespaceUsage(ns).persistentBytes == usage.persistentBytes
+  var mirroredFrame = mirror.acquireGpuDirectSurfaceFrame().get
+  let mirroredPixels = host.readPixels(ns, mirroredFrame.resource, 2, 2)
+  mirroredPixels.requirePixel(0, 0, Pixel(blue: 128, alpha: 128),
+    "shared filtered output stays available after deferred close")
+  doAssert mirroredFrame.release()
+  doAssert mirror.closeGpuDirectSurface()
   doAssert filtered.closeGpuFilterDisplay()
   material.release()
   doAssert host.releaseGpuResource(source)
+  doAssert host.gpuNamespaceUsage(ns).resourceCount == 0
   doAssert host.closeGpuNamespace(ns)
-  echo "GPU filter display: owned output ring publishes hybrid pixels passed"
+  echo "GPU filter display: shared output survives deferred hybrid teardown"
 
 proc verifyGpuAlphaMaskPixels(host: GpuHost;
     shaderc, shaderIncludes, workDirectory: string) =
