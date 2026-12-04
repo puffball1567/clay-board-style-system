@@ -715,7 +715,20 @@ proc verifyFilteredDisplayPixels(host: GpuHost;
   ])
   let chain = host.newGpuFilterChain(ns,
     [channelMatrixStage(blueFromRed)], channelMatrix = material)
+  var shorterConfig = config
+  shorterConfig.height = 1
+  let shorterDisplay = host.newGpuDisplaySurface(ns, shorterConfig)
   let frame = host.beginGpuFrame()
+  var mismatchRejected = false
+  try:
+    discard shorterDisplay.queueFilteredGpuDisplayFrame(chain, source, output,
+      scratch, frame)
+  except GpuHostError:
+    mismatchRejected = true
+  doAssert mismatchRejected
+  doAssert host.gpuNamespaceUsage(ns).workUnits == 0
+  doAssert host.pendingGpuReadbackCount(ns) == 0
+  doAssert not host.isGpuResourcePresentationRetained(output)
   doAssert display.queueFilteredGpuDisplayFrame(chain, source, output,
     scratch, frame)
   host.endGpuFrame(frame)
@@ -742,12 +755,13 @@ proc verifyFilteredDisplayPixels(host: GpuHost;
   doAssert directFrame.resource == output
   doAssert directFrame.alphaMode == gcamPremultiplied
   doAssert directFrame.release()
+  doAssert shorterDisplay.closeGpuDisplaySurface()
   doAssert display.closeGpuDisplaySurface()
   material.release()
   for handle in [source, output, scratch[0], scratch[1], scratch[2]]:
     doAssert host.releaseGpuResource(handle)
   doAssert host.closeGpuNamespace(ns)
-  echo "GPU filtered display: direct and alpha-correct readback pixels passed"
+  echo "GPU filtered display: rejected mismatched output before drawing; retry pixels passed"
 
 proc verifyOwnedGpuFilterDisplayPixels(host: GpuHost;
     shaderc, shaderIncludes, workDirectory: string) =
