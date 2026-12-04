@@ -7121,6 +7121,53 @@ suite "GPU display surface negotiation and UI":
       discard directOnlyHost.newGpuDisplaySurface(directOnlyNamespace, config)
     directOnlyHost.close()
 
+  test "hybrid readback backpressure permits retry in the same frame":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("hybrid-readback-backpressure",
+      GpuResourceBudget(persistentBytes: 20, readbackBytesPerFrame: 8,
+        workUnitsPerFrame: 4, maxResources: 5))
+    var config = defaultGpuDisplaySurfaceConfig(1, 1)
+    config.bufferCount = 2
+    config.fallback = gdsfRequireHybrid
+    let display = host.newGpuDisplaySurface(namespace, config)
+    let direct = display.directSurface()
+    let canvas = display.readbackSurface()
+    let descriptor = textureDescriptor(1, 1, usage = {gtuSampled, gtuBlitSource})
+    let first = host.createGpuTexture(namespace, descriptor)
+    let second = host.createGpuTexture(namespace, descriptor)
+    let fill = host.beginGpuFrame()
+    check display.queueGpuDisplayFrame(first, fill)
+    check display.queueGpuDisplayFrame(second, fill)
+    host.endGpuFrame(fill)
+    require direct.collectGpuDirectSurfaceFrame()
+    check direct.retainedFrameCount == 1
+    check direct.presentedRevision == 2
+    check canvas.pendingFrameCount == 2
+
+    let retry = host.beginGpuFrame()
+    try:
+      check not display.queueGpuDisplayFrame(first, retry)
+      check not host.isGpuResourcePresentationRetained(first)
+      check direct.retainedFrameCount == 1
+      check direct.pendingFrameCount == 0
+      check canvas.pendingFrameCount == 2
+      check host.gpuNamespaceUsage(namespace).workUnits == 0
+      context.readbackReady = true
+      check display.collectGpuDisplayFrame()
+      check display.queueGpuDisplayFrame(first, retry)
+    finally:
+      host.endGpuFrame(retry)
+    check display.collectGpuDisplayFrame()
+    check direct.presentedRevision == 3
+    check canvas.completedFrameNumber == 3
+    check display.closeGpuDisplaySurface()
+    check host.releaseGpuResource(first)
+    check host.releaseGpuResource(second)
+    check host.closeGpuNamespace(namespace)
+    host.close()
+
   test "hybrid readback rejection cancels the retained direct frame":
     let context = newContext()
     context.enableDirectPresentation(maxBuffers = 2)

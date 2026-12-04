@@ -343,12 +343,13 @@ proc verifyHybridDisplayPixels(host: GpuHost) =
     usage: {gtuRenderTarget, gtuSampled, gtuBlitSource},
     label: "hybrid-target-source"))
 
-  proc drain(expected: uint64) =
+  proc drain(expected: uint64; readbackOnly = 0'u64) =
     for attempt in 0 ..< 32:
       discard attempt
       pumpWindow()
       discard display.collectGpuDisplayFrame()
-      if display.readbackSurface().completedFrameNumber == expected and
+      if display.readbackSurface().completedFrameNumber ==
+          expected + readbackOnly and
           display.readbackSurface().pendingFrameCount == 0 and
           display.directSurface().presentedRevision == expected:
         return
@@ -401,15 +402,43 @@ proc verifyHybridDisplayPixels(host: GpuHost) =
   drain(3)
   doAssert display.readbackSurface().rasterSurface.publish()
   doAssert display.readbackSurface().rasterSurface.pixels == expectedRows
+
+  let canvas = display.readbackSurface()
+  let fill = host.beginGpuFrame()
+  try:
+    doAssert canvas.queueGpuCanvasFrameFrom(rows)
+    doAssert canvas.queueGpuCanvasFrameFrom(rows)
+  finally:
+    host.endGpuFrame(fill)
+  # Settle both writes with a later ordered readback, leaving the ring full.
+  discard host.readPixels(ns, target, 4, 2)
+  let retry = host.beginGpuFrame()
+  try:
+    doAssert not display.queueGpuDisplayFrame(target, retry)
+    doAssert not host.isGpuResourcePresentationRetained(target)
+    doAssert display.directSurface().pendingFrameCount == 0
+    doAssert canvas.pendingFrameCount == 2
+    doAssert canvas.collectGpuCanvasFrame()
+    doAssert canvas.pendingFrameCount == 0
+    doAssert display.queueGpuDisplayFrame(target, retry)
+  finally:
+    host.endGpuFrame(retry)
+  drain(4, readbackOnly = 2)
+  doAssert canvas.rasterSurface.publish()
+  for y in 0 .. 1:
+    for x in 0 .. 3:
+      canvas.rasterSurface.pixels.requireRasterPixel(4, x, y,
+        Pixel(green: 255, alpha: 255), "hybrid retry replaces the previous rows")
+
   var reusedFrame = display.directSurface().acquireGpuDirectSurfaceFrame().get
-  doAssert reusedFrame.resource == rows
+  doAssert reusedFrame.resource == target
   doAssert not display.closeGpuDisplaySurface()
   doAssert reusedFrame.release()
   doAssert display.closeGpuDisplaySurface()
   doAssert host.releaseGpuResource(rows)
   doAssert host.releaseGpuResource(target)
   doAssert host.closeGpuNamespace(ns)
-  echo "Hybrid GPU display: direct/readback pixels and rejected close recovery passed"
+  echo "Hybrid GPU display: pixels, deferred close, and same-frame readback retry passed"
 
 proc verifyHybridDisplayRecovery(host: GpuHost) =
   let ns = host.createGpuNamespace("hybrid-display-recovery", budget())

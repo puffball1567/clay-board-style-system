@@ -21,6 +21,9 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Fixed
 
+- A full hybrid display readback ring leaves the rejected source available
+  for retry in the same host frame once a readback slot is collected.
+
 - Filtered GPU displays reject mismatched output dimensions and unsupported
   direct RenderTarget presentation before submitting filter draws.
 
