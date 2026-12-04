@@ -6628,14 +6628,15 @@ suite "GPU direct surface lifecycle":
 suite "GPU display surface negotiation and UI":
 
   test "filtered GPU images use negotiated display paths without premature work":
-    for fallback in [gdsfRequireDirect, gdsfRequireReadback,
-        gdsfRequireHybrid]:
+    for (fallback, renderTargets) in [(gdsfRequireDirect, true),
+        (gdsfRequireReadback, true), (gdsfRequireHybrid, true),
+        (gdsfRequireDirect, false), (gdsfRequireHybrid, false)]:
       let context = newContext()
-      context.enableDirectPresentation(maxBuffers = 2)
+      context.enableDirectPresentation(maxBuffers = 2, renderTargets = renderTargets)
       let host = openGpuHost(context.backend, ghoOwned)
       let namespace = host.createGpuNamespace("filtered-display-" & $fallback,
         GpuResourceBudget(persistentBytes: 65536,
-          readbackBytesPerFrame: 4,
+          readbackBytesPerFrame: 8,
           workUnitsPerFrame: 3, maxResources: 24))
       var config = defaultGpuDisplaySurfaceConfig(1, 1)
       config.bufferCount = 2
@@ -6666,6 +6667,20 @@ suite "GPU display surface negotiation and UI":
         renderTargetDescriptor(1, 1)), host.createGpuRenderTarget(namespace,
         renderTargetDescriptor(1, 1)), host.createGpuRenderTarget(namespace,
         renderTargetDescriptor(1, 1))]
+      if not renderTargets:
+        let frame = host.beginGpuFrame()
+        expect GpuHostError:
+          discard handle.queueFilteredGpuFrame(chain, source, destination,
+            scratch, frame)
+        check context.drawSubmits == 0
+        check context.textureCopies == 0
+        check host.gpuNamespaceUsage(namespace).workUnits == 0
+        host.endGpuFrame(frame)
+        check display.closeGpuDisplaySurface()
+        material.release()
+        check host.closeGpuNamespace(namespace)
+        host.close()
+        continue
       if fallback != gdsfRequireDirect:
         let blocked = host.beginGpuFrame()
         host.reserveGpuFrameWork(namespace, workUnits = 1)
@@ -6675,7 +6690,19 @@ suite "GPU display surface negotiation and UI":
         check context.drawSubmits == 0
         check context.textureCopies == 0
         host.endGpuFrame(blocked)
+      var largerConfig = config
+      largerConfig.width = 2
+      let largerDisplay = host.newGpuDisplaySurface(namespace, largerConfig)
       let frame = host.beginGpuFrame()
+      expect GpuHostError:
+        discard largerDisplay.queueFilteredGpuDisplayFrame(chain, source,
+          destination, scratch, frame)
+      check context.drawSubmits == 0
+      check context.textureCopies == 0
+      check host.pendingGpuReadbackCount(namespace) == 0
+      check host.gpuNamespaceUsage(namespace).workUnits == 0
+      check host.gpuNamespaceUsage(namespace).readbackBytes == 0
+      check not host.isGpuResourcePresentationRetained(destination)
       check handle.queueFilteredGpuFrame(chain, source, destination,
         scratch, frame)
       check context.drawSubmits == 1
@@ -6688,6 +6715,7 @@ suite "GPU display surface negotiation and UI":
       if fallback != gdsfRequireDirect:
         check display.readbackSurface().rasterSurface().pixels ==
           @[0'u8, 85, 170, 3]
+      check largerDisplay.closeGpuDisplaySurface()
       check display.closeGpuDisplaySurface()
       material.release()
       for resource in [source, destination, scratch[0], scratch[1],

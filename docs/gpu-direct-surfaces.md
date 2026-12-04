@@ -435,13 +435,15 @@ discard display.queueFilteredGpuDisplayFrame(effects, source,
 host.endGpuFrame(frame)
 ```
 
-The destination must be a distinct sampled RGBA8 RenderTarget and also allow
-texture copies when the path includes readback. The caller owns the output and
-scratch targets and should provide enough outputs for its display buffer ring.
-The helper checks display backpressure and the combined filter, copy, and
-readback budgets before drawing. A full display ring returns `false` without
-filtering. `GpuDisplaySurfaceHandle` and `GpuDisplayVisualLayerHandle` expose
-the same operation as `queueFilteredGpuFrame`.
+The destination must be a distinct sampled RGBA8 RenderTarget with the same
+dimensions as the display. A readback path requires blit-source usage. A
+direct or hybrid path requires backend support for direct RenderTarget
+presentation. The caller owns the output and scratch targets and should
+provide enough outputs for its display buffer ring. The helper validates
+the destination, display backpressure, and combined filter, copy, and readback
+budgets before drawing. A full display ring returns `false` without filtering.
+`GpuDisplaySurfaceHandle` and `GpuDisplayVisualLayerHandle` expose the same
+operation as `queueFilteredGpuFrame`.
 
 For repeated GPU-owned revisions, import `runtime/gpu_filter_display` and
 create `GpuFilterDisplay`. It owns three scratch targets and a bounded output

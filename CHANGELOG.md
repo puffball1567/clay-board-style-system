@@ -21,6 +21,9 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Fixed
 
+- Filtered GPU displays reject mismatched output dimensions and unsupported
+  direct RenderTarget presentation before submitting filter draws.
+
 - GPU filter displays and direct Motion Scene renderers preserve their output
   rings while another surface presents a shared frame. Direct Motion Scene
   renderers also defer closing during an active host frame.

@@ -253,14 +253,22 @@ proc queueFilteredGpuDisplayFrame*(
     raise newException(GpuHostError,
       "GPU filtered display requires its active host frame")
   let outputInfo = surface.host.gpuPresentableResourceInfo(destination)
+  let needsDirect = surface.pathValue in {gdspDirect, gdspHybrid}
   let needsReadback = surface.pathValue in {gdspReadback, gdspHybrid}
   if outputInfo.kind != grkRenderTarget or
       (needsReadback and gtuBlitSource notin outputInfo.usage):
     raise newException(ValueError,
       "GPU filtered display output must support the selected display path")
-  if surface.pathValue in {gdspDirect, gdspHybrid} and
-      surface.directValue.retainedFrameCount() >=
-        surface.configValue.bufferCount:
+  if outputInfo.width != surface.configValue.width or
+      outputInfo.height != surface.configValue.height:
+    raise newException(GpuHostError,
+      "GPU filtered display output dimensions must match the surface")
+  if needsDirect and
+      not surface.host.backendInfo().directRenderTargetPresentationSupported:
+    raise newException(GpuHostError,
+      "direct render-target presentation is unsupported")
+  if needsDirect and surface.directValue.retainedFrameCount() >=
+      surface.configValue.bufferCount:
     return false
   if needsReadback:
     if surface.readbackValue.pendingFrameCount() >=
