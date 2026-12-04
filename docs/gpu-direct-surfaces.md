@@ -48,6 +48,9 @@ transfer, not zero-copy SDL/bgfx texture sharing. Set
 window passes while also preparing that SDL layer fallback. Both direct and
 readback capabilities and their resource budgets are required. The copied frame
 may appear later than its direct counterpart while readback completes.
+If the hybrid readback ring is full, `queueGpuDisplayFrame()` returns `false`
+before retaining the source for presentation. Once completed readbacks are
+collected, the caller can retry with the same active host frame.
 
 ## GPU RGB matrix postprocess
 

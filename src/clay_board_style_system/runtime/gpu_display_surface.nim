@@ -219,6 +219,10 @@ proc queueGpuDisplayFrame*(
     if not surface.host.isGpuFrameActive(completion):
       raise newException(GpuHostError,
         "GPU hybrid readback must be queued in its active source frame")
+    if surface.readbackValue.pendingFrameCount() >=
+        surface.configValue.bufferCount and
+        not surface.directValue.isStale():
+      return false
     if not surface.directValue.queueGpuDirectSurfaceFrame(resource, completion):
       return false
     try:
