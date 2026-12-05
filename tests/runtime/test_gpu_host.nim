@@ -7168,14 +7168,74 @@ suite "GPU display surface negotiation and UI":
     check host.closeGpuNamespace(namespace)
     host.close()
 
-  test "hybrid readback rejection cancels the retained direct frame":
+  test "hybrid validates readback budget and source before retaining a frame":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    let host = openGpuHost(context.backend, ghoOwned, GpuHostConfig(viewIdCount: 1))
+    let namespace = host.createGpuNamespace("hybrid-readback-preflight",
+      GpuResourceBudget(persistentBytes: 64, readbackBytesPerFrame: 8,
+        workUnitsPerFrame: 4, maxResources: 5))
+    var config = defaultGpuDisplaySurfaceConfig(2, 1)
+    config.bufferCount = 2
+    config.fallback = gdsfRequireHybrid
+    let display = host.newGpuDisplaySurface(namespace, config)
+    let canvas = display.readbackSurface()
+    let direct = display.directSurface()
+    let source = host.createGpuTexture(namespace,
+      textureDescriptor(2, 1, usage = {gtuSampled, gtuBlitSource}))
+    let noBlitSource = host.createGpuTexture(namespace,
+      textureDescriptor(2, 1, usage = {gtuSampled}))
+
+    for (bytes, work) in [(1'u64, 0'u32), (0'u64, 3'u32)]:
+      let frame = host.beginGpuFrame()
+      host.reserveGpuFrameWork(namespace, readbackBytes = bytes, workUnits = work)
+      expect GpuHostError:
+        discard display.queueGpuDisplayFrame(source, frame)
+      check not host.isGpuResourcePresentationRetained(source)
+      check direct.retainedFrameCount == 0
+      let usage = host.gpuNamespaceUsage(namespace)
+      check usage.readbackBytes == bytes
+      check usage.workUnits == work
+      host.endGpuFrame(frame)
+      check not display.collectGpuDisplayFrame()
+
+    let fullViews = host.beginGpuFrame()
+    host.clearGpuGraphicsPass(namespace, GpuGraphicsPassDescriptor(
+      viewport: GpuViewport(width: 2, height: 1),
+      renderTarget: canvas.renderTarget(), clearColorEnabled: true))
+    expect GpuHostError:
+      discard display.queueGpuDisplayFrame(source, fullViews)
+    check direct.retainedFrameCount == 0
+    check host.gpuNamespaceUsage(namespace).workUnits == 1
+    host.endGpuFrame(fullViews)
+    check not display.collectGpuDisplayFrame()
+
+    let retry = host.beginGpuFrame()
+    expect GpuHostError:
+      discard display.queueGpuDisplayFrame(noBlitSource, retry)
+    check not host.isGpuResourcePresentationRetained(noBlitSource)
+    check direct.retainedFrameCount == 0
+    check canvas.queuedFrameNumber == 0
+    check context.textureCopies == 0
+    check context.readbackRequests == 0
+    check display.queueGpuDisplayFrame(source, retry)
+    host.endGpuFrame(retry)
+    context.readbackReady = true
+    check display.collectGpuDisplayFrame()
+    check direct.presentedRevision == 1
+    check canvas.completedFrameNumber == 1
+    check display.closeGpuDisplaySurface()
+    check host.closeGpuNamespace(namespace)
+    host.close()
+
+  test "hybrid backend readback failure cancels the retained direct frame":
     let context = newContext()
     context.enableDirectPresentation(maxBuffers = 2)
     let host = openGpuHost(context.backend, ghoOwned)
     let namespace = host.createGpuNamespace(
       "hybrid-rejection",
       GpuResourceBudget(persistentBytes: 64,
-        readbackBytesPerFrame: 8, workUnitsPerFrame: 1,
+        readbackBytesPerFrame: 8, workUnitsPerFrame: 2,
         maxResources: 4))
     var config = defaultGpuDisplaySurfaceConfig(2, 1)
     config.bufferCount = 2
@@ -7184,13 +7244,26 @@ suite "GPU display surface negotiation and UI":
     let source = host.createGpuRenderTarget(namespace,
       renderTargetDescriptor(2, 1,
         usage = {gtuRenderTarget, gtuSampled, gtuBlitSource}))
+    context.requestReadbackStatus = gbsFailed
     let token = host.beginGpuFrame()
     expect GpuHostError:
       discard display.queueGpuDisplayFrame(source, token)
     check display.directSurface().pendingFrameCount() == 1
+    check host.isGpuResourcePresentationRetained(source)
+    check context.textureCopies == 1
+    check context.readbackRequests == 1
+    check host.gpuNamespaceUsage(namespace).workUnits == 1
     host.endGpuFrame(token)
     check not display.collectGpuDisplayFrame()
     check display.directSurface().pendingFrameCount() == 0
+    check display.readbackSurface().pendingFrameCount() == 0
+    check not host.isGpuResourcePresentationRetained(source)
+    context.requestReadbackStatus = gbsOk
+    let retry = host.beginGpuFrame()
+    check display.queueGpuDisplayFrame(source, retry)
+    host.endGpuFrame(retry)
+    context.readbackReady = true
+    check display.collectGpuDisplayFrame()
     check display.closeGpuDisplaySurface()
     check host.releaseGpuResource(source)
     host.close()

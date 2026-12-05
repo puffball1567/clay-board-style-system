@@ -51,6 +51,10 @@ may appear later than its direct counterpart while readback completes.
 If the hybrid readback ring is full, `queueGpuDisplayFrame()` returns `false`
 before retaining the source for presentation. Once completed readbacks are
 collected, the caller can retry with the same active host frame.
+Hybrid submission checks the source's blit usage, pending readback limit,
+frame budget, and view capacity before reserving a direct slot. If a backend
+fails after reservation, cancellation keeps the source retained through its
+ordered frame boundary.
 
 ## GPU RGB matrix postprocess
 

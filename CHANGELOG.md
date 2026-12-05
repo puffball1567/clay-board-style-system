@@ -21,6 +21,9 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Fixed
 
+- Hybrid display checks the readback budget and blit-source usage before
+  taking a direct presentation slot.
+
 - A full hybrid display readback ring leaves the rejected source available
   for retry in the same host frame once a readback slot is collected.
 

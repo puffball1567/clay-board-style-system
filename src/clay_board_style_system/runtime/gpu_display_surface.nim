@@ -198,6 +198,26 @@ proc readbackSurface*(surface: GpuDisplaySurface): GpuCanvasSurface =
 proc isClosed*(surface: GpuDisplaySurface): bool =
   surface.isNil or surface.closedValue
 
+proc validateGpuDisplayFrameWork(
+    surface: GpuDisplaySurface;
+    filterWork = 0'u32
+) =
+  var workUnits = filterWork
+  var views = int(filterWork)
+  var readbackBytes = 0'u64
+  if surface.pathValue in {gdspReadback, gdspHybrid}:
+    if surface.host.pendingGpuReadbackCount(surface.namespace) >=
+        maxGpuPendingReadbacksPerNamespace:
+      raise newException(GpuHostError, "GPU pending readback count exceeded")
+    readbackBytes = uint64(surface.configValue.width) *
+      uint64(surface.configValue.height) *
+      gpuTextureBytesPerPixel(surface.configValue.format)
+    workUnits += 2
+    inc views
+  surface.host.validateGpuFrameWork(surface.namespace,
+    readbackBytes = readbackBytes, workUnits = workUnits)
+  surface.host.validateGpuViewCapacity(views)
+
 proc queueGpuDisplayFrame*(
     surface: GpuDisplaySurface;
     resource: GpuResourceHandle;
@@ -219,18 +239,26 @@ proc queueGpuDisplayFrame*(
     if not surface.host.isGpuFrameActive(completion):
       raise newException(GpuHostError,
         "GPU hybrid readback must be queued in its active source frame")
-    if surface.readbackValue.pendingFrameCount() >=
-        surface.configValue.bufferCount and
-        not surface.directValue.isStale():
-      return false
-    if not surface.directValue.queueGpuDirectSurfaceFrame(resource, completion):
+    let direct = surface.directValue
+    if not direct.isStale():
+      if surface.readbackValue.pendingFrameCount() >=
+          surface.configValue.bufferCount:
+        return false
+      # A full direct queue still performs its usual resource validation.
+      if direct.retainedFrameCount() < surface.configValue.bufferCount:
+        let sourceInfo = surface.host.gpuPresentableResourceInfo(resource)
+        if gtuBlitSource notin sourceInfo.usage:
+          raise newException(GpuHostError,
+            "GPU copy source requires blit-source usage")
+        surface.validateGpuDisplayFrameWork()
+    if not direct.queueGpuDirectSurfaceFrame(resource, completion):
       return false
     try:
       if not surface.readbackValue.queueGpuCanvasFrameFrom(resource):
-        discard surface.directValue.cancelGpuDirectSurfaceFrame(resource)
+        discard direct.cancelGpuDirectSurfaceFrame(resource)
         return false
     except:
-      discard surface.directValue.cancelGpuDirectSurfaceFrame(resource)
+      discard direct.cancelGpuDirectSurfaceFrame(resource)
       raise
     true
 
@@ -274,25 +302,10 @@ proc queueFilteredGpuDisplayFrame*(
   if needsDirect and surface.directValue.retainedFrameCount() >=
       surface.configValue.bufferCount:
     return false
-  if needsReadback:
-    if surface.readbackValue.pendingFrameCount() >=
-        surface.configValue.bufferCount:
-      return false
-    if surface.host.pendingGpuReadbackCount(surface.namespace) >=
-        maxGpuPendingReadbacksPerNamespace:
-      raise newException(GpuHostError, "GPU pending readback count exceeded")
-  let filterWork = chain.requiredWorkUnits()
-  let readbackWork = if needsReadback: 2'u32 else: 0'u32
-  let readbackViews = if needsReadback: 1 else: 0
-  let readbackBytes =
-    if needsReadback:
-      uint64(surface.configValue.width) * uint64(surface.configValue.height) *
-        gpuTextureBytesPerPixel(surface.configValue.format)
-    else: 0'u64
-  surface.host.validateGpuFrameWork(surface.namespace,
-    readbackBytes = readbackBytes,
-    workUnits = filterWork + readbackWork)
-  surface.host.validateGpuViewCapacity(int(filterWork) + readbackViews)
+  if needsReadback and surface.readbackValue.pendingFrameCount() >=
+      surface.configValue.bufferCount:
+    return false
+  surface.validateGpuDisplayFrameWork(chain.requiredWorkUnits())
   discard chain.submit(source, destination, scratch, sourceAlphaMode)
   surface.queueGpuDisplayFrame(destination, completion)
 

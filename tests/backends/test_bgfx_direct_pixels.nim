@@ -357,6 +357,21 @@ proc verifyHybridDisplayPixels(host: GpuHost) =
       host.endGpuFrame(progress)
     raise newException(IOError, "hybrid GPU display readback did not drain")
 
+  let blocked = host.beginGpuFrame()
+  try:
+    host.reserveGpuFrameWork(ns, workUnits = budget().workUnitsPerFrame - 1)
+    var budgetRejected = false
+    try:
+      discard display.queueGpuDisplayFrame(rows, blocked)
+    except GpuHostError:
+      budgetRejected = true
+    doAssert budgetRejected
+    doAssert not host.isGpuResourcePresentationRetained(rows)
+    doAssert display.directSurface().retainedFrameCount == 0
+    doAssert display.readbackSurface().queuedFrameNumber == 0
+  finally:
+    host.endGpuFrame(blocked)
+
   let first = host.beginGpuFrame()
   doAssert display.queueGpuDisplayFrame(rows, first)
   host.endGpuFrame(first)
@@ -438,7 +453,7 @@ proc verifyHybridDisplayPixels(host: GpuHost) =
   doAssert host.releaseGpuResource(rows)
   doAssert host.releaseGpuResource(target)
   doAssert host.closeGpuNamespace(ns)
-  echo "Hybrid GPU display: pixels, deferred close, and same-frame readback retry passed"
+  echo "Hybrid GPU display: preflight, deferred close, and readback retry pixels passed"
 
 proc verifyHybridDisplayRecovery(host: GpuHost) =
   let ns = host.createGpuNamespace("hybrid-display-recovery", budget())
