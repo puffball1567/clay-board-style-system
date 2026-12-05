@@ -80,6 +80,7 @@ type MockGpuContext = ref object of GpuBackendContext
   requestReadbackStatus: GpuBackendStatus
   requestBufferReadbackStatus: GpuBackendStatus
   pollReadbackStatus: GpuBackendStatus
+  failReadbackPoll: int
   resolvePresentationTextureStatus: GpuBackendStatus
   ownedOpens: int
   borrowedAttaches: int
@@ -616,6 +617,8 @@ proc pollReadback(
   discard completionToken
   let state = context.mock
   inc state.readbackPolls
+  if state.readbackPolls == state.failReadbackPoll:
+    return gbsFailed
   ready = state.readbackReady
   if state.pollReadbackStatus == gbsDeviceLost:
     state.discardPendingReadbacks(writeBeforeDiscard = false)
@@ -7266,6 +7269,55 @@ suite "GPU display surface negotiation and UI":
     check display.collectGpuDisplayFrame()
     check display.closeGpuDisplaySurface()
     check host.releaseGpuResource(source)
+    host.close()
+
+  test "hybrid collection retries a readback poll failure without losing pixels":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    context.deferReadbackWrites = true
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("hybrid-poll-retry",
+      GpuResourceBudget(persistentBytes: 40, readbackBytesPerFrame: 16,
+        workUnitsPerFrame: 4, maxResources: 5))
+    var config = defaultGpuDisplaySurfaceConfig(2, 1)
+    config.bufferCount = 2
+    config.fallback = gdsfRequireHybrid
+    let display = host.newGpuDisplaySurface(namespace, config)
+    let canvas = display.readbackSurface()
+    let direct = display.directSurface()
+    let descriptor = textureDescriptor(2, 1, usage = {gtuSampled, gtuBlitSource})
+    let first = host.createGpuTexture(namespace, descriptor)
+    let second = host.createGpuTexture(namespace, descriptor)
+    let ui = initUiRoot()
+    let handle = ui.gpuDisplaySurface(display)
+    discard ui.consumeInvalidation()
+    let frame = host.beginGpuFrame()
+    require handle.queueGpuFrame(first, frame)
+    require handle.queueGpuFrame(second, frame)
+    host.endGpuFrame(frame)
+    require canvas.cancelGpuCanvasFrame(2)
+
+    context.readbackReady = true
+    context.failReadbackPoll = 2
+    expect GpuHostError:
+      discard handle.collectGpuFrame()
+    check context.readbackPolls == 2
+    check host.pendingGpuReadbackCount(namespace) == 2
+    check canvas.pendingFrameCount == 2
+    check canvas.completedFrameNumber == 0
+    check direct.presentedRevision == 0
+    check ui.consumeInvalidation().domains == {}
+
+    check handle.collectGpuFrame()
+    check context.readbackPolls == 3
+    check host.pendingGpuReadbackCount(namespace) == 0
+    check canvas.completedFrameNumber == 2
+    check canvas.rasterSurface.pixels == @[0'u8, 1, 2, 3, 4, 5, 6, 7]
+    check direct.presentedRevision == 2
+    check ui.consumeInvalidation().domains == {ddPaint}
+    check not handle.collectGpuFrame()
+    check display.closeGpuDisplaySurface()
+    check host.closeGpuNamespace(namespace)
     host.close()
 
   test "hybrid close discards pending work from a lost generation":

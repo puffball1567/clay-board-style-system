@@ -370,14 +370,11 @@ proc collectGpuCanvasFrame*(canvas: GpuCanvasSurface): bool {.discardable.} =
   if canvas.completedFrameNumber >
       high(uint64) - uint64(canvas.pendingOrder.len):
     raise newException(ValueError, "GPU canvas frame number space exhausted")
-  var latest: GpuReadbackData
-  var latestAlphaMode = gcamStraight
-  var completed = 0
-  var publishable = false
-  while canvas.pendingOrder.len > 0:
-    let slotIndex = canvas.pendingOrder[0]
-    let state = canvas.host.gpuReadbackState(canvas.slots[slotIndex].readback)
-    case state
+  # Poll the ready prefix before taking any pixels. A later poll can fail
+  # while the earlier ready readbacks are still available for the next call.
+  var readyCount = 0
+  for slotIndex in canvas.pendingOrder:
+    case canvas.host.gpuReadbackState(canvas.slots[slotIndex].readback)
     of grsPending:
       break
     of grsInvalid:
@@ -389,18 +386,24 @@ proc collectGpuCanvasFrame*(canvas: GpuCanvasSurface): bool {.discardable.} =
         "GPU canvas readback became invalid and the canvas must be recreated"
       )
     of grsReady:
-      var data: GpuReadbackData
-      if not canvas.host.tryTakeGpuReadback(
-          canvas.slots[slotIndex].readback, data
-      ):
-        break
-      canvas.slots[slotIndex].pending = false
-      canvas.pendingOrder.delete(0)
-      if not canvas.slots[slotIndex].cancelled:
-        latest = move(data)
-        latestAlphaMode = canvas.slots[slotIndex].alphaMode
-        publishable = true
-      inc completed
+      inc readyCount
+
+  var latest: GpuReadbackData
+  var latestAlphaMode = gcamStraight
+  var completed = 0
+  var publishable = false
+  while completed < readyCount:
+    let slotIndex = canvas.pendingOrder[0]
+    var data: GpuReadbackData
+    if not canvas.host.tryTakeGpuReadback(canvas.slots[slotIndex].readback, data):
+      break
+    canvas.slots[slotIndex].pending = false
+    canvas.pendingOrder.delete(0)
+    if not canvas.slots[slotIndex].cancelled:
+      latest = move(data)
+      latestAlphaMode = canvas.slots[slotIndex].alphaMode
+      publishable = true
+    inc completed
 
   if completed == 0:
     return false
