@@ -55,6 +55,10 @@ Hybrid submission checks the source's blit usage, pending readback limit,
 frame budget, and view capacity before reserving a direct slot. If a backend
 fails after reservation, cancellation keeps the source retained through its
 ordered frame boundary.
+If a readback poll fails while the host remains ready, collection reports the
+error and keeps the ready readbacks available for retry. Hybrid collection
+advances its direct revision after the readback poll succeeds, so a retry can
+deliver the paint invalidation.
 
 ## GPU RGB matrix postprocess
 

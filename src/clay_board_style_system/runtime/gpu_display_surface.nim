@@ -318,8 +318,8 @@ proc collectGpuDisplayFrame*(surface: GpuDisplaySurface): bool {.discardable.} =
   of gdspReadback:
     surface.readbackValue.collectGpuCanvasFrame()
   of gdspHybrid:
-    let directChanged = surface.directValue.collectGpuDirectSurfaceFrame()
     let rasterChanged = surface.readbackValue.collectGpuCanvasFrame()
+    let directChanged = surface.directValue.collectGpuDirectSurfaceFrame()
     directChanged or rasterChanged
 
 proc closeGpuDisplaySurface*(surface: GpuDisplaySurface): bool {.discardable.} =
