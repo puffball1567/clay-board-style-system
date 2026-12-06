@@ -102,22 +102,26 @@ proc replaceFilterChain*(
   surface.chain = chain
   true
 
-proc canQueueGpuFilterDisplayFrame*(surface: GpuFilterDisplay): bool =
-  ## Check display and output-ring pressure before drawing a GPU source.
+proc availableOutput(surface: GpuFilterDisplay): int =
   if surface.isStale:
     raise newException(GpuHostError, "GPU filter display is stale")
   let display = surface.display
   let config = display.config()
   if display.path in {gdspDirect, gdspHybrid} and
       display.directSurface().retainedFrameCount() >= config.bufferCount:
-    return false
+    return -1
   if display.path in {gdspReadback, gdspHybrid} and
       display.readbackSurface().pendingFrameCount() >= config.bufferCount:
-    return false
-  for output in surface.outputs:
-    if not surface.host.isGpuResourcePresentationRetained(output):
-      return true
-  false
+    return -1
+  for offset in 0 ..< surface.outputs.len:
+    let index = (surface.nextOutput + offset) mod surface.outputs.len
+    if not surface.host.isGpuResourcePresentationRetained(surface.outputs[index]):
+      return index
+  -1
+
+proc canQueueGpuFilterDisplayFrame*(surface: GpuFilterDisplay): bool =
+  ## Check display and output-ring pressure before drawing a GPU source.
+  surface.availableOutput() >= 0
 
 proc queueGpuFilterDisplayFrame*(
     surface: GpuFilterDisplay;
@@ -131,19 +135,27 @@ proc queueGpuFilterDisplayFrame*(
   if not surface.host.isGpuFrameActive(frame):
     raise newException(GpuHostError,
       "GPU filter display requires its active host frame")
-  if not surface.canQueueGpuFilterDisplayFrame():
-    return false
-  var selected = -1
-  for offset in 0 ..< surface.outputs.len:
-    let index = (surface.nextOutput + offset) mod surface.outputs.len
-    if not surface.host.isGpuResourcePresentationRetained(surface.outputs[index]):
-      selected = index
-      break
+  let selected = surface.availableOutput()
   if selected < 0:
     return false
   if not surface.display.queueFilteredGpuDisplayFrame(surface.chain,
       source, surface.outputs[selected], surface.scratch, frame,
       sourceAlphaMode):
+    return false
+  surface.nextOutput = (selected + 1) mod surface.outputs.len
+  true
+
+proc renderGpuFilterDisplayFrame*(
+    surface: GpuFilterDisplay;
+    source: GpuResourceHandle;
+    drawSource: proc();
+    sourceAlphaMode: GpuAlphaMode
+): bool =
+  ## Render a new source revision and publish only after its frame is accepted.
+  let selected = surface.availableOutput()
+  if selected < 0 or not surface.display.renderFilteredGpuDisplayFrame(
+      surface.chain, source, surface.outputs[selected], surface.scratch,
+      drawSource, sourceAlphaMode):
     return false
   surface.nextOutput = (selected + 1) mod surface.outputs.len
   true

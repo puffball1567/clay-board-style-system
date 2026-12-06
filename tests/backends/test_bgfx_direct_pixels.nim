@@ -2606,45 +2606,56 @@ proc verifyFilteredMotionScenePixels(host: GpuHost;
   ])
   let chain = host.newGpuFilterChain(ns,
     [colorMatrixStage(swapRedBlue)], colorMatrix = matrix)
-  let scene = newMotionScene(motionSceneSnapshot(size(16, 16), [
+  let snapshot = motionSceneSnapshot(size(16, 16), [
     motionAnnularSector(MotionObjectId(1), rect(2, 2, 12, 12),
       rgba(1, 0, 0, 1), 0, PI.float32 * 0.5'f32,
-      innerRadius = 0.5)]))
-  var config = defaultGpuMotionSceneFilterDisplayConfig(16, 16)
-  config.bufferCount = 2
-  config.fallback = gdsfRequireReadback
-  let renderer = host.newGpuMotionSceneFilterDisplay(ns, scene, chain, config,
-    compileShader(gpuMotionRectVertexSource(), shaderc,
-      shaderIncludes, workDirectory),
-    compileShader(gpuMotionRectFragmentSource(), shaderc,
-      shaderIncludes, workDirectory))
-  let display = renderer.displaySurface()
-  proc drain() =
-    for attempt in 0 ..< 64:
-      discard attempt
-      pumpWindow()
-      discard renderer.collectFrame()
-      if display.readbackSurface().pendingFrameCount() == 0:
-        return
-      let progress = host.beginGpuFrame()
-      host.endGpuFrame(progress)
-    raise newException(IOError, "filtered Motion Scene readback did not drain")
-  doAssert renderer.queueFrame()
-  drain()
-  let pixels = display.readbackSurface().rasterSurface().pixels
-  pixels.requireRasterPixel(16, 12, 10,
-    Pixel(blue: 255, alpha: 255), "filtered Motion Scene band")
-  pixels.requireRasterPixel(16, 9, 9, Pixel(),
-    "filtered Motion Scene hole")
-  discard scene.replaceSnapshot(motionSceneSnapshot(size(16, 16), []))
-  doAssert renderer.queueFrame()
-  drain()
-  display.readbackSurface().rasterSurface().pixels.requireRasterPixel(
-    16, 12, 10, Pixel(), "filtered Motion Scene empty revision")
-  doAssert renderer.close()
+      innerRadius = 0.5)])
+  let vertex = compileShader(gpuMotionRectVertexSource(), shaderc,
+    shaderIncludes, workDirectory)
+  let fragment = compileShader(gpuMotionRectFragmentSource(), shaderc,
+    shaderIncludes, workDirectory)
+  for fallback in [gdsfRequireDirect, gdsfRequireReadback, gdsfRequireHybrid]:
+    let scene = newMotionScene(snapshot)
+    var config = defaultGpuMotionSceneFilterDisplayConfig(16, 16)
+    config.bufferCount = 2
+    config.fallback = fallback
+    let renderer = host.newGpuMotionSceneFilterDisplay(ns, scene, chain, config,
+      vertex, fragment)
+    let display = renderer.displaySurface()
+    let direct = display.directSurface()
+    let canvas = display.readbackSurface()
+    proc drain() =
+      for attempt in 0 ..< 64:
+        discard attempt
+        pumpWindow()
+        discard renderer.collectFrame()
+        if direct.pendingFrameCount() == 0 and canvas.pendingFrameCount() == 0:
+          return
+        let progress = host.beginGpuFrame()
+        host.endGpuFrame(progress)
+      raise newException(IOError, "filtered Motion Scene display did not drain")
+    proc checkPixels(expectedBand: Pixel) =
+      if not direct.isNil:
+        var frame = direct.acquireGpuDirectSurfaceFrame().get
+        let pixels = host.readPixels(ns, frame.resource, 16, 16)
+        pixels.requirePixel(12, 10, expectedBand, "direct filtered Motion Scene band")
+        pixels.requirePixel(9, 9, Pixel(), "direct filtered Motion Scene hole")
+        doAssert frame.release()
+      if not canvas.isNil:
+        let pixels = canvas.rasterSurface().pixels
+        pixels.requireRasterPixel(16, 12, 10, expectedBand, "filtered Motion Scene band")
+        pixels.requireRasterPixel(16, 9, 9, Pixel(), "filtered Motion Scene hole")
+    doAssert renderer.queueFrame()
+    drain()
+    checkPixels(Pixel(blue: 255, alpha: 255))
+    discard scene.replaceSnapshot(motionSceneSnapshot(size(16, 16), []))
+    doAssert renderer.queueFrame()
+    drain()
+    checkPixels(Pixel())
+    doAssert renderer.close()
   matrix.release()
   doAssert host.closeGpuNamespace(ns)
-  echo "Filtered Motion Scene: GPU shape, effect, and readback pixels passed"
+  echo "Filtered Motion Scene: direct, readback, and hybrid pixels passed"
 
 proc verifyMotionSceneDirect(host: GpuHost;
     shaderc, shaderIncludes, workDirectory: string) =

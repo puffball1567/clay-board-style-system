@@ -284,6 +284,9 @@ the filter display's scratch and output targets. It borrows the filter chain and
 its materials. The scene viewport must match the display dimensions. The
 filter runs on premultiplied RGBA before presentation or readback. A full
 display ring defers a revision before drawing; `collectGpuFrame` retries it.
+The previous output stays available if the host rejects the replacement frame.
+Any readback from the rejected frame drains without changing the displayed
+pixels.
 Call `requestRefresh` when a filter input changes without a scene revision, or
 `replaceFilterChain` to reprocess the current scene with another chain. Drain
 pending frames and release UI presentation leases before closing the renderer.
