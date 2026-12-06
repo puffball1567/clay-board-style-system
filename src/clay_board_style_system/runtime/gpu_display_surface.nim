@@ -262,16 +262,14 @@ proc queueGpuDisplayFrame*(
       raise
     true
 
-proc queueFilteredGpuDisplayFrame*(
+proc submitGpuDisplayFilters(
     surface: GpuDisplaySurface;
     chain: GpuFilterChain;
     source, destination: GpuResourceHandle;
     scratch: array[3, GpuResourceHandle];
     completion: GpuFrameToken;
     sourceAlphaMode = gcamStraight
-): bool {.discardable.} =
-  ## Filter a GPU-owned image and queue its premultiplied result for the
-  ## negotiated direct, readback, or hybrid UI display path.
+): bool =
   if surface.isNil or surface.closedValue:
     return false
   if surface.configValue.format != gtfRgba8 or
@@ -307,7 +305,57 @@ proc queueFilteredGpuDisplayFrame*(
     return false
   surface.validateGpuDisplayFrameWork(chain.requiredWorkUnits())
   discard chain.submit(source, destination, scratch, sourceAlphaMode)
-  surface.queueGpuDisplayFrame(destination, completion)
+  true
+
+proc queueFilteredGpuDisplayFrame*(
+    surface: GpuDisplaySurface;
+    chain: GpuFilterChain;
+    source, destination: GpuResourceHandle;
+    scratch: array[3, GpuResourceHandle];
+    completion: GpuFrameToken;
+    sourceAlphaMode = gcamStraight
+): bool {.discardable.} =
+  ## Filter a GPU-owned image in the caller's frame and queue its result.
+  surface.submitGpuDisplayFilters(chain, source, destination, scratch,
+    completion, sourceAlphaMode) and
+    surface.queueGpuDisplayFrame(destination, completion)
+
+proc renderFilteredGpuDisplayFrame*(
+    surface: GpuDisplaySurface;
+    chain: GpuFilterChain;
+    source, destination: GpuResourceHandle;
+    scratch: array[3, GpuResourceHandle];
+    drawSource: proc();
+    sourceAlphaMode: GpuAlphaMode
+): bool =
+  ## Own the frame boundary from drawing the source through publication.
+  if surface.isClosed:
+    return false
+  let host = surface.host
+  let canvas = surface.readbackValue
+  var readbackFrame = 0'u64
+  try:
+    let frame = host.beginGpuFrame()
+    try:
+      drawSource()
+      if not surface.submitGpuDisplayFilters(chain, source, destination,
+          scratch, frame, sourceAlphaMode):
+        return false
+      if not canvas.isNil:
+        if not canvas.queueGpuCanvasFrameFrom(destination):
+          return false
+        readbackFrame = canvas.queuedFrameNumber()
+    finally:
+      if host.isGpuFrameActive(frame):
+        host.endGpuFrame(frame)
+    let direct = surface.directValue
+    result = direct.isNil or
+      direct.queueGpuDirectSurfaceFrame(destination, frame)
+  finally:
+    if not result and readbackFrame != 0 and host.isReady():
+      # The backend can still be writing to the readback buffer. Drain it
+      # through the normal Canvas collector without publishing its pixels.
+      discard canvas.cancelGpuCanvasFrame(readbackFrame)
 
 proc collectGpuDisplayFrame*(surface: GpuDisplaySurface): bool {.discardable.} =
   if surface.isNil or surface.closedValue:

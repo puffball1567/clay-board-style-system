@@ -112,6 +112,7 @@ proc queueFrame*(renderer: GpuMotionSceneFilterDisplay): bool {.discardable.} =
     raise newException(ValueError, "Motion Scene GPU images require an image shader artifact")
   if not renderer.filtered.canQueueGpuFilterDisplayFrame():
     return false
+  let revision = renderer.sceneValue.revision
   discard renderer.batch.sync(renderer.host, renderer.namespace,
     renderer.sceneValue)
   let pass = GpuGraphicsPassDescriptor(
@@ -119,24 +120,18 @@ proc queueFrame*(renderer: GpuMotionSceneFilterDisplay): bool {.discardable.} =
     renderTarget: renderer.sourceTarget,
     clearColorEnabled: true,
     clearColor: GpuClearColor(alpha: 0))
-  let frame = renderer.host.beginGpuFrame()
-  var queued = false
-  try:
+  proc drawSource() =
     if renderer.batch.instanceBinding().instanceCount == 0:
       renderer.host.clearGpuGraphicsPass(renderer.namespace, pass)
     else:
       discard submitMotionScene(renderer.material, renderer.imageMaterial,
         renderer.batch, pass)
-    queued = renderer.filtered.queueGpuFilterDisplayFrame(
-      renderer.sourceTarget, frame, gcamPremultiplied)
-  finally:
-    if renderer.host.isGpuFrameActive(frame):
-      renderer.host.endGpuFrame(frame)
-  if queued:
-    renderer.queuedRevision = renderer.sceneValue.revision
+  result = renderer.filtered.renderGpuFilterDisplayFrame(
+    renderer.sourceTarget, drawSource, gcamPremultiplied)
+  if result:
+    renderer.queuedRevision = revision
     renderer.hasQueuedFrame = true
     renderer.refreshPending = false
-  queued
 
 proc collectFrame*(renderer: GpuMotionSceneFilterDisplay): bool {.discardable.} =
   if renderer.isClosed:

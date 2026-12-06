@@ -21,6 +21,9 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Fixed
 
+- Filtered Motion Scene displays preserve the previous output when the GPU
+  host rejects the replacement frame, including the hybrid readback fallback.
+
 - Direct Motion Scene rendering keeps the previous frame available when its
   replacement draw or host frame is rejected.
 

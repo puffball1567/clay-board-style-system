@@ -10679,6 +10679,86 @@ suite "GPU instanced draws":
     check host.closeGpuNamespace(namespace)
     host.close()
 
+  test "filtered Motion Scene discards rejected output on every display path":
+    for fallback in [gdsfRequireDirect, gdsfRequireReadback, gdsfRequireHybrid]:
+      let context = newContext()
+      context.enableDirectPresentation(maxBuffers = 2)
+      context.deferReadbackWrites = true
+      let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+      let namespace = host.createGpuNamespace("motion-filtered-rejected",
+        GpuResourceBudget(persistentBytes: 65536,
+          readbackBytesPerFrame: 1024,
+          workUnitsPerFrame: 8, maxResources: 32))
+      proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+        GpuShaderArtifact(
+          descriptor: GpuShaderDescriptor(stage: source.stage),
+          bindingLayout: source.gpuShaderBindingLayout(),
+          bytecode: @[1'u8], sourceHash: source.gpuShaderSourceHash())
+      let matrix = host.newGpuColorMatrixMaterial(namespace,
+        artifact(gpuColorMatrixVertexSource()),
+        artifact(gpuColorMatrixFragmentSource()))
+      let chain = host.newGpuFilterChain(namespace,
+        [opacityStage(0.5'f32)], colorMatrix = matrix)
+      let scene = newMotionScene(motionSceneSnapshot(size(8, 8), [
+        motionRect(MotionObjectId(1), rect(1, 1, 3, 3), rgb(1, 0, 0))]))
+      var config = defaultGpuMotionSceneFilterDisplayConfig(8, 8)
+      config.bufferCount = 2
+      config.fallback = fallback
+      let renderer = host.newGpuMotionSceneFilterDisplay(namespace, scene,
+        chain, config, artifact(gpuMotionRectVertexSource()),
+        artifact(gpuMotionRectFragmentSource()))
+      let display = renderer.displaySurface()
+      let direct = display.directSurface()
+      let canvas = display.readbackSurface()
+      let ui = initUiRoot()
+      let view = ui.gpuMotionSceneFilterDisplay(renderer)
+      discard ui.consumeInvalidation()
+      context.readbackSeed = 10
+      require view.publish()
+
+      discard scene.replaceSnapshot(motionSceneSnapshot(size(8, 8), []))
+      context.readbackSeed = 20
+      context.endStatus = gbsFailed
+      expect GpuHostError:
+        discard view.publish()
+      check renderer.hasUnqueuedRevision()
+      check not ui.hasPendingInvalidation
+      if not direct.isNil:
+        check direct.pendingFrameCount == 1
+      if not canvas.isNil:
+        check canvas.pendingFrameCount == 2
+
+      # A later successful boundary and ready readbacks cannot publish the
+      # rejected frame. Collect without automatically resubmitting the scene.
+      context.endStatus = gbsOk
+      let progress = host.beginGpuFrame()
+      host.endGpuFrame(progress)
+      context.readbackReady = true
+      check view.attachment.collectGpuFrame()
+      check ui.consumeInvalidation().domains == {ddPaint}
+      if not direct.isNil:
+        check direct.presentedRevision == 1
+      if not canvas.isNil:
+        check canvas.pendingFrameCount == 0
+        check canvas.rasterSurface().pixels[3] == 13'u8
+      check not view.attachment.collectGpuFrame()
+      check not ui.hasPendingInvalidation
+
+      context.readbackSeed = 40
+      check view.publish()
+      check view.collectGpuFrame()
+      check ui.consumeInvalidation().domains == {ddPaint}
+      if not direct.isNil:
+        check direct.presentedRevision == 2
+      if not canvas.isNil:
+        check canvas.rasterSurface().pixels[3] == 43'u8
+      check not renderer.hasUnqueuedRevision()
+      check renderer.close()
+      matrix.release()
+      check host.gpuNamespaceUsage(namespace).resourceCount == 0
+      check host.closeGpuNamespace(namespace)
+      host.close()
+
   test "direct Motion Scene UI presents revisions without readback or target reuse":
     let context = newContext()
     context.enableDirectPresentation(maxBuffers = 2)
