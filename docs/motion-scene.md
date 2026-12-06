@@ -226,13 +226,14 @@ discard renderer.close()
 The scene viewport must match the canvas dimensions. This path renders
 premultiplied RGBA8 internally and converts completed readback to straight
 RGBA8 pixels for the ordinary Canvas. `publish` submits one instanced
-shape draw, or a clear-only pass when no shapes remain. It cancels an
-obsolete queued readback and applies backpressure when the ring is full; `collectGpuFrame`
-retries the newest revision once a slot becomes available. Collection
-invalidates only the attached Canvas paint. No continuous frame loop is
-started. Compile the built-in shader artifacts for the selected backend before
-constructing the renderer. The CPU Motion Scene attachment remains available
-for hosts without compatible GPU support.
+shape draw, or a clear-only pass when no shapes remain. With a free slot, the
+previous readback stays publishable until the replacement is queued and its
+host frame is accepted. If the ring is full, the renderer cancels its obsolete
+publication and `collectGpuFrame` retries the newest revision once a slot
+becomes available. Collection invalidates only the attached Canvas paint.
+The application drives the frame loop. Compile the built-in shader artifacts
+for the selected backend before constructing the renderer. The CPU Motion
+Scene attachment remains available for hosts without compatible GPU support.
 
 On a host that supports direct render-target presentation, the Motion Scene can
 also stay on the GPU through UI composition:

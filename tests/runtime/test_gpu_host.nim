@@ -10964,6 +10964,58 @@ suite "GPU instanced draws":
     check host.closeGpuNamespace(namespace)
     host.close()
 
+  test "Motion Scene Canvas preserves a pending frame when its replacement fails":
+    let context = newContext()
+    context.deferReadbackWrites = true
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("motion-canvas-failed-replacement",
+      GpuResourceBudget(persistentBytes: 65536, readbackBytesPerFrame: 256,
+        workUnitsPerFrame: 6, maxResources: 12))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8], sourceHash: source.gpuShaderSourceHash())
+    let scene = newMotionScene(motionSceneSnapshot(size(8, 8), [
+      motionRect(MotionObjectId(1), rect(1, 1, 4, 4), rgb(1, 0, 0))]))
+    var config = defaultGpuMotionSceneCanvasConfig(8, 8)
+    config.readbackSlots = 2
+    let renderer = host.newGpuMotionSceneCanvas(namespace, scene, config,
+      artifact(gpuMotionRectVertexSource()), artifact(gpuMotionRectFragmentSource()))
+    let canvas = renderer.canvas()
+    require renderer.queueFrame()
+    discard scene.replaceSnapshot(motionSceneSnapshot(size(8, 8), []))
+    context.requestReadbackStatus = gbsFailed
+    expect GpuHostError:
+      discard renderer.queueFrame()
+    check canvas.queuedFrameNumber == 1
+    check canvas.pendingFrameCount == 1
+    check not host.hasActiveGpuFrame()
+
+    context.requestReadbackStatus = gbsOk
+    context.endStatus = gbsFailed
+    expect GpuHostError:
+      discard renderer.queueFrame()
+    check canvas.queuedFrameNumber == 2
+    check canvas.pendingFrameCount == 2
+    check not host.hasActiveGpuFrame()
+
+    context.readbackReady = true
+    check renderer.collectFrame()
+    check canvas.completedFrameNumber == 2
+    check canvas.rasterSurface.pixels[0 .. 3] == @[0'u8, 85, 170, 3]
+
+    context.endStatus = gbsOk
+    require renderer.queueFrame()
+    check renderer.collectFrame()
+    check canvas.completedFrameNumber == 3
+    check canvas.rasterSurface.pixels[0 .. 3] == @[102'u8, 153, 204, 5]
+    check not renderer.queueFrame()
+    check renderer.close()
+    check host.gpuNamespaceUsage(namespace).resourceCount == 0
+    check host.closeGpuNamespace(namespace)
+    host.close()
+
   test "Motion Scene material owns its pipeline and submits synchronized batches":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned, presentationConfig())

@@ -74,7 +74,8 @@ proc queueFrame*(renderer: GpuMotionSceneCanvas): bool {.discardable.} =
   let revision = renderer.sceneValue.revision
   if renderer.queuedFrameNumber != 0 and renderer.queuedRevision == revision:
     return false
-  let config = renderer.canvasValue.config()
+  let canvas = renderer.canvasValue
+  let config = canvas.config()
   let viewport = renderer.sceneValue.snapshot.viewportSize()
   if viewport.w != float32(config.width) or
       viewport.h != float32(config.height):
@@ -82,16 +83,15 @@ proc queueFrame*(renderer: GpuMotionSceneCanvas): bool {.discardable.} =
   if renderer.sceneValue.snapshot.hasImageObjects() and
       renderer.imageMaterial.isClosed:
     raise newException(ValueError, "Motion Scene GPU images require an image shader artifact")
-  if renderer.queuedFrameNumber != 0:
-    discard renderer.canvasValue.cancelGpuCanvasFrame(
-      renderer.queuedFrameNumber)
-  if renderer.canvasValue.pendingFrameCount() >= config.readbackSlots:
+  if canvas.pendingFrameCount() >= config.readbackSlots:
+    if renderer.queuedFrameNumber != 0:
+      discard canvas.cancelGpuCanvasFrame(renderer.queuedFrameNumber)
     return false
   discard renderer.batch.sync(renderer.host, renderer.namespace,
     renderer.sceneValue)
   let pass = GpuGraphicsPassDescriptor(
     viewport: GpuViewport(width: config.width, height: config.height),
-    renderTarget: renderer.canvasValue.renderTarget(),
+    renderTarget: canvas.renderTarget(),
     clearColorEnabled: true,
     clearColor: GpuClearColor(alpha: 0))
   let frame = renderer.host.beginGpuFrame()
@@ -102,13 +102,22 @@ proc queueFrame*(renderer: GpuMotionSceneCanvas): bool {.discardable.} =
     else:
       discard submitMotionScene(renderer.material, renderer.imageMaterial,
         renderer.batch, pass)
-    queued = renderer.canvasValue.queueGpuCanvasFrame()
+    queued = canvas.queueGpuCanvasFrame()
   finally:
     if renderer.host.isGpuFrameActive(frame):
-      renderer.host.endGpuFrame(frame)
+      try:
+        renderer.host.endGpuFrame(frame)
+      except GpuHostError:
+        if queued and renderer.host.isReady():
+          # Let the transfer drain without publishing the rejected frame.
+          discard canvas.cancelGpuCanvasFrame(canvas.queuedFrameNumber())
+        raise
   if queued:
+    # The previous readback stays publishable until the replacement is queued.
+    if renderer.queuedFrameNumber != 0:
+      discard canvas.cancelGpuCanvasFrame(renderer.queuedFrameNumber)
     renderer.queuedRevision = revision
-    renderer.queuedFrameNumber = renderer.canvasValue.queuedFrameNumber()
+    renderer.queuedFrameNumber = canvas.queuedFrameNumber()
   queued
 
 proc collectFrame*(renderer: GpuMotionSceneCanvas): bool {.discardable.} =

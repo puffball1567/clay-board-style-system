@@ -21,6 +21,9 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Fixed
 
+- Motion Scene GPU Canvas preserves its pending frame if queuing a replacement
+  in an available readback slot fails.
+
 - A transient GPU readback poll error leaves completed pixels queued for retry.
   A hybrid display advances its direct revision once collection can proceed.
 
