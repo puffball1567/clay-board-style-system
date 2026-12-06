@@ -2719,6 +2719,9 @@ proc verifyMotionSceneDirect(host: GpuHost;
     motionTriangle(MotionObjectId(5), vec2(2, 2), vec2(14, 2),
       vec2(2, 14), rgba(0, 1, 0, 1))]))
   doAssert renderer.queueFrame()
+  discard scene.replaceSnapshot(motionSceneSnapshot(size(16, 16), []))
+  doAssert not renderer.queueFrame()
+  doAssert renderer.hasUnqueuedRevision()
   drain()
   var triangle = renderer.surface().acquireGpuDirectSurfaceFrame().get
   let trianglePixels = host.readPixels(ns, triangle.resource, 16, 16)
@@ -2727,7 +2730,6 @@ proc verifyMotionSceneDirect(host: GpuHost;
   trianglePixels.requirePixel(12, 12, Pixel(),
     "direct Motion Scene triangle outside")
   doAssert triangle.release()
-  discard scene.replaceSnapshot(motionSceneSnapshot(size(16, 16), []))
   doAssert renderer.queueFrame()
   drain()
   var empty = renderer.surface().acquireGpuDirectSurfaceFrame().get
