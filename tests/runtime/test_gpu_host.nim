@@ -10767,6 +10767,67 @@ suite "GPU instanced draws":
     check host.closeGpuNamespace(namespace)
     host.close()
 
+  test "direct Motion Scene preserves a pending frame when its replacement fails":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("motion-direct-failed-replacement",
+      GpuResourceBudget(persistentBytes: 65536,
+        workUnitsPerFrame: 6, maxResources: 10))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8], sourceHash: source.gpuShaderSourceHash())
+    let scene = newMotionScene(motionSceneSnapshot(size(8, 8), [
+      motionRect(MotionObjectId(1), rect(1, 1, 4, 4), rgb(1, 0, 0))]))
+    var config = defaultGpuMotionSceneDirectConfig(8, 8)
+    config.bufferCount = 2
+    let renderer = host.newGpuMotionSceneDirect(namespace, scene, config,
+      artifact(gpuMotionRectVertexSource()), artifact(gpuMotionRectFragmentSource()))
+    let surface = renderer.surface()
+    let ui = initUiRoot()
+    let view = ui.gpuMotionSceneDirect(renderer)
+    discard ui.consumeInvalidation()
+    require view.publish()
+    let firstTarget = context.lastGraphicsPass.renderTarget
+
+    discard scene.replaceSnapshot(motionSceneSnapshot(size(8, 8), []))
+    context.touchGraphicsPassStatus = gbsFailed
+    expect GpuHostError:
+      discard view.publish()
+    let replacement = context.lastGraphicsPass.renderTarget
+    check replacement != firstTarget
+    check host.isGpuResourcePresentationRetained(firstTarget)
+    check surface.pendingFrameCount == 1
+
+    context.touchGraphicsPassStatus = gbsOk
+    context.endStatus = gbsFailed
+    expect GpuHostError:
+      discard view.publish()
+    check not host.hasActiveGpuFrame()
+    check host.isGpuResourcePresentationRetained(firstTarget)
+    check not host.isGpuResourcePresentationRetained(replacement)
+    check surface.pendingFrameCount == 1
+    check not ui.hasPendingInvalidation
+    check renderer.hasUnqueuedRevision()
+
+    context.endStatus = gbsOk
+    check view.collectGpuFrame() # Present the previous frame and retry the latest.
+    check surface.presentedRevision == 1
+    check surface.pendingFrameCount == 1
+    check ui.consumeInvalidation().domains == {ddPaint}
+    check view.collectGpuFrame()
+    check surface.presentedRevision == 2
+    check surface.pendingFrameCount == 0
+    check not host.isGpuResourcePresentationRetained(firstTarget)
+    check ui.consumeInvalidation().domains == {ddPaint}
+    check not renderer.hasUnqueuedRevision()
+    check renderer.close()
+    check host.gpuNamespaceUsage(namespace).resourceCount == 0
+    check host.closeGpuNamespace(namespace)
+    host.close()
+
   test "Motion Timeline retries direct presentation after a leased frame retires":
     let context = newContext()
     context.enableDirectPresentation(maxBuffers = 2)

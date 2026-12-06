@@ -98,7 +98,8 @@ proc queueFrame*(renderer: GpuMotionSceneDirect): bool {.discardable.} =
   let revision = renderer.sceneValue.revision
   if renderer.hasQueuedFrame and renderer.queuedRevision == revision:
     return false
-  let config = renderer.surfaceValue.config()
+  let direct = renderer.surfaceValue
+  let config = direct.config()
   let viewport = renderer.sceneValue.snapshot.viewportSize()
   if viewport.w != float32(config.width) or
       viewport.h != float32(config.height):
@@ -106,10 +107,7 @@ proc queueFrame*(renderer: GpuMotionSceneDirect): bool {.discardable.} =
   if renderer.sceneValue.snapshot.hasImageObjects() and
       renderer.imageMaterial.isClosed:
     raise newException(ValueError, "Motion Scene GPU images require an image shader artifact")
-  if renderer.hasQueuedFrame:
-    discard renderer.surfaceValue.cancelGpuDirectSurfaceFrame(
-      renderer.queuedTarget)
-  if renderer.surfaceValue.retainedFrameCount() >= config.bufferCount:
+  if direct.retainedFrameCount() >= config.bufferCount:
     return false
   var target: GpuResourceHandle
   var found = false
@@ -128,22 +126,24 @@ proc queueFrame*(renderer: GpuMotionSceneDirect): bool {.discardable.} =
     clearColorEnabled: true,
     clearColor: GpuClearColor(alpha: 0))
   let frame = renderer.host.beginGpuFrame()
-  var queued = false
   try:
     if renderer.batch.instanceBinding().instanceCount == 0:
       renderer.host.clearGpuGraphicsPass(renderer.namespace, pass)
     else:
       discard submitMotionScene(renderer.material, renderer.imageMaterial,
         renderer.batch, pass)
-    queued = renderer.surfaceValue.queueGpuDirectSurfaceFrame(target, frame)
   finally:
     if renderer.host.isGpuFrameActive(frame):
       renderer.host.endGpuFrame(frame)
-  if queued:
-    renderer.queuedRevision = revision
-    renderer.queuedTarget = target
-    renderer.hasQueuedFrame = true
-  queued
+  # Keep the previous target available until the new frame is accepted.
+  if not direct.queueGpuDirectSurfaceFrame(target, frame):
+    return false
+  if renderer.hasQueuedFrame:
+    discard direct.cancelGpuDirectSurfaceFrame(renderer.queuedTarget)
+  renderer.queuedRevision = revision
+  renderer.queuedTarget = target
+  renderer.hasQueuedFrame = true
+  true
 
 proc collectFrame*(renderer: GpuMotionSceneDirect): bool {.discardable.} =
   if renderer.isClosed:

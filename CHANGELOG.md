@@ -21,6 +21,9 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Fixed
 
+- Direct Motion Scene rendering keeps the previous frame available when its
+  replacement draw or host frame is rejected.
+
 - Motion Scene GPU Canvas preserves its pending frame if queuing a replacement
   in an available readback slot fails.
 
