@@ -1,4 +1,4 @@
-import std/[algorithm, hashes, math, tables]
+import std/[algorithm, atomics, hashes, math, tables]
 
 const
   gpuHostApiVersion* = 21'u32
@@ -204,6 +204,7 @@ type
     asInteger*: bool
 
   GpuNamespaceId* = distinct uint64
+    ## Opaque identifier unique across GPU hosts in this process.
   GpuResourceId* = distinct uint64
   GpuReadbackId* = distinct uint64
   GpuBackendResourceId* = distinct uint64
@@ -828,10 +829,11 @@ type
     activeFrame: bool
     activeSubmission: GpuFrameSubmission
     nextViewOffset: uint16
-    nextNamespaceId: uint64
     namespaces: Table[GpuNamespaceId, GpuNamespaceEntry]
     restorationActive: bool
     restoringNamespace: GpuNamespaceId
+
+var lastGpuNamespaceId: Atomic[uint64]
 
 proc `==`*(a, b: GpuNamespaceId): bool {.borrow.}
 proc hash*(id: GpuNamespaceId): Hash {.borrow.}
@@ -977,7 +979,6 @@ proc openGpuHost*(
     configValue: normalizedConfig,
     generationValue: 1'u64,
     frameOwner: GpuFrameOwner(),
-    nextNamespaceId: 1'u64,
     namespaces: initTable[GpuNamespaceId, GpuNamespaceEntry]()
   )
 
@@ -1302,6 +1303,14 @@ proc restoreGpuHostWithReport*(host: GpuHost): GpuRestoreReport =
 proc restoreGpuHost*(host: GpuHost) =
   discard host.restoreGpuHostWithReport()
 
+proc allocateGpuNamespaceId(): GpuNamespaceId =
+  var previous = lastGpuNamespaceId.load(moRelaxed)
+  while previous < high(uint64):
+    let next = previous + 1'u64
+    if lastGpuNamespaceId.compareExchangeWeak(previous, next, moRelaxed, moRelaxed):
+      return GpuNamespaceId(next)
+  raise newException(GpuHostError, "GPU namespace identifier space exhausted")
+
 proc createGpuNamespace*(
     host: GpuHost;
     name: string;
@@ -1325,11 +1334,7 @@ proc createGpuNamespace*(
       raise newException(GpuHostError, "GPU namespace name is already registered")
   if budget.maxResources == 0:
     raise newException(GpuHostError, "GPU namespace must allow at least one resource")
-  if host.nextNamespaceId == 0:
-    raise newException(GpuHostError, "GPU namespace identifier space exhausted")
-
-  result = GpuNamespaceId(host.nextNamespaceId)
-  inc host.nextNamespaceId
+  result = allocateGpuNamespaceId()
   host.namespaces[result] = GpuNamespaceEntry(
     name: name,
     budget: budget,

@@ -21,6 +21,9 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Fixed
 
+- GPU namespaces use distinct IDs across hosts, preventing foreign resource and
+  readback handles from matching local objects.
+
 - A GPU frame rejected by the host cannot be queued for direct display after
   a later frame succeeds. Frame tokens are valid only on their issuing host
   and device generation.
