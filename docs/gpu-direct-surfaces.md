@@ -514,6 +514,9 @@ and view capacity. A full display or readback ring returns `false` before
 uploading. If a budget limit is insufficient, the call raises `GpuHostError`
 without uploading or drawing; the published revision remains pending for a
 later frame.
+If the host rejects the frame boundary, the previous output stays visible.
+Readbacks from that frame drain without replacing the visible pixels. The next
+queue call retries the filter work and any needed upload for the current revision.
 Call `filtered.replaceSource(nextRaster)` to switch to another `RasterSurface`
 of the same dimensions while keeping the display and Style registrations.
 The next queued frame uploads the complete replacement once; subsequent

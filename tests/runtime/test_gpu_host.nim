@@ -9284,6 +9284,108 @@ suite "GPU-owned filter display":
     host.close()
 
 suite "GPU raster filter display":
+  test "a rejected raster filter frame preserves display pixels and retries uploads":
+    for fallback in [gdsfRequireDirect, gdsfRequireReadback, gdsfRequireHybrid]:
+      checkpoint $fallback
+      let context = newContext()
+      context.enableDirectPresentation(maxBuffers = 2)
+      context.deferReadbackWrites = true
+      let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+      let namespace = host.createGpuNamespace("raster-filter-rejected-frame",
+        GpuResourceBudget(persistentBytes: 65536, transientBytesPerFrame: 4,
+          readbackBytesPerFrame: 16, workUnitsPerFrame: 8, maxResources: 32))
+      proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+        GpuShaderArtifact(
+          descriptor: GpuShaderDescriptor(stage: source.stage),
+          bindingLayout: source.gpuShaderBindingLayout(),
+          bytecode: @[1'u8], sourceHash: source.gpuShaderSourceHash())
+      let material = host.newGpuColorMatrixMaterial(namespace,
+        artifact(gpuColorMatrixVertexSource()),
+        artifact(gpuColorMatrixFragmentSource()))
+      let chain = host.newGpuFilterChain(namespace,
+        [opacityStage(0.5'f32)], colorMatrix = material)
+      let raster = newRasterSurface(2, 2, [255'u8, 0, 0, 255])
+      var config = defaultGpuRasterFilterDisplayConfig(2, 2)
+      config.bufferCount = 2
+      config.fallback = fallback
+      let filtered = host.newGpuRasterFilterDisplay(namespace, raster, chain, config)
+      let display = filtered.displaySurface()
+      let direct = display.directSurface()
+      let canvas = display.readbackSurface()
+      let ui = initUiRoot()
+      let view = ui.gpuDisplaySurface(display)
+      discard ui.consumeInvalidation()
+
+      let initialRevision = raster.revision
+      context.readbackSeed = 10
+      context.readbackReady = true
+      let first = host.beginGpuFrame()
+      require filtered.queueUpdatedGpuRasterFrame(first)
+      host.endGpuFrame(first)
+      check view.collectGpuFrame()
+      discard ui.consumeInvalidation()
+
+      raster.updateRegion(rasterRegion(1, 1, 1, 1), @[0'u8, 255, 0, 255])
+      require raster.publish()
+      context.readbackSeed = 20
+      let rejected = host.beginGpuFrame()
+      require filtered.queueUpdatedGpuRasterFrame(rejected)
+      check not view.collectGpuFrame()
+      context.endStatus = gbsFailed
+      expect GpuHostError:
+        host.endGpuFrame(rejected)
+      check filtered.lastQueuedRevision == initialRevision
+      check context.textureUpdates == 1
+
+      if not canvas.isNil:
+        context.readbackReady = false
+        check not view.collectGpuFrame()
+        check canvas.pendingFrameCount == 1
+
+      context.endStatus = gbsOk
+      let progress = host.beginGpuFrame()
+      host.endGpuFrame(progress)
+      context.readbackReady = true
+      check not view.collectGpuFrame()
+      check not ui.hasPendingInvalidation
+      if not direct.isNil:
+        check direct.presentedRevision == 1
+        check direct.retainedFrameCount == 1
+      if not canvas.isNil:
+        check canvas.pendingFrameCount == 0
+        check canvas.rasterSurface().pixels[3] == 13'u8
+
+      context.readbackSeed = 40
+      let retry = host.beginGpuFrame()
+      check filtered.queueUpdatedGpuRasterFrame(retry)
+      host.endGpuFrame(retry)
+      check view.collectGpuFrame()
+      check ui.consumeInvalidation().domains == {ddPaint}
+      check filtered.lastQueuedRevision == raster.revision
+      check context.textureUpdates == 2
+      check context.lastTextureUpdateRegion ==
+        GpuTextureUpdateRegion(x: 1, y: 1, width: 1, height: 1)
+      if not canvas.isNil:
+        check canvas.rasterSurface().pixels[3] == 43'u8
+
+      check filtered.requestReprocess()
+      let rejectedRefresh = host.beginGpuFrame()
+      check filtered.queueUpdatedGpuRasterFrame(rejectedRefresh)
+      context.endStatus = gbsFailed
+      expect GpuHostError:
+        host.endGpuFrame(rejectedRefresh)
+      context.endStatus = gbsOk
+      let retryRefresh = host.beginGpuFrame()
+      check filtered.queueUpdatedGpuRasterFrame(retryRefresh)
+      host.endGpuFrame(retryRefresh)
+      check view.collectGpuFrame()
+      check context.textureUpdates == 2
+      check filtered.closeGpuRasterFilterDisplay()
+      material.release()
+      check host.gpuNamespaceUsage(namespace).resourceCount == 0
+      check host.closeGpuNamespace(namespace)
+      host.close()
+
   test "readback budget and slot pressure reject before filtering":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)

@@ -496,6 +496,14 @@ type
     number*: uint64
     generation*: uint64
 
+  GpuFrameSubmissionState* = enum
+    gfssPending,
+    gfssAccepted,
+    gfssRejected
+
+  GpuFrameSubmission* = ref object
+    stateValue: GpuFrameSubmissionState
+
   GpuNamespaceRestoreStatus* = enum
     gnrsSkipped,
     gnrsRestored,
@@ -812,6 +820,7 @@ type
     frameNumber: uint64
     completedFrameNumber: uint64
     activeFrame: bool
+    activeSubmission: GpuFrameSubmission
     nextViewOffset: uint16
     nextNamespaceId: uint64
     namespaces: Table[GpuNamespaceId, GpuNamespaceEntry]
@@ -1040,6 +1049,11 @@ proc destroyNamespaceResources(host: GpuHost; id: GpuNamespaceId) =
           entry.kind
         )
 
+proc finishGpuFrameSubmission(host: GpuHost; state: GpuFrameSubmissionState) =
+  if not host.activeSubmission.isNil:
+    host.activeSubmission.stateValue = state
+    host.activeSubmission = nil
+
 proc close*(host: GpuHost) =
   if host.isNil or host.stateValue == ghsClosed:
     return
@@ -1065,6 +1079,7 @@ proc close*(host: GpuHost) =
         )
 
   host.activeFrame = false
+  host.finishGpuFrameSubmission(gfssRejected)
   var namespaceIds: seq[GpuNamespaceId]
   for id in host.namespaces.keys:
     namespaceIds.add id
@@ -1093,6 +1108,7 @@ proc invalidateResources(host: GpuHost) =
 
 proc enterDeviceLost(host: GpuHost) =
   host.activeFrame = false
+  host.finishGpuFrameSubmission(gfssRejected)
   host.stateValue = ghsDeviceLost
   inc host.generationValue
   if host.generationValue == 0:
@@ -1134,21 +1150,31 @@ proc endGpuFrame*(host: GpuHost; token: GpuFrameToken) =
   if token.number != host.frameNumber or token.generation != host.generationValue:
     raise newException(GpuHostError, "GPU frame token is stale")
 
-  if not host.backend.endFrame.isNil:
-    let status = host.backend.endFrame(host.backend.context, host.frameNumber)
-    host.activeFrame = false
-    if status == gbsDeviceLost:
-      host.enterDeviceLost()
-    raiseForStatus(status)
-    host.completedFrameNumber = token.number
-    return
+  let status =
+    if host.backend.endFrame.isNil: gbsOk
+    else: host.backend.endFrame(host.backend.context, host.frameNumber)
   host.activeFrame = false
+  host.finishGpuFrameSubmission(
+    if status == gbsOk: gfssAccepted else: gfssRejected)
+  if status == gbsDeviceLost:
+    host.enterDeviceLost()
+  raiseForStatus(status)
   host.completedFrameNumber = token.number
 
+proc trackGpuFrameSubmission*(host: GpuHost): GpuFrameSubmission =
+  ## Share the exact outcome among resources submitted in the active frame.
+  if not host.hasActiveGpuFrame():
+    raise newException(GpuHostError, "no GPU frame is active")
+  if host.activeSubmission.isNil:
+    host.activeSubmission = GpuFrameSubmission(stateValue: gfssPending)
+  host.activeSubmission
+
+proc submissionState*(submission: GpuFrameSubmission): GpuFrameSubmissionState =
+  if submission.isNil: gfssAccepted else: submission.stateValue
+
 proc isGpuFrameComplete*(host: GpuHost; token: GpuFrameToken): bool =
-  ## Completion here means that the backend accepted the frame boundary. Work
-  ## submitted on the same device can be consumed by a later ordered frame
-  ## without a CPU wait; it is not a cross-device fence.
+  ## Tests the accepted frame watermark for same-device ordering, not the
+  ## outcome of an individual submission or a cross-device fence.
   not host.isNil and host.stateValue == ghsReady and
     token.generation == host.generationValue and token.number != 0 and
     token.number <= host.completedFrameNumber

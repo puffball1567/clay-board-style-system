@@ -29,6 +29,9 @@ type
     textureValue: GpuResourceHandle
     uploadedRevisionValue: uint64
     forceFullUploadValue: bool
+    uploadSubmission: GpuFrameSubmission
+    previousUploadedRevision: uint64
+    previousForceFullUpload: bool
     closedValue: bool
 
 proc defaultGpuRasterTextureConfig*(): GpuRasterTextureConfig =
@@ -131,7 +134,15 @@ proc texture*(surface: GpuRasterTexture): GpuResourceHandle =
   surface.textureValue
 
 proc uploadedRevision*(surface: GpuRasterTexture): uint64 =
-  if surface.isNil: 0'u64 else: surface.uploadedRevisionValue
+  if surface.isNil: 0'u64
+  elif surface.uploadSubmission.submissionState == gfssRejected:
+    surface.previousUploadedRevision
+  else: surface.uploadedRevisionValue
+
+proc needsFullUpload(surface: GpuRasterTexture): bool =
+  if surface.uploadSubmission.submissionState == gfssRejected:
+    surface.previousForceFullUpload
+  else: surface.forceFullUploadValue
 
 proc replaceSource*(
     surface: GpuRasterTexture; source: RasterSurface
@@ -148,6 +159,7 @@ proc replaceSource*(
   surface.sourceValue = source
   surface.uploadedRevisionValue = 0
   surface.forceFullUploadValue = true
+  surface.uploadSubmission = nil
   true
 
 proc pendingGpuRasterTextureSync*(
@@ -156,16 +168,16 @@ proc pendingGpuRasterTextureSync*(
   ## Estimate the next upload without consuming frame work or changing state.
   surface.requireOpen()
   let revision = surface.sourceValue.revision
+  let uploaded = surface.uploadedRevision()
   result.revision = revision
-  if revision == surface.uploadedRevisionValue:
+  if revision == uploaded:
     return
-  if revision < surface.uploadedRevisionValue:
+  if revision < uploaded:
     raise newException(GpuHostError, "GPU raster texture revision moved backwards")
 
-  let consecutive = surface.uploadedRevisionValue < high(uint64) and
-    surface.uploadedRevisionValue + 1 == revision
+  let consecutive = uploaded + 1 == revision
   let dirtyCount = surface.sourceValue.dirtyRegionCount
-  if not surface.forceFullUploadValue and consecutive and dirtyCount > 0 and
+  if not surface.needsFullUpload() and consecutive and dirtyCount > 0 and
       dirtyCount <= surface.configValue.maxPartialRegions:
     let sourceStride = surface.sourceValue.width * RasterBytesPerPixel
     var uploadBytes = 0'u64
@@ -217,6 +229,11 @@ proc syncGpuRasterTexture*(
     surface.host.updateGpuTexture(surface.textureValue,
       surface.sourceValue.pixels)
 
+  let submission = surface.host.trackGpuFrameSubmission()
+  if surface.uploadSubmission != submission:
+    surface.previousUploadedRevision = surface.uploadedRevision()
+    surface.previousForceFullUpload = surface.needsFullUpload()
+    surface.uploadSubmission = submission
   surface.uploadedRevisionValue = result.revision
   surface.forceFullUploadValue = false
 

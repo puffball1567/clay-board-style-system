@@ -24,6 +24,7 @@ type
     cancelled: bool
     frameNumber: uint64
     readback: GpuReadbackHandle
+    submission: GpuFrameSubmission
 
   GpuCanvasSurface* = ref object
     host: GpuHost
@@ -235,6 +236,7 @@ proc queueGpuCanvasFrameFrom*(
   canvas.host.copyGpuTexture(canvas.namespace, source, texture)
   let readback = canvas.host.requestGpuReadback(canvas.namespace, texture)
   canvas.slots[slotIndex].readback = readback
+  canvas.slots[slotIndex].submission = canvas.host.trackGpuFrameSubmission()
   canvas.slots[slotIndex].alphaMode = sourceAlphaMode
   canvas.slots[slotIndex].pending = true
   canvas.slots[slotIndex].cancelled = false
@@ -374,12 +376,15 @@ proc collectGpuCanvasFrame*(canvas: GpuCanvasSurface): bool {.discardable.} =
   # while the earlier ready readbacks are still available for the next call.
   var readyCount = 0
   for slotIndex in canvas.pendingOrder:
+    if canvas.slots[slotIndex].submission.submissionState == gfssPending:
+      break
     case canvas.host.gpuReadbackState(canvas.slots[slotIndex].readback)
     of grsPending:
       break
     of grsInvalid:
       for index in canvas.pendingOrder:
         canvas.slots[index].pending = false
+        canvas.slots[index].submission = nil
       canvas.pendingOrder.setLen(0)
       raise newException(
         GpuHostError,
@@ -399,10 +404,12 @@ proc collectGpuCanvasFrame*(canvas: GpuCanvasSurface): bool {.discardable.} =
       break
     canvas.slots[slotIndex].pending = false
     canvas.pendingOrder.delete(0)
-    if not canvas.slots[slotIndex].cancelled:
+    if not canvas.slots[slotIndex].cancelled and
+        canvas.slots[slotIndex].submission.submissionState == gfssAccepted:
       latest = move(data)
       latestAlphaMode = canvas.slots[slotIndex].alphaMode
       publishable = true
+    canvas.slots[slotIndex].submission = nil
     inc completed
 
   if completed == 0:
