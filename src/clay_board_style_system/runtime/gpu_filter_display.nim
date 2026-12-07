@@ -48,7 +48,7 @@ proc newGpuFilterDisplay*(
       "GPU filter display requires premultiplied RGBA8 configuration")
   result = GpuFilterDisplay(host: host, namespace: namespace, chain: chain)
   try:
-    result.display = host.newGpuDisplaySurface(namespace, config)
+    result.display = host.newGpuRenderTargetDisplaySurface(namespace, config)
     let resolved = result.display.config()
     for index in 0 ..< result.scratch.len:
       result.scratch[index] = host.createGpuRenderTarget(namespace,
