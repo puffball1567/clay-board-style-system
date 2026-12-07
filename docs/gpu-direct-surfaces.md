@@ -470,13 +470,15 @@ host.endGpuFrame(frame)
 discard view.collectGpuFrame()
 ```
 
-Use `gdsfRequireDirect`, `gdsfRequireReadback`, or `gdsfRequireHybrid` on the
-display config when the application requires a specific path. The adapter
-selects an output that is no longer retained for presentation. If every
-output is busy, it returns `false` before drawing and the caller can retry
-after collection. `replaceFilterChain` changes the effect without rebuilding
-the display or output ring. Close the adapter after display frames have
-drained; the caller still owns its source and filter materials.
+With `gdsfAllowReadback`, the GPU-owned and raster filter displays use
+readback when the backend cannot present their RenderTarget outputs directly.
+`gdsfRequireDirect` and `gdsfRequireHybrid` require direct RenderTarget
+presentation when constructing the adapter. Use `gdsfRequireReadback` to
+select readback explicitly. The adapter selects an output that is no longer
+retained for presentation. If every output is busy, queuing returns `false`
+before drawing. Retry after collection. `replaceFilterChain` changes the effect
+without rebuilding the display or output ring. Close the adapter after the
+display frames have drained. The caller owns the source and filter materials.
 Both GPU and raster filter displays return `false` from close while another
 display retains an output RenderTarget. Their presentation paths and output
 ring stay open until the caller can retry.

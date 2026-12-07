@@ -118,10 +118,11 @@ proc gpuDisplaySurfaceCapabilities*(
   result.maxDirectWidth = info.maxDirectPresentationWidth
   result.maxDirectHeight = info.maxDirectPresentationHeight
 
-proc newGpuDisplaySurface*(
+proc newGpuDisplaySurface(
     host: GpuHost;
     namespace: GpuNamespaceId;
-    config: GpuDisplaySurfaceConfig
+    config: GpuDisplaySurfaceConfig;
+    requiresDirectRenderTarget: bool
 ): GpuDisplaySurface =
   if host.isNil:
     raise newException(ValueError, "GPU display surface host cannot be nil")
@@ -131,13 +132,16 @@ proc newGpuDisplaySurface*(
     raise newException(GpuHostError, "GPU display surface namespace is unknown")
   let resolved = config.normalized()
   let capabilities = host.gpuDisplaySurfaceCapabilities(resolved)
+  let directSupported = capabilities.direct and
+    (not requiresDirectRenderTarget or
+      host.backendInfo().directRenderTargetPresentationSupported)
   result = GpuDisplaySurface(
     host: host,
     namespace: namespace,
     configValue: resolved
   )
   if resolved.fallback == gdsfRequireHybrid:
-    if not capabilities.direct or not capabilities.readbackFallback:
+    if not directSupported or not capabilities.readbackFallback:
       raise newException(GpuHostError,
         "GPU display hybrid path requires direct presentation and readback")
     result.pathValue = gdspHybrid
@@ -153,7 +157,7 @@ proc newGpuDisplaySurface*(
     fallbackConfig.label = resolved.label
     fallbackConfig.maxRasterBytes = resolved.maxRasterBytes
     result.readbackValue = host.newGpuCanvasSurface(namespace, fallbackConfig)
-  elif capabilities.direct and resolved.fallback != gdsfRequireReadback:
+  elif directSupported and resolved.fallback != gdsfRequireReadback:
     result.pathValue = gdspDirect
     result.directValue = host.newGpuDirectSurface(
       namespace, resolved.directConfig()
@@ -174,6 +178,21 @@ proc newGpuDisplaySurface*(
       GpuHostError,
       "GPU display surface has no compatible direct or readback path"
     )
+
+proc newGpuDisplaySurface*(
+    host: GpuHost;
+    namespace: GpuNamespaceId;
+    config: GpuDisplaySurfaceConfig
+): GpuDisplaySurface =
+  host.newGpuDisplaySurface(namespace, config, requiresDirectRenderTarget = false)
+
+proc newGpuRenderTargetDisplaySurface*(
+    host: GpuHost;
+    namespace: GpuNamespaceId;
+    config: GpuDisplaySurfaceConfig
+): GpuDisplaySurface =
+  ## Negotiate presentation for a producer whose output is a RenderTarget.
+  host.newGpuDisplaySurface(namespace, config, requiresDirectRenderTarget = true)
 
 proc config*(surface: GpuDisplaySurface): GpuDisplaySurfaceConfig =
   if surface.isNil:

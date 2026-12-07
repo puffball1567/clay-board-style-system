@@ -9136,6 +9136,80 @@ proc mirrorGpuDirectFrame(host: GpuHost; namespace: GpuNamespaceId;
   doAssert result.collectGpuDirectSurfaceFrame()
 
 suite "GPU-owned filter display":
+  test "retained filters negotiate presentation for their render targets":
+    for (renderTargets, readback) in [(false, true), (false, false), (true, true)]:
+      let context = newContext()
+      context.enableDirectPresentation(maxBuffers = 2,
+        textures = not renderTargets, renderTargets = renderTargets,
+        computeOutput = false)
+      context.readbackSupported = readback
+      context.readbackReady = true
+      let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+      let namespace = host.createGpuNamespace("filter-display-negotiation",
+        GpuResourceBudget(persistentBytes: 65536, readbackBytesPerFrame: 8,
+          workUnitsPerFrame: 8, maxResources: 32))
+      proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+        GpuShaderArtifact(
+          descriptor: GpuShaderDescriptor(stage: source.stage),
+          bindingLayout: source.gpuShaderBindingLayout(),
+          bytecode: @[1'u8], sourceHash: source.gpuShaderSourceHash())
+      let material = host.newGpuColorMatrixMaterial(namespace,
+        artifact(gpuColorMatrixVertexSource()),
+        artifact(gpuColorMatrixFragmentSource()))
+      let chain = host.newGpuFilterChain(namespace,
+        [opacityStage(0.5'f32)], colorMatrix = material)
+      let texture = host.createGpuTexture(namespace,
+        textureDescriptor(width = 1, height = 1, usage = {gtuSampled}))
+      let raster = newRasterSurface(1, 1, [255'u8, 0, 0, 255])
+      var config = defaultGpuFilterDisplayConfig(1, 1)
+      config.bufferCount = 2
+      let general = host.newGpuDisplaySurface(namespace, config)
+      check general.path == gdspDirect
+      check general.closeGpuDisplaySurface()
+      let usage = host.gpuNamespaceUsage(namespace)
+
+      for fallback in [gdsfAllowReadback, gdsfRequireDirect,
+          gdsfRequireReadback, gdsfRequireHybrid]:
+        checkpoint "RenderTarget direct: " & $renderTargets &
+          ", readback: " & $readback & ", fallback: " & $fallback
+        config.fallback = fallback
+        let canUseDirect = renderTargets and fallback != gdsfRequireReadback
+        let canUseReadback = readback and fallback != gdsfRequireDirect
+        if (not canUseDirect and not canUseReadback) or
+            (fallback == gdsfRequireHybrid and
+              (not canUseDirect or not canUseReadback)):
+          let targetCreates = context.renderTargetCreates
+          expect GpuHostError:
+            discard host.newGpuFilterDisplay(namespace, chain, config)
+          expect GpuHostError:
+            discard host.newGpuRasterFilterDisplay(namespace, raster, chain, config)
+          check context.renderTargetCreates == targetCreates
+        else:
+          let expected =
+            if fallback == gdsfRequireHybrid: gdspHybrid
+            elif canUseDirect: gdspDirect
+            else: gdspReadback
+          let gpuDisplay = host.newGpuFilterDisplay(namespace, chain, config)
+          let rasterDisplay = host.newGpuRasterFilterDisplay(namespace,
+            raster, chain, config)
+          require gpuDisplay.displaySurface().path == expected
+          require rasterDisplay.displaySurface().path == expected
+          let frame = host.beginGpuFrame()
+          check gpuDisplay.queueGpuFilterDisplayFrame(texture, frame)
+          check rasterDisplay.queueUpdatedGpuRasterFrame(frame)
+          host.endGpuFrame(frame)
+          check gpuDisplay.collectGpuFilterDisplayFrame()
+          check rasterDisplay.collectGpuRasterFrame()
+          check gpuDisplay.closeGpuFilterDisplay()
+          check rasterDisplay.closeGpuRasterFilterDisplay()
+        check host.gpuNamespaceUsage(namespace).resourceCount == usage.resourceCount
+        check host.gpuNamespaceUsage(namespace).persistentBytes == usage.persistentBytes
+
+      material.release()
+      check host.releaseGpuResource(texture)
+      check host.closeGpuNamespace(namespace)
+      host.close()
+
   test "owned output ring filters GPU revisions through hybrid UI display":
     let context = newContext()
     context.enableDirectPresentation(maxBuffers = 2)

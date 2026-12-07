@@ -59,7 +59,7 @@ proc newGpuRasterFilterDisplay*(
       "GPU raster filter display requires matching premultiplied RGBA8 configuration")
   result = GpuRasterFilterDisplay(host: host, namespace: namespace, chain: chain)
   try:
-    result.display = host.newGpuDisplaySurface(namespace, config)
+    result.display = host.newGpuRenderTargetDisplaySurface(namespace, config)
     result.upload = host.newGpuRasterTexture(namespace, source)
     for index in 0 ..< result.scratch.len:
       result.scratch[index] = host.createGpuRenderTarget(namespace,
