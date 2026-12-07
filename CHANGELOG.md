@@ -21,6 +21,9 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Fixed
 
+- GPU displays preserve the last accepted output when a caller-owned frame is
+  rejected. Filtered raster displays retry its upload and filter work.
+
 - Retained GPU filter displays use readback on backends that can present
   textures directly but cannot present their RenderTarget outputs directly.
 

@@ -15,6 +15,8 @@ type
     outputs: seq[GpuResourceHandle]
     nextOutput: int
     lastQueuedRevisionValue: uint64
+    queuedSubmission: GpuFrameSubmission
+    previousQueuedRevision: uint64
     reprocessRequested: bool
     completedEpochValue: uint64
     closedValue: bool
@@ -110,6 +112,7 @@ proc replaceSource*(
     raise newException(GpuHostError, "GPU raster filter display is stale")
   if surface.upload.replaceSource(source):
     surface.lastQueuedRevisionValue = 0
+    surface.queuedSubmission = nil
     return true
   false
 
@@ -127,16 +130,32 @@ proc replaceFilterChain*(
     return false
   surface.chain = chain
   surface.lastQueuedRevisionValue = 0
+  surface.queuedSubmission = nil
   true
 
 proc lastQueuedRevision*(surface: GpuRasterFilterDisplay): uint64 =
-  if surface.isNil: 0'u64 else: surface.lastQueuedRevisionValue
+  if surface.isNil: 0'u64
+  elif surface.queuedSubmission.submissionState == gfssRejected:
+    surface.previousQueuedRevision
+  else: surface.lastQueuedRevisionValue
+
+proc settleQueuedSubmission(surface: GpuRasterFilterDisplay) =
+  case surface.queuedSubmission.submissionState
+  of gfssPending:
+    return
+  of gfssRejected:
+    surface.lastQueuedRevisionValue = surface.previousQueuedRevision
+    surface.reprocessRequested = true
+  of gfssAccepted:
+    discard
+  surface.queuedSubmission = nil
 
 proc requestReprocess*(surface: GpuRasterFilterDisplay): bool {.discardable.} =
   ## Reapply the current chain when an external GPU input changes without a
   ## new raster revision. Keep the request until a frame is actually queued.
   if surface.isStale:
     raise newException(GpuHostError, "GPU raster filter display is stale")
+  surface.settleQueuedSubmission()
   if surface.reprocessRequested:
     return false
   surface.reprocessRequested = true
@@ -170,9 +189,15 @@ proc queueUpdatedGpuRasterFrame*(
   if not surface.host.isGpuFrameActive(frame):
     raise newException(GpuHostError,
       "GPU raster filter display requires its active host frame")
+  surface.settleQueuedSubmission()
   let revision = surface.upload.source().revision
   if revision == surface.lastQueuedRevisionValue and
       not surface.reprocessRequested:
+    return false
+  let displayPath = surface.display.path()
+  if displayPath in {gdspDirect, gdspHybrid} and
+      surface.display.directSurface().retainedFrameCount() >=
+        surface.display.config().bufferCount:
     return false
   var selected = -1
   for offset in 0 ..< surface.outputs.len:
@@ -183,11 +208,6 @@ proc queueUpdatedGpuRasterFrame*(
   if selected < 0:
     return false
   let output = surface.outputs[selected]
-  let displayPath = surface.display.path()
-  if displayPath in {gdspDirect, gdspHybrid} and
-      surface.display.directSurface().retainedFrameCount() >=
-        surface.display.config().bufferCount:
-    return false
   var readbackBytes = 0'u64
   var readbackWork = 0'u32
   var readbackViews = 0
@@ -215,6 +235,9 @@ proc queueUpdatedGpuRasterFrame*(
     surface.scratch, gcamStraight)
   if not surface.display.queueGpuDisplayFrame(output, frame):
     return false
+  if surface.queuedSubmission.isNil:
+    surface.previousQueuedRevision = surface.lastQueuedRevisionValue
+    surface.queuedSubmission = surface.host.trackGpuFrameSubmission()
   surface.lastQueuedRevisionValue = revision
   surface.reprocessRequested = false
   surface.nextOutput = (selected + 1) mod surface.outputs.len
