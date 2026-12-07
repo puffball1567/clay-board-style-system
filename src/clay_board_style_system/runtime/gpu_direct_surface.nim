@@ -37,7 +37,6 @@ type
   GpuDirectSurfaceSlot = object
     state: GpuDirectSurfaceSlotState
     resource: GpuResourceHandle
-    completion: GpuFrameToken
     submission: GpuFrameSubmission
     revision: uint64
     leaseCount: uint32
@@ -268,8 +267,11 @@ proc queueGpuDirectSurfaceFrame*(
     completion: GpuFrameToken
 ): bool {.discardable.} =
   surface.validateResource(resource)
-  if not surface.host.isGpuFrameKnown(completion):
+  let submission = surface.host.gpuFrameSubmission(completion)
+  if submission.isNil:
     raise newException(GpuHostError, "GPU direct surface completion token is invalid")
+  if submission.submissionState == gfssRejected:
+    raise newException(GpuHostError, "GPU direct surface frame was rejected")
   surface.releaseRejectedFrames()
   for slot in surface.slots:
     if slot.state != gdssFree and slot.resource == resource:
@@ -283,15 +285,11 @@ proc queueGpuDirectSurfaceFrame*(
     return false
   if surface.nextRevision == high(uint64):
     raise newException(ValueError, "GPU direct surface revision space exhausted")
-  let submission =
-    if surface.host.isGpuFrameActive(completion): surface.host.trackGpuFrameSubmission()
-    else: nil
   surface.host.retainGpuResourceForPresentation(resource)
   inc surface.nextRevision
   surface.slots[freeSlot] = GpuDirectSurfaceSlot(
     state: gdssPending,
     resource: resource,
-    completion: completion,
     submission: submission,
     revision: surface.nextRevision
   )
@@ -306,8 +304,7 @@ proc cancelGpuDirectSurfaceFrame*(
   for index in 0 ..< surface.slots.len:
     let slot = surface.slots[index]
     if slot.state == gdssPending and slot.resource == resource:
-      if slot.submission.submissionState == gfssRejected or
-          surface.host.isGpuFrameComplete(slot.completion):
+      if slot.submission.submissionState != gfssPending:
         surface.releaseSlot(index)
       else:
         surface.slots[index].state = gdssCancelled
@@ -321,11 +318,11 @@ proc collectGpuDirectSurfaceFrame*(surface: GpuDirectSurface): bool {.discardabl
   var newest = -1
   for index, slot in surface.slots:
     if slot.state == gdssCancelled:
-      if surface.host.isGpuFrameComplete(slot.completion):
+      if slot.submission.submissionState == gfssAccepted:
         surface.releaseSlot(index)
       continue
     if slot.state == gdssPending and
-        surface.host.isGpuFrameComplete(slot.completion):
+        slot.submission.submissionState == gfssAccepted:
       if newest < 0 or slot.revision > surface.slots[newest].revision:
         newest = index
   if newest < 0:
@@ -336,7 +333,7 @@ proc collectGpuDirectSurfaceFrame*(surface: GpuDirectSurface): bool {.discardabl
       continue
     case surface.slots[index].state
     of gdssPending:
-      if surface.host.isGpuFrameComplete(surface.slots[index].completion):
+      if surface.slots[index].submission.submissionState == gfssAccepted:
         surface.releaseSlot(index)
     of gdssPresented:
       surface.slots[index].state = gdssRetired
@@ -405,7 +402,7 @@ proc closeGpuDirectSurface*(surface: GpuDirectSurface): bool {.discardable.} =
     if slot.leaseCount != 0:
       return false
     if slot.state in {gdssPending, gdssCancelled} and
-        not surface.host.isGpuFrameComplete(slot.completion):
+        slot.submission.submissionState == gfssPending:
       return false
   for index in 0 ..< surface.slots.len:
     surface.releaseSlot(index)

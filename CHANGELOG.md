@@ -21,6 +21,10 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Fixed
 
+- A GPU frame rejected by the host cannot be queued for direct display after
+  a later frame succeeds. Frame tokens are valid only on their issuing host
+  and device generation.
+
 - GPU displays preserve the last accepted output when a caller-owned frame is
   rejected. Filtered raster displays retry its upload and filter work.
 

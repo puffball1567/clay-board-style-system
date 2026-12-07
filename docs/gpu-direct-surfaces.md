@@ -564,10 +564,12 @@ discard view.collectGpuFrame()
 ```
 
 Direct publication becomes eligible only after the backend accepts the frame
-boundary. This is an ordered same-device dependency, not a CPU-visible fence
-and not permission to share a resource across unrelated GPU devices. A backend
-must not advertise direct presentation unless its compositor can preserve that
-ordering.
+boundary. Use the original token returned by `beginGpuFrame()` on the same
+host and device generation. An accepted token can be queued later. A rejected
+token stays rejected when subsequent frames succeed. This is an ordered
+same-device dependency. CPU reads and cross-device transfers require their own
+synchronization. A backend must preserve frame ordering in its compositor to
+advertise direct presentation.
 
 Each queued resource is retained for presentation. CBSS rejects writes,
 copies into it, explicit destruction, and namespace teardown until the frame is

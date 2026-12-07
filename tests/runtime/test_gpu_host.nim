@@ -1321,6 +1321,45 @@ suite "GPU host lifecycle":
     check context.ends == 1
     host.close()
 
+  test "frame tokens retain their issuing host and generation":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned)
+    let otherContext = newContext()
+    let other = openGpuHost(otherContext.backend, ghoOwned)
+    let local = host.beginGpuFrame()
+    let foreign = other.beginGpuFrame()
+    check local.number == foreign.number
+    check local.generation == foreign.generation
+    check not host.isGpuFrameKnown(foreign)
+    check not host.isGpuFrameActive(foreign)
+    expect GpuHostError:
+      host.endGpuFrame(foreign)
+    check context.ends == 0
+    let fabricated = GpuFrameToken(number: local.number,
+      generation: local.generation)
+    check not host.isGpuFrameKnown(fabricated)
+    expect GpuHostError:
+      host.endGpuFrame(fabricated)
+    host.endGpuFrame(local)
+    other.endGpuFrame(foreign)
+    check host.isGpuFrameComplete(local)
+    check not host.isGpuFrameComplete(foreign)
+
+    require host.markGpuDeviceLost()
+    host.restoreGpuHost()
+    let restored = host.beginGpuFrame()
+    host.endGpuFrame(restored)
+    var edited = local
+    edited.generation = restored.generation
+    check not host.isGpuFrameKnown(edited)
+    check not host.isGpuFrameComplete(edited)
+    edited = restored
+    edited.number = local.number
+    check not host.isGpuFrameKnown(edited)
+    check host.isGpuFrameComplete(restored)
+    other.close()
+    host.close()
+
   test "backend frame device loss changes state and generation":
     let context = newContext()
     context.endStatus = gbsDeviceLost
@@ -6495,6 +6534,61 @@ suite "GPU direct surface lifecycle":
     check host.releaseGpuResource(cancelled)
     check surface.closeGpuDirectSurface()
     check host.releaseGpuResource(visible)
+    host.close()
+
+  test "late direct queueing rejects a failed frame after later accepted frames":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("direct-late-queue",
+      GpuResourceBudget(persistentBytes: 32, maxResources: 2))
+    var config = defaultGpuDisplaySurfaceConfig(2, 2)
+    config.bufferCount = 2
+    config.fallback = gdsfRequireDirect
+    let display = host.newGpuDisplaySurface(namespace, config)
+    let surface = display.directSurface()
+    let first = host.createGpuRenderTarget(namespace, renderTargetDescriptor(2, 2))
+    let next = host.createGpuRenderTarget(namespace, renderTargetDescriptor(2, 2))
+    let ui = initUiRoot()
+    let view = ui.gpuDisplaySurface(display)
+    discard ui.consumeInvalidation()
+
+    let initial = host.beginGpuFrame()
+    host.endGpuFrame(initial)
+    require view.queueGpuFrame(first, initial)
+    require view.collectGpuFrame()
+    discard ui.consumeInvalidation()
+
+    let rejected = host.beginGpuFrame()
+    context.endStatus = gbsFailed
+    expect GpuHostError:
+      host.endGpuFrame(rejected)
+    check not host.isGpuFrameComplete(rejected)
+    context.endStatus = gbsOk
+    let retry = host.beginGpuFrame()
+    host.endGpuFrame(retry)
+    for index in 0 ..< 8:
+      discard index
+      let later = host.beginGpuFrame()
+      host.endGpuFrame(later)
+    check host.isGpuFrameKnown(rejected)
+    check not host.isGpuFrameComplete(rejected)
+    expect GpuHostError:
+      discard view.queueGpuFrame(next, rejected)
+    check not host.isGpuResourcePresentationRetained(next)
+    check not view.collectGpuFrame()
+    check surface.presentedRevision == 1
+    check not ui.hasPendingInvalidation
+
+    check host.isGpuFrameComplete(retry)
+    check view.queueGpuFrame(next, retry)
+    check view.collectGpuFrame()
+    check surface.presentedRevision == 2
+    check ui.consumeInvalidation().domains == {ddPaint}
+    check display.closeGpuDisplaySurface()
+    check host.releaseGpuResource(first)
+    check host.releaseGpuResource(next)
+    check host.closeGpuNamespace(namespace)
     host.close()
 
   test "invalid resources and completion tokens fail atomically":
