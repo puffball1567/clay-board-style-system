@@ -495,6 +495,10 @@ type
   GpuFrameToken* = object
     number*: uint64
     generation*: uint64
+    submission: GpuFrameSubmission
+
+  # A token can keep its issuing identity alive without retaining the host.
+  GpuFrameOwner = ref object
 
   GpuFrameSubmissionState* = enum
     gfssPending,
@@ -502,6 +506,8 @@ type
     gfssRejected
 
   GpuFrameSubmission* = ref object
+    owner: GpuFrameOwner
+    number, generation: uint64
     stateValue: GpuFrameSubmissionState
 
   GpuNamespaceRestoreStatus* = enum
@@ -818,7 +824,7 @@ type
     infoValue: GpuBackendInfo
     generationValue: uint64
     frameNumber: uint64
-    completedFrameNumber: uint64
+    frameOwner: GpuFrameOwner
     activeFrame: bool
     activeSubmission: GpuFrameSubmission
     nextViewOffset: uint16
@@ -970,6 +976,7 @@ proc openGpuHost*(
     stateValue: ghsOpening,
     configValue: normalizedConfig,
     generationValue: 1'u64,
+    frameOwner: GpuFrameOwner(),
     nextNamespaceId: 1'u64,
     namespaces: initTable[GpuNamespaceId, GpuNamespaceEntry]()
   )
@@ -1140,14 +1147,35 @@ proc beginGpuFrame*(host: GpuHost): GpuFrameToken =
     entry.usage.workUnits = 0
 
   host.nextViewOffset = 0
+  host.activeSubmission = GpuFrameSubmission(owner: host.frameOwner,
+    number: host.frameNumber, generation: host.generationValue,
+    stateValue: gfssPending)
   host.activeFrame = true
-  GpuFrameToken(number: host.frameNumber, generation: host.generationValue)
+  GpuFrameToken(number: host.frameNumber, generation: host.generationValue,
+    submission: host.activeSubmission)
+
+proc gpuFrameSubmission*(host: GpuHost; token: GpuFrameToken): GpuFrameSubmission =
+  ## Return the submission for an original token on its issuing host.
+  let submission = token.submission
+  if host.isReady() and not submission.isNil and
+      submission.owner == host.frameOwner and
+      token.number == submission.number and
+      token.generation == submission.generation and
+      submission.generation == host.generationValue:
+    return submission
+
+proc isGpuFrameKnown*(host: GpuHost; token: GpuFrameToken): bool =
+  not host.gpuFrameSubmission(token).isNil
+
+proc isGpuFrameActive*(host: GpuHost; token: GpuFrameToken): bool =
+  host.hasActiveGpuFrame() and token.submission == host.activeSubmission and
+    host.isGpuFrameKnown(token)
 
 proc endGpuFrame*(host: GpuHost; token: GpuFrameToken) =
   host.requireHost()
   if not host.activeFrame:
     raise newException(GpuHostError, "no GPU frame is active")
-  if token.number != host.frameNumber or token.generation != host.generationValue:
+  if not host.isGpuFrameActive(token):
     raise newException(GpuHostError, "GPU frame token is stale")
 
   let status =
@@ -1159,35 +1187,21 @@ proc endGpuFrame*(host: GpuHost; token: GpuFrameToken) =
   if status == gbsDeviceLost:
     host.enterDeviceLost()
   raiseForStatus(status)
-  host.completedFrameNumber = token.number
 
 proc trackGpuFrameSubmission*(host: GpuHost): GpuFrameSubmission =
   ## Share the exact outcome among resources submitted in the active frame.
   if not host.hasActiveGpuFrame():
     raise newException(GpuHostError, "no GPU frame is active")
-  if host.activeSubmission.isNil:
-    host.activeSubmission = GpuFrameSubmission(stateValue: gfssPending)
   host.activeSubmission
 
 proc submissionState*(submission: GpuFrameSubmission): GpuFrameSubmissionState =
   if submission.isNil: gfssAccepted else: submission.stateValue
 
 proc isGpuFrameComplete*(host: GpuHost; token: GpuFrameToken): bool =
-  ## Tests the accepted frame watermark for same-device ordering, not the
-  ## outcome of an individual submission or a cross-device fence.
-  not host.isNil and host.stateValue == ghsReady and
-    token.generation == host.generationValue and token.number != 0 and
-    token.number <= host.completedFrameNumber
-
-proc isGpuFrameKnown*(host: GpuHost; token: GpuFrameToken): bool =
-  not host.isNil and host.stateValue == ghsReady and
-    token.generation == host.generationValue and token.number != 0 and
-    token.number <= host.frameNumber
-
-proc isGpuFrameActive*(host: GpuHost; token: GpuFrameToken): bool =
-  not host.isNil and host.stateValue == ghsReady and host.activeFrame and
-    token.generation == host.generationValue and token.number != 0 and
-    token.number == host.frameNumber
+  ## True after the backend accepts this frame, establishing ordered use on
+  ## the same device without a CPU-visible fence.
+  let submission = host.gpuFrameSubmission(token)
+  not submission.isNil and submission.submissionState == gfssAccepted
 
 proc resizeGpuHost*(host: GpuHost; width, height: uint32) =
   host.requireHost()
