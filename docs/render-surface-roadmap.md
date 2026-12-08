@@ -434,13 +434,15 @@ renderer for ordinary CBSS UI.
 
 The first implementation slices provide a versioned backend-neutral `GpuHost`,
 owned and borrowed attachment, ordered frame tokens, resize and device-loss
-state, and generation-checked resource namespaces with explicit budgets. The
-`cbssGpuBgfx` adapter uses `bgfxim` for the corresponding bgfx lifecycle and
-rejects a second attached bgfx host. Backend-neutral Texture, static/dynamic
-Buffer, owned single-color RenderTarget, precompiled Shader, and typed Graphics
-and Compute Pipeline descriptors now map to real bgfx resources with bounded
-updates and deterministic destruction. Pipelines retain same-namespace,
-stage-correct shader dependencies and prevent early stage destruction.
+state, and generation-checked resource namespaces with explicit budgets.
+Namespace IDs are unique across hosts in a process so each host resolves only
+its own resources and readbacks. The `cbssGpuBgfx` adapter uses `bgfxim` for
+the corresponding bgfx lifecycle and rejects a second attached bgfx host.
+Backend-neutral Texture, static/dynamic Buffer, owned single-color RenderTarget,
+precompiled Shader, and typed Graphics and Compute Pipeline descriptors now map
+to real bgfx resources with bounded updates and deterministic destruction.
+Pipelines retain same-namespace, stage-correct shader dependencies and prevent
+early stage destruction.
 Typed graphics passes and compute dispatches validate target bounds, scissors,
 color formats, layouts, buffer ranges, pipeline kind, namespace, generation,
 work budget, and a host-reserved view-ID range before reaching bgfx. Batched

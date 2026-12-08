@@ -1410,6 +1410,60 @@ suite "GPU host lifecycle":
     host.close()
 
 suite "GPU resource namespaces":
+  test "independent hosts keep resource and readback handles isolated":
+    let contexts = [newContext(), newContext()]
+    let hosts = [openGpuHost(contexts[0].backend, ghoOwned),
+      openGpuHost(contexts[1].backend, ghoOwned)]
+    var namespaces: array[2, GpuNamespaceId]
+    var textures, buffers: array[2, GpuResourceHandle]
+    var textureReadbacks, bufferReadbacks: array[2, GpuReadbackHandle]
+    for index, host in hosts:
+      let namespace = host.createGpuNamespace("isolated", standardBudget())
+      namespaces[index] = namespace
+      textures[index] = host.createGpuTexture(namespace,
+        textureDescriptor(1, 1, usage = {gtuBlitDestination, gtuReadback}))
+      buffers[index] = host.createGpuBuffer(namespace,
+        storageBufferDescriptor(storageFormat = gsbfFloat32,
+          storageAccess = gsaReadWrite))
+      contexts[index].readbackSeed = 10 + index * 30
+      contexts[index].readbackReady = true
+      let frame = host.beginGpuFrame()
+      textureReadbacks[index] = host.requestGpuReadback(namespace, textures[index])
+      bufferReadbacks[index] = host.requestGpuBufferReadback(namespace,
+        buffers[index], offsetBytes = 0, byteCount = 4)
+      host.endGpuFrame(frame)
+
+    check namespaces[0] != namespaces[1]
+    check textures[0].resource == textures[1].resource
+    check textureReadbacks[0].readback == textureReadbacks[1].readback
+    check bufferReadbacks[0].readback == bufferReadbacks[1].readback
+    check hosts[0].generation == hosts[1].generation
+    for index, host in hosts:
+      let other = 1 - index
+      check not host.hasGpuNamespace(namespaces[other])
+      check not host.isGpuResourceLive(textures[other])
+      expect GpuHostError:
+        discard host.gpuPresentableResourceInfo(textures[other])
+      check host.gpuReadbackState(textureReadbacks[other]) == grsInvalid
+      var textureData: GpuReadbackData
+      var bufferData: GpuBufferReadbackData
+      check not host.tryTakeGpuReadback(textureReadbacks[other], textureData)
+      check not host.tryTakeGpuBufferReadback(bufferReadbacks[other], bufferData)
+      check contexts[index].readbackPolls == 0
+      check host.pendingGpuReadbackCount(namespaces[index]) == 2
+
+      check host.tryTakeGpuReadback(textureReadbacks[index], textureData)
+      check host.tryTakeGpuBufferReadback(bufferReadbacks[index], bufferData)
+      let seed = byte(10 + index * 30)
+      check textureData.pixels == @[seed, seed + 1, seed + 2, seed + 3]
+      check bufferData.bytes == @[seed + 1, seed + 2, seed + 3, seed + 4]
+      check not host.releaseGpuResource(textures[other])
+      check not host.closeGpuNamespace(namespaces[other])
+      check host.releaseGpuResource(textures[index])
+      check host.releaseGpuResource(buffers[index])
+      check host.closeGpuNamespace(namespaces[index])
+      host.close()
+
   test "persistent resources retain typed generation-checked handles":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
