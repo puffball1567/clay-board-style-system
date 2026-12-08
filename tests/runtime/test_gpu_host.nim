@@ -147,6 +147,7 @@ type MockGpuContext = ref object of GpuBackendContext
   readbackSeed: int
   deferReadbackWrites: bool
   flushDeferredReadbacksOnClose: bool
+  flushDeferredReadbacksOnRestore: bool
   pendingReadbackWrites: seq[MockPendingReadbackWrite]
   copySupported: bool
   readbackSupported: bool
@@ -297,6 +298,8 @@ proc restore(
   inc state.restores
   info.rendererName = "mock-restored"
   info.computeSupported = false
+  if state.restoreStatus == gbsOk and state.flushDeferredReadbacksOnRestore:
+    state.discardPendingReadbacks(writeBeforeDiscard = true)
   state.restoreStatus
 
 proc closeOwned(context: GpuBackendContext) {.raises: [].} =
@@ -5052,6 +5055,45 @@ suite "GPU texture transfer and readback":
     check context.pendingReadbackWrites.len == 0
     host.close()
 
+  test "manually marked loss retains readback destinations through owned teardown":
+    for restore in [false, true]:
+      let context = newContext()
+      context.deferReadbackWrites = true
+      context.flushDeferredReadbacksOnClose = true
+      context.flushDeferredReadbacksOnRestore = true
+      let host = openGpuHost(context.backend, ghoOwned)
+      let namespace = host.createGpuNamespace("lost-with-live-readbacks",
+        standardBudget())
+      let texture = host.createGpuTexture(namespace,
+        textureDescriptor(1, 1, usage = {gtuBlitDestination, gtuReadback}))
+      let buffer = host.createGpuBuffer(namespace,
+        storageBufferDescriptor(storageFormat = gsbfFloat32))
+      let frame = host.beginGpuFrame()
+      let pixels = host.requestGpuReadback(namespace, texture)
+      let bytes = host.requestGpuBufferReadback(namespace, buffer, 0, 4)
+      host.endGpuFrame(frame)
+      require context.pendingReadbackWrites.len == 2
+
+      require host.markGpuDeviceLost()
+      check host.gpuReadbackState(pixels) == grsInvalid
+      check host.gpuReadbackState(bytes) == grsInvalid
+      check host.pendingGpuReadbackCount(namespace) == 0
+      check host.closeGpuNamespace(namespace)
+      check context.pendingReadbackWrites.len == 2
+      if restore:
+        context.restoreStatus = gbsFailed
+        expect GpuHostError:
+          host.restoreGpuHost()
+        check host.state == ghsDeviceLost
+        check context.pendingReadbackWrites.len == 2
+        context.restoreStatus = gbsOk
+        host.restoreGpuHost()
+        check host.state == ghsReady
+        check context.pendingReadbackWrites.len == 0
+      host.close()
+      check context.pendingReadbackWrites.len == 0
+      check context.ownedCloses == 1
+
   test "borrowed hosts must drain readbacks before detaching":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoBorrowed)
@@ -5078,9 +5120,31 @@ suite "GPU texture transfer and readback":
     expect GpuHostError:
       host.close()
     check context.borrowedDetaches == 0
+    expect GpuHostError:
+      discard host.markGpuDeviceLost()
+    check host.isReady()
+    check host.pendingGpuReadbackCount(namespace) == 1
     context.readbackReady = true
     var data: GpuReadbackData
     check host.tryTakeGpuReadback(readback, data)
+    host.close()
+    check context.borrowedDetaches == 1
+
+  test "borrowed device owner can confirm it stopped readback writes":
+    let context = newContext()
+    context.deferReadbackWrites = true
+    let host = openGpuHost(context.backend, ghoBorrowed)
+    let namespace = host.createGpuNamespace("borrowed-readback-loss",
+      standardBudget())
+    let texture = host.createGpuTexture(namespace,
+      textureDescriptor(1, 1, usage = {gtuBlitDestination, gtuReadback}))
+    let frame = host.beginGpuFrame()
+    let readback = host.requestGpuReadback(namespace, texture)
+    host.endGpuFrame(frame)
+    require context.pendingReadbackWrites.len == 1
+    context.discardPendingReadbacks(writeBeforeDiscard = false)
+    check host.markGpuDeviceLost(readbackWritesStopped = true)
+    check host.gpuReadbackState(readback) == grsInvalid
     host.close()
     check context.borrowedDetaches == 1
 

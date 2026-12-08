@@ -476,10 +476,7 @@ proc verifyHybridDisplayRecovery(host: GpuHost) =
   doAssert direct.collectGpuDirectSurfaceFrame()
   var lease = direct.acquireGpuDirectSurfaceFrame().get
 
-  # Collect a later same-queue readback before marking loss. The display
-  # still holds an uncollected result, and the backend has finished writing it.
-  let settled = host.readPixels(ns, source, 2, 2)
-  settled.requirePixel(0, 0, Pixel(red: 255, alpha: 255), "pre-restore output")
+  # Restore with the previous generation's readback still queued.
   doAssert canvas.pendingFrameCount == 1
   doAssert not display.closeGpuDisplaySurface()
   let generation = host.generation()

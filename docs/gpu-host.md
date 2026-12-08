@@ -784,6 +784,13 @@ a request still owns that texture. An owned host releases destinations only
 after its backend close callback has drained or cancelled queued work. A
 backend that reports device loss must stop all outstanding destination writes
 before returning that status; device loss then invalidates all requests.
+When the application calls `markGpuDeviceLost()` on an owned host, the handles
+become invalid immediately. Outstanding destinations remain allocated until
+the backend closes or successfully restores the device. A failed restore
+keeps them available for a later attempt or shutdown. For a borrowed host,
+collect completed transfers before marking loss, or pass
+`readbackWritesStopped = true` once the external device owner has stopped all
+outstanding destination writes.
 
 Readback textures intentionally accept exactly
 `{gtuBlitDestination, gtuReadback}` and no initial data. They are CPU transfer

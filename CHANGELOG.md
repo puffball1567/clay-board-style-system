@@ -21,6 +21,10 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Fixed
 
+- Application-reported GPU device loss invalidates readback handles while
+  keeping in-flight destination memory alive through backend shutdown or
+  restoration.
+
 - GPU namespaces use distinct IDs across hosts, preventing foreign resource and
   readback handles from matching local objects.
 
