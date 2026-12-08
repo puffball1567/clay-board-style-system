@@ -1253,6 +1253,8 @@ proc restoreGpuHostWithReport*(host: GpuHost): GpuRestoreReport =
   let previousGeneration = host.generationValue - 1'u64
   var restoredInfo = host.infoValue
   let status = host.backend.restore(host.backend.context, restoredInfo)
+  if status == gbsOk:
+    restoredInfo.validateBackendInfo()
   raiseForStatus(status)
   host.infoValue = restoredInfo
   host.stateValue = ghsReady
