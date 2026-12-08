@@ -554,6 +554,7 @@ type
     resetFlags: uint32
   ): GpuBackendStatus {.nimcall, raises: [].}
 
+  ## Successful restoration ends all pending writes from the previous device.
   GpuBackendRestoreProc* = proc(
     context: GpuBackendContext;
     info: var GpuBackendInfo
@@ -686,8 +687,9 @@ type
     region: GpuBufferCopyRegion
   ): GpuBackendStatus {.nimcall, raises: [].}
 
-  ## A successful backend request may retain destination until polling reports
-  ## ready, device loss is reported, or the backend close callback returns.
+  ## A successful request may retain its destination until polling reports
+  ## ready, the backend reports device loss, or shutdown or restoration ends
+  ## the old device's queued work.
   ## Failed requests must not retain destination.
   GpuBackendRequestReadbackProc* = proc(
     context: GpuBackendContext;
@@ -830,6 +832,7 @@ type
     activeSubmission: GpuFrameSubmission
     nextViewOffset: uint16
     namespaces: Table[GpuNamespaceId, GpuNamespaceEntry]
+    lostReadbacks: seq[GpuReadbackEntry]
     restorationActive: bool
     restoringNamespace: GpuNamespaceId
 
@@ -1105,6 +1108,7 @@ proc close*(host: GpuHost) =
   # Readback destinations must remain alive until the backend has drained its
   # queued work during shutdown or detach.
   host.namespaces.clear()
+  host.lostReadbacks.setLen(0)
   host.stateValue = ghsClosed
 
 proc invalidateResources(host: GpuHost) =
@@ -1231,7 +1235,9 @@ proc resizeGpuHost*(host: GpuHost; width, height: uint32) =
   host.configValue.width = width
   host.configValue.height = height
 
-proc markGpuDeviceLost*(host: GpuHost): bool =
+proc markGpuDeviceLost*(host: GpuHost; readbackWritesStopped: bool): bool =
+  ## For a borrowed host, its owner can confirm that outstanding readback
+  ## destinations are safe to release. Owned shutdown and restore drain them.
   host.requireHost()
   if host.restorationActive:
     raise newException(
@@ -1240,8 +1246,20 @@ proc markGpuDeviceLost*(host: GpuHost): bool =
     )
   if host.stateValue != ghsReady:
     return false
+  if not readbackWritesStopped:
+    for namespace in host.namespaces.values:
+      for readback in namespace.readbacks.values:
+        if readback.ready:
+          continue
+        if host.ownershipValue == ghoBorrowed:
+          raise newException(GpuHostError,
+            "borrowed GPU host device loss requires stopped readback writes")
+        host.lostReadbacks.add readback
   host.enterDeviceLost()
   true
+
+proc markGpuDeviceLost*(host: GpuHost): bool =
+  host.markGpuDeviceLost(readbackWritesStopped = false)
 
 proc restoreGpuHostWithReport*(host: GpuHost): GpuRestoreReport =
   host.requireHost()
@@ -1254,6 +1272,7 @@ proc restoreGpuHostWithReport*(host: GpuHost): GpuRestoreReport =
   var restoredInfo = host.infoValue
   let status = host.backend.restore(host.backend.context, restoredInfo)
   raiseForStatus(status)
+  host.lostReadbacks.setLen(0)
   host.infoValue = restoredInfo
   host.stateValue = ghsReady
 
