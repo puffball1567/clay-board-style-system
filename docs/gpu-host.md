@@ -86,6 +86,11 @@ CBSS: its owner must rebuild the runtime and attach a new host at the outer
 window/runtime boundary. Namespace handlers provide the deterministic retained
 resource rebuild contract after a successful owned-host restoration.
 
+The host validates refreshed capabilities with the same checks used at startup.
+If validation fails, it stays device-lost, keeps its last accepted capability
+data, and reports the error before rebuilding any namespace. Recovery can be
+retried when the backend can report a valid configuration.
+
 ## Resource Namespaces
 
 Independent Nim rendering and compute libraries register a unique, bounded

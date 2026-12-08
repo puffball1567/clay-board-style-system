@@ -295,6 +295,8 @@ proc restore(
 ): GpuBackendStatus {.raises: [].} =
   let state = context.mock
   inc state.restores
+  info.directComputeOutputPresentationSupported = false
+  info.maxDirectPresentationBuffers = state.maxDirectBuffers
   info.rendererName = "mock-restored"
   info.computeSupported = false
   state.restoreStatus
@@ -1068,6 +1070,48 @@ suite "GPU host lifecycle":
     check host.state == ghsDeviceLost
     check host.backendInfo == originalInfo
     check handlerCalls == 0
+    host.close()
+
+  test "restoration validates refreshed capabilities before rebuilding resources":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 3)
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("restored-capabilities", standardBudget())
+    let stale = host.reserveGpuResource(namespace, grkTexture, 16)
+    var handlerCalls = 0
+    var replacement: GpuResourceHandle
+    host.setGpuNamespaceRestoreHandler(namespace,
+      proc(restoringHost: GpuHost; restoringNamespace: GpuNamespaceId;
+          previousGeneration, generation: uint64): GpuNamespaceRestoreStatus {.raises: [].} =
+        inc handlerCalls
+        try:
+          replacement = restoringHost.reserveGpuResource(restoringNamespace,
+            grkTexture, 16)
+          gnrsRestored
+        except CatchableError:
+          gnrsFailed
+    )
+    let originalInfo = host.backendInfo
+    require host.markGpuDeviceLost()
+    let lostGeneration = host.generation
+    context.maxDirectBuffers = 1
+    expect GpuHostError:
+      host.restoreGpuHost()
+    check host.state == ghsDeviceLost
+    check host.generation == lostGeneration
+    check host.backendInfo == originalInfo
+    check host.gpuNamespaceUsage(namespace).resourceCount == 0
+    check handlerCalls == 0
+
+    context.maxDirectBuffers = 2
+    let report = host.restoreGpuHostWithReport()
+    check report.generation == lostGeneration
+    check report.namespaces[0].status == gnrsRestored
+    check host.state == ghsReady
+    check host.backendInfo.maxDirectPresentationBuffers == 2
+    check handlerCalls == 1
+    check not host.isGpuResourceLive(stale)
+    check host.isGpuResourceLive(replacement)
     host.close()
 
   test "namespace restoration runs in deterministic order and replaces stale resources":
