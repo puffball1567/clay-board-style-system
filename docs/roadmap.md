@@ -2463,7 +2463,9 @@ persistent simulation fields to be restored or patched without rebuilding their
 resource namespace. Dynamic textures accept frame-budgeted full and
 rectangular updates, and `GpuRasterTexture` synchronizes retained
 `RasterSurface` revisions through borrowed dirty row spans with a bounded
-full-upload fallback when revisions are skipped. Device-loss recovery now
+full-upload fallback when revisions are skipped. The bgfx adapter copies only
+the dirty pixel rows into transfer memory, even when the source span has
+wide row padding. Device-loss recovery now
 includes deterministic per-namespace rebuild handlers, generation reporting,
 and rollback of partial
 resources from failed owners. A backend-neutral direct Texture/RenderTarget
