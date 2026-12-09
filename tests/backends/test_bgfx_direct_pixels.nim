@@ -3281,8 +3281,9 @@ proc run() =
       )
     )
     let strides = [4, 7, 8, 16384, 65534, 65535, 65536]
+    const colorStep = 16
     for index, stride in strides:
-      let green = uint8(index + 1)
+      let green = uint8((index + 1) * colorStep)
       var update = newSeq[byte](stride + 4)
       for offset in 0 ..< update.len:
         update[offset] = 123
@@ -3322,7 +3323,7 @@ proc run() =
       1, 1, Pixel(red: 255, blue: 255, alpha: 255), "single-row maximum stride"
     )
     singleRow.requirePixel(
-      1, 0, Pixel(red: 255, green: uint8(strides.len), alpha: 255),
+      1, 0, Pixel(red: 255, green: uint8(strides.len * colorStep), alpha: 255),
       "single-row preserves preceding row"
     )
     doAssert host.releaseGpuResource(partialTexture)
