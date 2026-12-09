@@ -1088,6 +1088,9 @@ Texture/RenderTarget path and this deterministic fallback without changing the
 upper Canvas contract. A backend may advertise the direct path only when its
 paint compositor shares the producer's device and ordered queue.
 
+Applications can also cap the persistent resource bytes charged across all
+namespaces on one host.
+
 The standard optional GPU adapter is bgfx, with explicit resource, swapchain,
 shader, synchronization, resize, device-loss, and presentation ownership.
 SDL3 continues to own windows, native handles, input, event integration, and

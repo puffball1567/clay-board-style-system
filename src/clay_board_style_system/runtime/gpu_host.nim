@@ -822,6 +822,7 @@ type
     ownershipValue: GpuHostOwnership
     stateValue: GpuHostState
     configValue: GpuHostConfig
+    persistentByteLimit: uint64
     infoValue: GpuBackendInfo
     generationValue: uint64
     frameNumber: uint64
@@ -955,8 +956,11 @@ proc validateConfig(config: GpuHostConfig) =
 proc openGpuHost*(
     backend: GpuBackendVTable;
     ownership: GpuHostOwnership;
-    config = GpuHostConfig()
+    config = GpuHostConfig();
+    persistentByteLimit = 0'u64
 ): GpuHost =
+  ## Limit the combined persistent resource bytes charged to all namespaces.
+  ## Zero leaves the limit to the individual namespaces.
   var normalizedConfig = config
   if normalizedConfig.viewIdCount == 0:
     normalizedConfig.viewIdCount = maxGpuViewCount
@@ -977,6 +981,7 @@ proc openGpuHost*(
     ownershipValue: ownership,
     stateValue: ghsOpening,
     configValue: normalizedConfig,
+    persistentByteLimit: persistentByteLimit,
     generationValue: 1'u64,
     frameOwner: GpuFrameOwner(),
     namespaces: initTable[GpuNamespaceId, GpuNamespaceEntry]()
@@ -1422,6 +1427,20 @@ proc ensureResourceCapacity(
   if entry.nextResourceId == 0:
     raise newException(GpuHostError, "GPU resource identifier space exhausted")
 
+proc ensureResourceCapacity(
+    host: GpuHost;
+    namespace: GpuNamespaceId;
+    bytes: uint64
+) =
+  host.namespaces[namespace].ensureResourceCapacity(bytes)
+  if host.persistentByteLimit == 0 or bytes == 0:
+    return
+  var remaining = host.persistentByteLimit
+  for entry in host.namespaces.values:
+    remaining -= entry.usage.persistentBytes
+  if bytes > remaining:
+    raise newException(GpuHostError, "GPU host persistent budget exceeded")
+
 proc requireNamespaceAccess(host: GpuHost; namespace: GpuNamespaceId) =
   if namespace notin host.namespaces:
     raise newException(GpuHostError, "unknown GPU namespace")
@@ -1500,7 +1519,7 @@ proc reserveGpuResource*(
       "retained GPU resources cannot be reserved during an active frame"
     )
   host.requireNamespaceAccess(namespace)
-
+  host.ensureResourceCapacity(namespace, bytes)
   host.insertGpuResource(namespace, kind, bytes)
 
 proc gpuTextureBytesPerPixel*(format: GpuTextureFormat): uint64 =
@@ -1693,7 +1712,7 @@ proc createGpuTexture*(
   let bytes = descriptor.textureBytes()
   if initialData.len != 0 and uint64(initialData.len) != bytes:
     raise newException(GpuHostError, "GPU texture initial data size is invalid")
-  host.namespaces[namespace].ensureResourceCapacity(bytes)
+  host.ensureResourceCapacity(namespace, bytes)
   if host.backend.createTexture.isNil or host.backend.destroyResource.isNil or
       (descriptor.access == gtaDynamic and host.backend.updateTexture.isNil):
     raise newException(
@@ -1739,7 +1758,7 @@ proc createGpuBuffer*(
   descriptor.validateBufferDescriptor(initialData)
   if descriptor.role == gbrStorage and not host.infoValue.computeSupported:
     raise newException(GpuHostError, "GPU storage buffers require compute support")
-  host.namespaces[namespace].ensureResourceCapacity(descriptor.byteSize)
+  host.ensureResourceCapacity(namespace, descriptor.byteSize)
   if host.backend.createBuffer.isNil or host.backend.destroyResource.isNil:
     raise newException(GpuHostError, "GPU backend does not support buffers")
 
@@ -1794,7 +1813,7 @@ proc registerGpuRenderTarget(
   if descriptor.label.len > maxGpuResourceLabelBytes:
     raise newException(GpuHostError, "GPU resource label is too long")
   let bytes = descriptor.renderTargetBytes()
-  host.namespaces[namespace].ensureResourceCapacity(bytes)
+  host.ensureResourceCapacity(namespace, bytes)
   var backendResource: GpuBackendResourceId
   var status: GpuBackendStatus
   if source.isNil:
@@ -1916,7 +1935,7 @@ proc createGpuShader*(
         )
       occupiedStages.incl image.stage
   let bytes = uint64(bytecode.len)
-  host.namespaces[namespace].ensureResourceCapacity(bytes)
+  host.ensureResourceCapacity(namespace, bytes)
   if host.backend.createShader.isNil or host.backend.destroyResource.isNil:
     raise newException(GpuHostError, "GPU backend does not support shaders")
 
@@ -1979,7 +1998,7 @@ proc createGpuUniform*(
     raise newException(GpuHostError, "GPU uniform array length must be non-zero")
   let bytes = descriptor.uniformType.uniformFloatCount() *
     uint64(descriptor.arrayLength) * uint64(sizeof(float32))
-  host.namespaces[namespace].ensureResourceCapacity(bytes)
+  host.ensureResourceCapacity(namespace, bytes)
   if host.backend.createUniform.isNil or host.backend.destroyResource.isNil:
     raise newException(GpuHostError, "GPU backend does not support uniforms")
 
