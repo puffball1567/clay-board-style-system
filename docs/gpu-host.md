@@ -191,15 +191,13 @@ a frame is inactive, consume the namespace's transient-byte and work-unit
 budgets, and are ordered before later draw or compute submissions in that frame.
 Readback-only textures remain non-updatable.
 
-The bgfx adapter accepts padded row strides even when they exceed bgfx's
-16-bit pitch range or do not align to a whole pixel. These paths pack the updated rows directly into
-bgfx-owned transfer memory; it does not allocate a second Nim image buffer.
-Tightly packed uploads and representable, pixel-aligned padded pitches retain the direct-copy
-path. A one-row update ignores unused trailing stride and needs no packing.
-Transient-byte accounting still charges the supplied source span, including
-padding, rather than the smaller packed transfer. Invalid spans are rejected
-before allocation or submission, and allocation failures leave the update
-unsubmitted so it can be retried.
+The bgfx adapter copies only the updated pixels into its transfer memory. For
+padded multi-row sources, it packs the rows directly into that memory without
+allocating a second Nim image buffer. Tightly packed and single-row updates use
+one contiguous copy. This also handles strides that exceed bgfx's 16-bit pitch
+range or do not align to whole pixels. Host transient-byte accounting charges
+the supplied source span, including any padding. Invalid spans fail before
+allocation or submission, and allocation failures are retryable.
 
 `GpuRasterTexture` mirrors a retained `RasterSurface` into one dynamic RGBA8
 GPU texture. It is the standard bridge for CPU image processing, camera frames,
@@ -225,15 +223,15 @@ configured dirty-region limit uploads only those rectangles. If the consumer
 missed a revision or the region count exceeds its limit, CBSS performs one
 bounded full upload so stale dirty metadata cannot produce a partially current
 texture. A returned `GpuRasterTextureSyncResult` reports the chosen path,
-revision, region count, and bytes submitted. The mirrored texture keeps one
-resource identity until explicit close or device loss; it does not recreate a
-texture for each source publication.
+revision, region count, and bytes charged to the upload budget. The mirrored
+texture keeps its resource identity across source publications until explicit
+close or device loss.
 
 The partial path passes borrowed row spans directly to the synchronous backend
-copy callback. CBSS does not allocate an intermediate packed image for each
-dirty rectangle. The backend must copy the span before returning and must never
-retain it. Texture updates remain frame-budgeted, bounds-checked, and rejected
-after generation loss. `RasterSurface` mutation, publication, and GPU
+copy callback. The adapter copies the updated pixels before returning and the
+borrowed span expires at that boundary. Texture updates remain frame-budgeted
+and bounds-checked. Generation loss invalidates the update handle.
+`RasterSurface` mutation, publication, and GPU
 synchronization are UI-thread-owned operations. Worker threads must transfer
 immutable or moved buffers through a bounded queue before the UI owner applies
 them.

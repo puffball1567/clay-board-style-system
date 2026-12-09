@@ -649,22 +649,12 @@ proc updateTexture(
   if uint64(rowStride) < tightStride or uint64(data.len) != sourceBytes:
     return gbsInvalidConfiguration
 
-  # bgfx's pitch sentinel and pixel-based row lengths cannot encode every byte stride.
-  let packRows = region.height > 1 and
-    (rowStride >= uint32(high(uint16)) and uint64(rowStride) != tightStride or
-      uint64(rowStride) mod bytesPerPixel != 0)
-  let uploadBytes = if packRows:
-      tightStride * uint64(region.height)
-    else:
-      sourceBytes
+  # Borrowed dirty rectangles can span wide source rows. Only copy the pixels
+  # in the update into bgfx-owned memory.
+  let packRows = region.height > 1 and uint64(rowStride) != tightStride
+  let uploadBytes = tightStride * uint64(region.height)
   if uploadBytes > uint64(high(uint32)):
     return gbsInvalidConfiguration
-  var pitch: uint16
-  if packRows or uint64(rowStride) == tightStride or
-      rowStride >= uint32(high(uint16)):
-    pitch = high(uint16)
-  else:
-    pitch = uint16(rowStride)
 
   let memory = if packRows:
       BGFX.alloc(uint32(uploadBytes))
@@ -688,7 +678,7 @@ proc updateTexture(
     uint16(region.width),
     uint16(region.height),
     memory,
-    pitch
+    high(uint16)
   )
   gbsOk
 

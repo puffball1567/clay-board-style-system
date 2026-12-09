@@ -3280,16 +3280,18 @@ proc run() =
         Pixel(green: 255, alpha: 255)
       )
     )
-    for stride in [4, 7, 8, 65534, 65535, 65536]:
+    let strides = [4, 7, 8, 16384, 65534, 65535, 65536]
+    for index, stride in strides:
+      let green = uint8(index + 1)
       var update = newSeq[byte](stride + 4)
       for offset in 0 ..< update.len:
         update[offset] = 123
       update[0] = 255
-      update[1] = 0
+      update[1] = green
       update[2] = 0
       update[3] = 255
       update[stride] = 0
-      update[stride + 1] = 0
+      update[stride + 1] = green
       update[stride + 2] = 255
       update[stride + 3] = 255
       let updateFrame = host.beginGpuFrame()
@@ -3300,10 +3302,10 @@ proc run() =
       host.endGpuFrame(updateFrame)
       let updated = host.readPixels(sourceNamespace, partialTexture, 2, 2)
       updated.requirePixel(
-        1, 0, Pixel(red: 255, alpha: 255), "padded upload top " & $stride
+        1, 0, Pixel(red: 255, green: green, alpha: 255), "padded upload top " & $stride
       )
       updated.requirePixel(
-        1, 1, Pixel(blue: 255, alpha: 255), "padded upload bottom " & $stride
+        1, 1, Pixel(green: green, blue: 255, alpha: 255), "padded upload bottom " & $stride
       )
       for y in 0 .. 1:
         updated.requirePixel(
@@ -3320,7 +3322,8 @@ proc run() =
       1, 1, Pixel(red: 255, blue: 255, alpha: 255), "single-row maximum stride"
     )
     singleRow.requirePixel(
-      1, 0, Pixel(red: 255, alpha: 255), "single-row preserves preceding row"
+      1, 0, Pixel(red: 255, green: uint8(strides.len), alpha: 255),
+      "single-row preserves preceding row"
     )
     doAssert host.releaseGpuResource(partialTexture)
 

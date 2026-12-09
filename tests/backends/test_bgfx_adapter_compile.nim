@@ -970,7 +970,7 @@ suite "optional bgfxim adapter":
     check textureUpdateY() == 1
     check textureUpdateWidth() == 2
     check textureUpdateHeight() == 1
-    check textureUpdatePitch() == 12
+    check textureUpdatePitch() == high(uint16)
 
     let storageTexture = host.createGpuTexture(
       resourceNamespace,
@@ -1437,7 +1437,7 @@ suite "optional bgfxim adapter":
           usage: {gtuSampled}, access: gtaDynamic
         )
       )
-      for stride in [rowBytes, rowBytes + 3, 65534, 65535, 65536]:
+      for stride in [rowBytes, rowBytes * 2, rowBytes + 3, 65534, 65535, 65536]:
         var pixels = newSeq[byte](2 * stride + rowBytes)
         for row in 0 ..< 3:
           for column in 0 ..< rowBytes:
@@ -1452,17 +1452,14 @@ suite "optional bgfxim adapter":
           uint32(stride)
         )
         host.endGpuFrame(frame)
-        let packed = stride >= int(high(uint16)) or
-          stride mod int(format.gpuTextureBytesPerPixel()) != 0
-        let uploadedStride = if packed: rowBytes else: stride
-        check textureUpdatePitch() ==
-          (if packed or stride == rowBytes: high(uint16) else: uint16(stride))
-        check textureUpdateDataBytes() == uint32(2 * uploadedStride + rowBytes)
+        let packed = stride != rowBytes
+        check textureUpdatePitch() == high(uint16)
+        check textureUpdateDataBytes() == uint32(3 * rowBytes)
         check memoryAllocCount() == allocations + (if packed: 1'u32 else: 0'u32)
         check memoryCopyCount() == copies + (if packed: 0'u32 else: 1'u32)
         for row in 0 ..< 3:
           for column in 0 ..< rowBytes:
-            check textureUpdateByte(uint32(row * uploadedStride + column)) ==
+            check textureUpdateByte(uint32(row * rowBytes + column)) ==
               byte(1 + row * rowBytes + column)
       let frame = host.beginGpuFrame()
       let allocations = memoryAllocCount()
@@ -1480,44 +1477,43 @@ suite "optional bgfxim adapter":
     host.close()
 
   test "wide raster synchronization packs only the published dirty rectangle":
-    resetCounters()
-    let host = openGpuHost(newBgfxBackend(), ghoOwned, config())
-    let resources = host.createGpuNamespace(
-      "wide-raster",
-      GpuResourceBudget(
-        persistentBytes: 128 * 1024,
-        transientBytesPerFrame: 128 * 1024,
-        workUnitsPerFrame: 1,
-        maxResources: 1
+    for width in [4096, 16384]:
+      resetCounters()
+      let host = openGpuHost(newBgfxBackend(), ghoOwned, config())
+      let resources = host.createGpuNamespace(
+        "wide-raster",
+        GpuResourceBudget(
+          persistentBytes: 128 * 1024,
+          transientBytesPerFrame: 128 * 1024,
+          workUnitsPerFrame: 1,
+          maxResources: 1
+        )
       )
-    )
-    let raster = newRasterSurface(16384, 2)
-    let uploaded = host.newGpuRasterTexture(resources, raster)
-    let texture = uploaded.texture
-    let updates = textureUpdateCount()
-    let allocations = memoryAllocCount()
-    raster.updateRegion(
-      rasterRegion(16383, 0, 1, 2),
-      @[1'u8, 2, 3, 255, 4, 5, 6, 255]
-    )
-    check raster.publish()
-    let frame = host.beginGpuFrame()
-    let sync = uploaded.syncGpuRasterTexture()
-    check sync.kind == grtskPartial
-    check sync.regionCount == 1
-    check sync.uploadedBytes == 65540
-    check uploaded.texture == texture
-    check textureUpdateCount() == updates + 1
-    check memoryAllocCount() == allocations + 1
-    check textureUpdatePitch() == high(uint16)
-    check textureUpdateDataBytes() == 8
-    for offset, expected in [1'u8, 2, 3, 255, 4, 5, 6, 255]:
-      check textureUpdateByte(uint32(offset)) == expected
-    check uploaded.syncGpuRasterTexture().kind == grtskUnchanged
-    check textureUpdateCount() == updates + 1
-    host.endGpuFrame(frame)
-    check uploaded.closeGpuRasterTexture()
-    host.close()
+      let raster = newRasterSurface(width, 2)
+      let uploaded = host.newGpuRasterTexture(resources, raster)
+      let texture = uploaded.texture
+      let updates = textureUpdateCount()
+      let allocations = memoryAllocCount()
+      let pixels = [1'u8, 2, 3, 255, 4, 5, 6, 255]
+      raster.updateRegion(rasterRegion(width - 1, 0, 1, 2), pixels)
+      check raster.publish()
+      let frame = host.beginGpuFrame()
+      let sync = uploaded.syncGpuRasterTexture()
+      check sync.kind == grtskPartial
+      check sync.regionCount == 1
+      check sync.uploadedBytes == uint64((width + 1) * RasterBytesPerPixel)
+      check uploaded.texture == texture
+      check textureUpdateCount() == updates + 1
+      check memoryAllocCount() == allocations + 1
+      check textureUpdatePitch() == high(uint16)
+      check textureUpdateDataBytes() == uint32(pixels.len)
+      for offset, expected in pixels:
+        check textureUpdateByte(uint32(offset)) == expected
+      check uploaded.syncGpuRasterTexture().kind == grtskUnchanged
+      check textureUpdateCount() == updates + 1
+      host.endGpuFrame(frame)
+      check uploaded.closeGpuRasterTexture()
+      host.close()
 
   test "adapter rejects invalid texture spans before allocating or submitting":
     resetCounters()
