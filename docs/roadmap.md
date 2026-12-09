@@ -1062,6 +1062,10 @@ canonical visual contract.
 See the [GPU surface test matrix](gpu-surface-test-matrix.md) for the tested
 combinations and the remaining production qualification cases.
 
+SDL3 renderer reset notifications now trigger redraw of retained targets and,
+for a device reset, recreation of cached sampled textures. The software and
+OpenGL regressions inject both notifications and check the rebuilt UI pixels.
+
 The related ordinary-UI shader goal keeps that canonical contract: CBSS
 performs CPU-owned Style resolution, layout, text shaping, and normal paint
 first, then lets a typed GPU Style effect paint under, over, mask, or filter a
