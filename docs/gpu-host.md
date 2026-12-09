@@ -102,6 +102,14 @@ Stale or released handles are rejected. Transient, readback, and work usage is
 reset only when the next valid frame starts; persistent accounting survives
 frames and is cleared on device loss or namespace teardown.
 
+Use `openGpuHost(backend, ownership, persistentByteLimit = 64'u64 * 1024 * 1024)`
+to cap the combined persistent bytes charged to all namespaces on that host.
+The host checks both budgets before a backend allocation or import. Releasing
+a resource, closing its namespace, or invalidating its generation frees its
+charge. A zero limit uses the individual namespace budgets alone. The limit
+uses CBSS descriptor accounting, which includes imported targets and excludes
+driver overhead, deferred backend retirement, and allocations made outside CBSS.
+
 The current implementation establishes safe identity, lifecycle, and
 accounting. `createGpuTexture`, `createGpuBuffer`, `createGpuRenderTarget`,
 `createGpuShader`, `createGpuUniform`, `createGpuSampler`,

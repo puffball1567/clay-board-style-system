@@ -7,6 +7,11 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ## [Unreleased]
 
+### Added
+
+- GPU hosts accept an optional shared persistent byte limit across all resource
+  namespaces and check it before sending an allocation to the backend.
+
 ### Changed
 
 - SDL3 skips shared OpenGL context handoffs and bgfx frame submissions for

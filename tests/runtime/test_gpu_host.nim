@@ -6124,12 +6124,18 @@ suite "GPU canvas composition bridge":
       check context.renderTargetCreates == 0
       host.close()
 
-    block rollback:
+    for hostLimit in [0'u64, 32'u64]:
       let context = newContext()
-      let host = openGpuHost(context.backend, ghoOwned)
+      let host = openGpuHost(context.backend, ghoOwned,
+        persistentByteLimit = hostLimit)
+      var producer: GpuNamespaceId
+      if hostLimit != 0:
+        producer = host.createGpuNamespace("gpu-canvas-competing-producer", standardBudget())
+        discard host.reserveGpuResource(producer, grkTexture, 16)
+      let canvasBudget = if hostLimit == 0: 16'u64 else: 32'u64
       let namespace = host.createGpuNamespace(
         "gpu-canvas-rollback",
-        GpuResourceBudget(persistentBytes: 16, maxResources: 4)
+        GpuResourceBudget(persistentBytes: canvasBudget, maxResources: 4)
       )
       var config = defaultGpuCanvasConfig(2, 1)
       config.readbackSlots = 3
@@ -6140,6 +6146,11 @@ suite "GPU canvas composition bridge":
       check context.resourceDestroys == 2
       check host.gpuNamespaceUsage(namespace).persistentBytes == 0
       check host.gpuNamespaceUsage(namespace).resourceCount == 0
+      if hostLimit != 0:
+        check host.gpuNamespaceUsage(producer).persistentBytes == 16
+        check host.closeGpuNamespace(producer)
+        let canvas = host.newGpuCanvasSurface(namespace, config)
+        check canvas.closeGpuCanvasSurface()
       host.close()
 
   test "canvas close preserves the ring while its target is retained":
@@ -6213,6 +6224,59 @@ suite "GPU canvas composition bridge":
     host.close()
 
 suite "GPU resource namespace budgets":
+
+  test "host persistent budget is shared by mapped resources across namespaces":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned, persistentByteLimit = 128)
+    let first = host.createGpuNamespace("budget-textures", standardBudget())
+    let second = host.createGpuNamespace("budget-targets", standardBudget())
+    let texture = textureDescriptor(width = 4, height = 4)
+    let target = renderTargetDescriptor(width = 4, height = 4)
+    let firstTexture = host.createGpuTexture(first, texture)
+    discard host.createGpuRenderTarget(second, target)
+
+    expect GpuHostError:
+      discard host.createGpuTexture(first, texture)
+    expect GpuHostError:
+      discard host.createGpuRenderTarget(second, target)
+    check context.textureCreates == 1
+    check context.renderTargetCreates == 1
+    check host.gpuNamespaceUsage(first).persistentBytes == 64
+    check host.gpuNamespaceUsage(second).persistentBytes == 64
+    discard host.reserveGpuResource(second, grkSampler, 0)
+
+    check host.releaseGpuResource(firstTexture)
+    context.createTextureStatus = gbsFailed
+    expect GpuHostError:
+      discard host.createGpuTexture(first, texture)
+    check context.textureCreates == 2
+    check host.gpuNamespaceUsage(first).persistentBytes == 0
+    context.createTextureStatus = gbsOk
+    discard host.createGpuTexture(first, texture)
+    check host.closeGpuNamespace(second)
+    discard host.createGpuRenderTarget(first, target)
+    check host.gpuNamespaceUsage(first).persistentBytes == 128
+    host.close()
+
+  test "host persistent budget does not wrap and is reclaimed after device loss":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned,
+      persistentByteLimit = high(uint64))
+    let budget = GpuResourceBudget(persistentBytes: high(uint64), maxResources: 2)
+    let first = host.createGpuNamespace("budget-full", budget)
+    let second = host.createGpuNamespace("budget-replacement", budget)
+    let old = host.reserveGpuResource(first, grkBuffer, high(uint64))
+    expect GpuHostError:
+      discard host.reserveGpuResource(second, grkTexture, 1)
+    check host.gpuNamespaceUsage(second).resourceCount == 0
+
+    check host.markGpuDeviceLost()
+    host.restoreGpuHost()
+    check not host.isGpuResourceLive(old)
+    discard host.reserveGpuResource(second, grkBuffer, high(uint64))
+    expect GpuHostError:
+      discard host.reserveGpuResource(first, grkTexture, 1)
+    host.close()
 
   test "persistent byte and resource count budgets reject overflow":
     let context = newContext()
