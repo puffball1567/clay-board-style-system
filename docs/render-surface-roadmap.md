@@ -209,8 +209,9 @@ The deterministic CPU reference backend now implements this contract for
 bounded retained commands. A fixed-size, allocation-bounded tile grid maps old
 and new visual bounds through transforms and clips, merges adjacent tile runs,
 and replays only dirty regions into the existing raster image. Published
-`RasterSurface` source dirt is scaled into its destination rather than
-invalidating the full image placement. Scope or text-bound changes that cannot
+`RasterSurface` changes are scaled into their destination across up to eight
+recent publications. Expired history repaints the raster's full placement.
+Scope or text-bound changes that cannot
 yet be bounded conservatively fall back to a full repaint. SDL3 now consumes
 the same planner in its retained static texture: unchanged commands perform no
 texture update, bounded changes clear and replay only affected tiles, and
@@ -467,8 +468,8 @@ duplicating input or semantic ownership. The backend-neutral direct
 Texture/RenderTarget queue, retention, paint command, and readback fallback are
 also implemented. `GpuRasterTexture` provides the opposite CPU-to-GPU boundary:
 it keeps one dynamic Texture mapped to a retained `RasterSurface`, uploads
-consecutive dirty revisions by region, and falls back to one full upload when a
-consumer skips revisions or exceeds its configured region bound. Dynamic
+the merged changes from up to eight recent revisions, and uses a full upload
+when its history expires or the configured region limit is exceeded. Dynamic
 vertex, index, storage-buffer, and texture updates accept synchronously consumed
 borrowed byte spans, allowing staging-buffer slices to cross the host boundary
 without a second application-side allocation. Portable

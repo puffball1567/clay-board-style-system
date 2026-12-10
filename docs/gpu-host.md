@@ -220,11 +220,11 @@ let upload = uploaded.syncGpuRasterTexture()
 host.endGpuFrame(frame)
 ```
 
-Synchronization is revision-based. A consecutive revision with no more than the
-configured dirty-region limit uploads only those rectangles. If the consumer
-missed a revision or the region count exceeds its limit, CBSS performs one
-bounded full upload so stale dirty metadata cannot produce a partially current
-texture. A returned `GpuRasterTextureSyncResult` reports the chosen path,
+Synchronization is revision-based. `RasterSurface` retains the change rectangles
+for the last eight publications. A pending synchronization merges those changes
+since the last uploaded revision when they fit the configured region limit.
+An expired history, an excessive region count, or a source replacement selects
+a full upload. `GpuRasterTextureSyncResult` reports the chosen path,
 revision, region count, and bytes submitted. The mirrored texture keeps one
 resource identity until explicit close or device loss; it does not recreate a
 texture for each source publication.
