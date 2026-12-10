@@ -163,6 +163,7 @@ proc revision*(surface: RasterSurface): uint64 =
   if surface.isNil: 0'u64 else: surface.publishedRevision
 
 proc pixels*(surface: RasterSurface): lent seq[uint8] =
+  ## Borrow the committed pixels until the next publication.
   if surface.isNil:
     raise newException(ValueError, "raster surface cannot be nil")
   surface.committedPixels
@@ -236,6 +237,18 @@ proc replacePixels*(
     surface.pendingBytes = previousBytes
     raise
 
+proc replaceOwnedPixels*(surface: RasterSurface; source: var seq[uint8]) =
+  ## Take a tightly packed, straight-alpha RGBA8 image as the next replacement.
+  ## The source is emptied after validation. Pixels become visible on publish.
+  if surface.isNil:
+    raise newException(ValueError, "raster surface cannot be nil")
+  if source.len != surface.committedPixels.len:
+    raise newException(ValueError, "raster replacement byte length is invalid")
+  surface.pendingBytes = source.len
+  surface.pendingPatches.setLen(0)
+  surface.pendingPatches.add RasterPatch(region: surface.fullRegion(),
+    pixels: move(source))
+
 proc publish*(surface: RasterSurface): bool {.discardable.} =
   if surface.isNil:
     raise newException(ValueError, "raster surface cannot be nil")
@@ -248,7 +261,11 @@ proc publish*(surface: RasterSurface): bool {.discardable.} =
   for patch in surface.pendingPatches:
     dirty.mergeDirty(patch.region)
 
-  for patch in surface.pendingPatches:
+  let wholeSurface = surface.fullRegion()
+  for patch in surface.pendingPatches.mitems:
+    if patch.region == wholeSurface:
+      surface.committedPixels = move(patch.pixels)
+      continue
     let rowBytes = patch.region.width * RasterBytesPerPixel
     for row in 0 ..< patch.region.height:
       let sourceOffset = row * rowBytes
