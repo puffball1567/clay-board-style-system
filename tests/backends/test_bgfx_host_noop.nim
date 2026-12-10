@@ -26,10 +26,19 @@ proc budget(): GpuResourceBudget =
 var options = defaultBgfxHostOptions()
 options.rendererType = BGFX_RENDERER_TYPE_NOOP
 
-let host = openGpuHost(newBgfxBackend(options), ghoOwned, config())
+let backend = newBgfxBackend(options)
+let host = openGpuHost(backend, ghoOwned, config())
 
 doAssert host.provider == gpkBgfx
 doAssert host.backendInfo.rendererName.len > 0
+for ownership in [ghoOwned, ghoBorrowed]:
+  try:
+    discard openGpuHost(backend, ownership, config())
+    doAssert false, "a second host attached to the same bgfx context"
+  except GpuHostError:
+    discard
+  let probe = host.beginGpuFrame()
+  host.endGpuFrame(probe)
 
 let resourceNamespace = host.createGpuNamespace("noop-integration", budget())
 
@@ -347,5 +356,10 @@ doAssert host.state() == ghsReady
 doAssert restoreReport.previousGeneration == previousGeneration
 doAssert restoreReport.generation == previousGeneration + 1
 host.close()
+
+let reopened = openGpuHost(backend, ghoOwned, config())
+let reopenedFrame = reopened.beginGpuFrame()
+reopened.endGpuFrame(reopenedFrame)
+reopened.close()
 
 echo "CBSS bgfx NOOP resource integration passed"

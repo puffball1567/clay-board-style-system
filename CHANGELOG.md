@@ -28,6 +28,9 @@ release. Before 1.0, minor releases may contain public API changes.
   a later frame succeeds. Frame tokens are valid only on their issuing host
   and device generation.
 
+- A second open of the same GPU backend context leaves the first host running,
+  including while it is recovering from device loss.
+
 - GPU displays preserve the last accepted output when a caller-owned frame is
   rejected. Filtered raster displays retry its upload and filter work.
 

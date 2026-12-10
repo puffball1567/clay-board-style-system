@@ -532,6 +532,9 @@ type
   ): GpuNamespaceRestoreStatus {.closure, raises: [].}
 
   GpuBackendContext* = ref object of RootObj
+    ## One live host owns the context's open and close callbacks.
+    attachedToHost: Atomic[bool]
+
   GpuBackendRenderTargetSource* = ref object of RootObj
     ## Backend-specific description of externally owned image storage.
     rowsTopDown*: bool
@@ -972,6 +975,14 @@ proc openGpuHost*(
   if openProc.isNil:
     raise newException(GpuHostError, "GPU backend does not support this ownership mode")
 
+  var unattached = false
+  if not backend.context.attachedToHost.compareExchange(
+      unattached, true, moAcquireRelease, moRelaxed):
+    raise newException(GpuHostError, "GPU backend context already belongs to a host")
+  defer:
+    if result.isNil or result.stateValue != ghsReady:
+      backend.context.attachedToHost.store(false, moRelease)
+
   result = GpuHost(
     backend: backend,
     ownershipValue: ownership,
@@ -1106,6 +1117,7 @@ proc close*(host: GpuHost) =
   # queued work during shutdown or detach.
   host.namespaces.clear()
   host.stateValue = ghsClosed
+  host.backend.context.attachedToHost.store(false, moRelease)
 
 proc invalidateResources(host: GpuHost) =
   for id, entry in host.namespaces.mpairs:
