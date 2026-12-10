@@ -4772,8 +4772,18 @@ suite "GPU texture transfer and readback":
     host.endGpuFrame(frame)
 
     let nextFrame = host.beginGpuFrame()
+    let obsolete = host.requestGpuReadback(namespace, texture)
     host.endGpuFrame(nextFrame)
+    check not host.discardReadyGpuReadback(obsolete)
+    check host.pendingGpuReadbackCount(namespace) == 3
+    check context.pendingReadbackWrites.len == 3
     context.readbackReady = true
+    check host.discardReadyGpuReadback(obsolete)
+    check host.gpuReadbackState(obsolete) == grsInvalid
+    check not host.discardReadyGpuReadback(obsolete)
+    check context.pendingReadbackWrites.len == 2
+    expect GpuHostError:
+      discard host.releaseGpuResource(texture)
     var firstData, secondData: GpuReadbackData
     check host.tryTakeGpuReadback(first, firstData)
     check host.tryTakeGpuReadback(second, secondData)
@@ -5273,6 +5283,12 @@ suite "GPU storage buffer transfer and readback":
     check host.tryTakeGpuBufferReadback(readback, data)
     check data.offsetBytes == 0
     check data.bytes.len == 64
+    let nextFrame = host.beginGpuFrame()
+    let obsolete = host.requestGpuBufferReadback(namespace, buffer)
+    host.endGpuFrame(nextFrame)
+    check host.discardReadyGpuReadback(obsolete)
+    check not host.tryTakeGpuBufferReadback(obsolete, data)
+    check host.releaseGpuResource(buffer)
     host.close()
 
   test "buffer transfer rejects incompatible access format range and ownership":
@@ -5975,6 +5991,7 @@ suite "GPU canvas composition bridge":
 
   test "cancelled readbacks drain safely without replacing visible pixels":
     let context = newContext()
+    context.originBottomLeft = true
     context.deferReadbackWrites = true
     let host = openGpuHost(context.backend, ghoOwned)
     let namespace = host.createGpuNamespace(
@@ -5986,7 +6003,7 @@ suite "GPU canvas composition bridge":
         maxResources: 3
       )
     )
-    var config = defaultGpuCanvasConfig(2, 1)
+    var config = defaultGpuCanvasConfig(1, 2)
     config.readbackSlots = 2
     let canvas = host.newGpuCanvasSurface(namespace, config)
 
@@ -6005,7 +6022,7 @@ suite "GPU canvas composition bridge":
     check canvas.pendingFrameCount == 0
     check canvas.completedFrameNumber == 2
     check canvas.rasterSurface.publish()
-    check canvas.rasterSurface.pixels == @[0'u8, 1, 2, 3, 4, 5, 6, 7]
+    check canvas.rasterSurface.pixels == @[4'u8, 5, 6, 7, 0, 1, 2, 3]
 
     let secondToken = host.beginGpuFrame()
     check canvas.queueGpuCanvasFrame()
@@ -6015,7 +6032,7 @@ suite "GPU canvas composition bridge":
     check canvas.collectGpuCanvasFrame()
     check canvas.completedFrameNumber == 4
     check canvas.rasterSurface.publish()
-    check canvas.rasterSurface.pixels == @[3'u8, 4, 5, 6, 7, 8, 9, 10]
+    check canvas.rasterSurface.pixels == @[7'u8, 8, 9, 10, 3, 4, 5, 6]
 
     let thirdToken = host.beginGpuFrame()
     check canvas.queueGpuCanvasFrame()
@@ -6025,7 +6042,8 @@ suite "GPU canvas composition bridge":
     check canvas.completedFrameNumber == 5
     check canvas.pendingFrameCount == 0
     check canvas.rasterSurface.pendingUpdateCount == 0
-    check canvas.rasterSurface.pixels == @[3'u8, 4, 5, 6, 7, 8, 9, 10]
+    check canvas.rasterSurface.pixels == @[7'u8, 8, 9, 10, 3, 4, 5, 6]
+    check context.pendingReadbackWrites.len == 0
     check not canvas.cancelGpuCanvasFrame(5)
     check canvas.closeGpuCanvasSurface()
     host.close()

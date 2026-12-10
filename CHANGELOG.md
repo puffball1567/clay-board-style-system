@@ -15,6 +15,10 @@ release. Before 1.0, minor releases may contain public API changes.
 - Expanded GPU Gaussian blur and drop-shadow radii from 4 to 16 pixels with
   normalized binomial weights and bounded sample counts.
 
+- GPU Canvas skips CPU pixel processing for completed readbacks that will
+  never be displayed. Texture and buffer callers can also discard completed
+  readbacks explicitly.
+
 - Updated the bundled Linux x86_64 SDL3 libraries and vendored headers to
   stable SDL 3.4.18, and aligned the Nim bindings with its pen-event ABI and
   exported API.

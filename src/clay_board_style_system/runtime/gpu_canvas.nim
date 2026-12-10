@@ -375,8 +375,10 @@ proc collectGpuCanvasFrame*(canvas: GpuCanvasSurface): bool {.discardable.} =
   # Poll the ready prefix before taking any pixels. A later poll can fail
   # while the earlier ready readbacks are still available for the next call.
   var readyCount = 0
+  var latestSlot = -1
   for slotIndex in canvas.pendingOrder:
-    if canvas.slots[slotIndex].submission.submissionState == gfssPending:
+    let submissionState = canvas.slots[slotIndex].submission.submissionState
+    if submissionState == gfssPending:
       break
     case canvas.host.gpuReadbackState(canvas.slots[slotIndex].readback)
     of grsPending:
@@ -392,6 +394,8 @@ proc collectGpuCanvasFrame*(canvas: GpuCanvasSurface): bool {.discardable.} =
       )
     of grsReady:
       inc readyCount
+      if submissionState == gfssAccepted and not canvas.slots[slotIndex].cancelled:
+        latestSlot = slotIndex
 
   var latest: GpuReadbackData
   var latestAlphaMode = gcamStraight
@@ -399,21 +403,19 @@ proc collectGpuCanvasFrame*(canvas: GpuCanvasSurface): bool {.discardable.} =
   var publishable = false
   while completed < readyCount:
     let slotIndex = canvas.pendingOrder[0]
-    var data: GpuReadbackData
-    if not canvas.host.tryTakeGpuReadback(canvas.slots[slotIndex].readback, data):
+    let readback = canvas.slots[slotIndex].readback
+    if slotIndex == latestSlot:
+      if not canvas.host.tryTakeGpuReadback(readback, latest):
+        break
+      latestAlphaMode = canvas.slots[slotIndex].alphaMode
+      publishable = true
+    elif not canvas.host.discardReadyGpuReadback(readback):
       break
     canvas.slots[slotIndex].pending = false
     canvas.pendingOrder.delete(0)
-    if not canvas.slots[slotIndex].cancelled and
-        canvas.slots[slotIndex].submission.submissionState == gfssAccepted:
-      latest = move(data)
-      latestAlphaMode = canvas.slots[slotIndex].alphaMode
-      publishable = true
     canvas.slots[slotIndex].submission = nil
     inc completed
 
-  if completed == 0:
-    return false
   if not publishable:
     canvas.completedFrameNumber += uint64(completed)
     return false

@@ -3800,21 +3800,20 @@ proc requestGpuBufferReadback*(
 proc refreshGpuReadback(host: GpuHost; handle: GpuReadbackHandle) =
   if not host.isGpuReadbackLive(handle):
     return
-  var namespaceEntry = host.namespaces[handle.namespace]
-  if namespaceEntry.readbacks[handle.readback].ready:
+  let readback = host.namespaces[handle.namespace].readbacks[handle.readback]
+  if readback.ready:
     return
   var ready = false
   let status = host.backend.pollReadback(
     host.backend.context,
-    namespaceEntry.readbacks[handle.readback].completionToken,
+    readback.completionToken,
     ready
   )
   if status == gbsDeviceLost:
     host.enterDeviceLost()
   raiseForStatus(status)
   if ready:
-    namespaceEntry.readbacks[handle.readback].ready = true
-    host.namespaces[handle.namespace] = namespaceEntry
+    readback.ready = true
 
 proc gpuReadbackState*(host: GpuHost; handle: GpuReadbackHandle): GpuReadbackState =
   if not host.isGpuReadbackLive(handle):
@@ -3826,6 +3825,19 @@ proc gpuReadbackState*(host: GpuHost; handle: GpuReadbackHandle): GpuReadbackSta
     grsReady
   else:
     grsPending
+
+proc removeReadyReadback(entry: var GpuNamespaceEntry; readback: GpuReadbackId) =
+  let resource = entry.readbacks[readback].resource
+  if resource in entry.resources and entry.resources[resource].dependentCount != 0:
+    dec entry.resources[resource].dependentCount
+  entry.readbacks.del(readback)
+
+proc discardReadyGpuReadback*(host: GpuHost; handle: GpuReadbackHandle): bool =
+  ## Release a completed texture or buffer readback without collecting its data.
+  if host.gpuReadbackState(handle) != grsReady:
+    return false
+  host.namespaces[handle.namespace].removeReadyReadback(handle.readback)
+  true
 
 proc normalizeReadbackRows(readback: GpuReadbackEntry; rowStride: uint32) =
   if not readback.rowsBottomUp or readback.textureDescriptor.height <= 1:
@@ -3849,8 +3861,7 @@ proc tryTakeGpuReadback*(
 ): bool =
   if host.gpuReadbackState(handle) != grsReady:
     return false
-  var namespaceEntry = host.namespaces[handle.namespace]
-  var readback = namespaceEntry.readbacks[handle.readback]
+  let readback = host.namespaces[handle.namespace].readbacks[handle.readback]
   if readback.kind != grkTexture:
     raise newException(GpuHostError, "GPU readback does not contain texture data")
   let rowStride = uint32(
@@ -3865,11 +3876,7 @@ proc tryTakeGpuReadback*(
     rowStride: rowStride,
     pixels: move(readback.data)
   )
-  if readback.resource in namespaceEntry.resources and
-      namespaceEntry.resources[readback.resource].dependentCount != 0:
-    dec namespaceEntry.resources[readback.resource].dependentCount
-  namespaceEntry.readbacks.del(handle.readback)
-  host.namespaces[handle.namespace] = namespaceEntry
+  host.namespaces[handle.namespace].removeReadyReadback(handle.readback)
   true
 
 proc tryTakeGpuBufferReadback*(
@@ -3879,19 +3886,14 @@ proc tryTakeGpuBufferReadback*(
 ): bool =
   if host.gpuReadbackState(handle) != grsReady:
     return false
-  var namespaceEntry = host.namespaces[handle.namespace]
-  var readback = namespaceEntry.readbacks[handle.readback]
+  let readback = host.namespaces[handle.namespace].readbacks[handle.readback]
   if readback.kind != grkBuffer:
     raise newException(GpuHostError, "GPU readback does not contain buffer data")
   data = GpuBufferReadbackData(
     offsetBytes: readback.bufferOffsetBytes,
     bytes: move(readback.data)
   )
-  if readback.resource in namespaceEntry.resources and
-      namespaceEntry.resources[readback.resource].dependentCount != 0:
-    dec namespaceEntry.resources[readback.resource].dependentCount
-  namespaceEntry.readbacks.del(handle.readback)
-  host.namespaces[handle.namespace] = namespaceEntry
+  host.namespaces[handle.namespace].removeReadyReadback(handle.readback)
   true
 
 proc pendingGpuReadbackCount*(host: GpuHost; namespace: GpuNamespaceId): int =

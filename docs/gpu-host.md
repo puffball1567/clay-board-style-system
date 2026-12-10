@@ -719,7 +719,8 @@ if host.tryTakeGpuBufferReadback(pending, result):
 `requestGpuBufferReadback(resources, simulationOutput)` reads the complete
 buffer. Readback requires storage declared shader-writable because this path is
 for GPU-produced results rather than a replacement for retained CPU data. CBSS
-owns the destination memory until `tryTakeGpuBufferReadback` transfers it once.
+owns the destination memory until `tryTakeGpuBufferReadback` transfers it once
+or `discardReadyGpuReadback` releases the completed request.
 The source resource and namespace remain retained while work is pending.
 Readback bytes, work units, pending-request count, device generation, and
 borrowed-host teardown use the same bounded lifecycle as texture readback.
@@ -766,10 +767,11 @@ accepts the command.
 
 Readback is never a synchronous pointer-event operation. The backend writes
 into stable, reference-owned host storage retained until
-`tryTakeGpuReadback` succeeds. Namespace accounting updates, later frames, and
-other readback requests do not copy or relocate that destination. Polling
-returns `pending`, `ready`, or `invalid`; taking a ready result transfers its
-pixel sequence to the caller exactly once. `GpuReadbackData` always stores its
+`tryTakeGpuReadback` or `discardReadyGpuReadback` succeeds. Namespace accounting
+updates, later frames, and other readback requests do not copy or relocate that
+destination. Polling returns `pending`, `ready`, or `invalid`. Taking a ready
+result transfers its pixel sequence to the caller exactly once.
+`GpuReadbackData` always stores its
 first row at the top of the texture. The host normalizes bottom-origin backend
 output before returning it, so CPU consumers and `RasterSurface` do not need
 renderer-specific row-flip logic. Row order is tracked per resource and
@@ -784,6 +786,10 @@ a request still owns that texture. An owned host releases destinations only
 after its backend close callback has drained or cancelled queued work. A
 backend that reports device loss must stop all outstanding destination writes
 before returning that status; device loss then invalidates all requests.
+
+`discardReadyGpuReadback` releases a completed texture or buffer readback
+without processing its data. It returns `false` for a pending or invalid
+handle, and a pending destination remains available for the backend to write.
 
 Readback textures intentionally accept exactly
 `{gtuBlitDestination, gtuReadback}` and no initial data. They are CPU transfer
@@ -865,11 +871,12 @@ introduce a second UI tree or a coordinate-placement API.
 
 The readback ring defaults to three slots. `queueGpuCanvasFrame()` returns
 `false` when every slot is in flight instead of blocking the UI thread. Ready
-requests are collected in submission order; if several complete together,
-only the newest pixels are staged, avoiding redundant UI invalidation while
-preserving ordered resource release. R8 expands to opaque grayscale, BGRA8 is
-swizzled, and straight, premultiplied, or opaque source alpha is normalized to
-the canonical straight-alpha surface.
+requests are collected in submission order. The canvas releases completed
+readbacks from cancelled, rejected, and superseded frames without processing
+their pixels. Only the newest frame eligible for display is staged. For that
+frame, the host normalizes row orientation, R8 expands to opaque grayscale,
+BGRA8 is swizzled, and source alpha is normalized to the canonical
+straight-alpha surface.
 
 Before copying a frame, the canvas checks combined copy and readback work,
 readback bytes, and the remaining GPU view capacity. A budget failure
