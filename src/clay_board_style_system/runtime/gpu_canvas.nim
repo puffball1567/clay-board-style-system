@@ -423,10 +423,13 @@ proc collectGpuCanvasFrame*(canvas: GpuCanvasSurface): bool {.discardable.} =
     raise newException(GpuHostError, "GPU canvas readback does not match its surface")
   if latest.format == gtfRgba8 and
       latestAlphaMode == gcamStraight:
-    canvas.surface.replacePixels(latest.pixels, int(latest.rowStride))
+    if uint64(latest.rowStride) == uint64(latest.width) * RasterBytesPerPixel:
+      canvas.surface.replaceOwnedPixels(latest.pixels)
+    else:
+      canvas.surface.replacePixels(latest.pixels, int(latest.rowStride))
   else:
-    let rgba = convertReadback(latest, latestAlphaMode)
-    canvas.surface.replacePixels(rgba)
+    var rgba = convertReadback(latest, latestAlphaMode)
+    canvas.surface.replaceOwnedPixels(rgba)
   canvas.completedFrameNumber += uint64(completed)
   true
 

@@ -64,6 +64,34 @@ suite "retained raster surface":
     check surface.pixels == @[0'u8, 255, 0, 255, 0, 0, 255, 255]
     check surface.dirtyRegions == @[rasterRegion(0, 0, 2, 1)]
 
+  test "owned replacement publishes the same buffer in patch order":
+    let surface = newRasterSurface(3, 1, maxBytes = 16)
+    let red = [255'u8, 0, 0, 255]
+    surface.updateRegion(rasterRegion(0, 0, 1, 1), red)
+    var invalid = @[1'u8, 2, 3]
+    expect ValueError:
+      surface.replaceOwnedPixels(invalid)
+    check invalid == @[1'u8, 2, 3]
+    check surface.pendingUpdateCount == 1
+
+    var owned = @[0'u8, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255]
+    let storage = cast[pointer](unsafeAddr owned[0])
+    surface.replaceOwnedPixels(owned)
+    check owned.len == 0
+    check surface.pendingUpdateCount == 1
+    check surface.revision == 1
+    check surface.pixels == newSeq[uint8](12)
+    surface.updateRegion(rasterRegion(1, 0, 1, 1), red)
+    expect ValueError:
+      surface.updateRegion(rasterRegion(2, 0, 1, 1), red)
+
+    check surface.publish()
+    check surface.revision == 2
+    check surface.pixels == @[0'u8, 255, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255]
+    check cast[pointer](unsafeAddr surface.pixels[0]) == storage
+    check surface.dirtyRegions == @[rasterRegion(0, 0, 3, 1)]
+    check surface.pendingUpdateCount == 0
+
   test "invalid replace preserves pending updates and pending bytes are bounded":
     let surface = newRasterSurface(2, 1, maxBytes = 8)
     surface.updateRegion(rasterRegion(0, 0, 1, 1), @[255'u8, 0, 0, 255])

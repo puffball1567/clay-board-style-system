@@ -5866,6 +5866,7 @@ suite "GPU canvas composition bridge":
 
   test "queued frames use backpressure and publish only the latest ready frame":
     let context = newContext()
+    context.deferReadbackWrites = true
     let host = openGpuHost(context.backend, ghoOwned)
     let namespace = host.createGpuNamespace(
       "gpu-canvas-frames",
@@ -5887,6 +5888,8 @@ suite "GPU canvas composition bridge":
     check canvas.queuedFrameNumber == 2
     check context.textureCopies == 2
     check context.readbackRequests == 2
+    require context.pendingReadbackWrites.len == 2
+    let latestStorage = context.pendingReadbackWrites[^1].destination
     host.endGpuFrame(frame)
 
     check not canvas.collectGpuCanvasFrame()
@@ -5900,6 +5903,7 @@ suite "GPU canvas composition bridge":
     check canvas.rasterSurface.publish()
     check canvas.rasterSurface.revision == 2
     check canvas.rasterSurface.pixels == @[1'u8, 2, 3, 4, 5, 6, 7, 8]
+    check cast[pointer](unsafeAddr canvas.rasterSurface.pixels[0]) == latestStorage
     check canvas.closeGpuCanvasSurface()
     host.close()
 

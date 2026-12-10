@@ -830,6 +830,10 @@ Filtered output is premultiplied and converted to straight RGBA for the
 `RasterSurface`, independently of the canvas target's alpha mode.
 `queueGpuCanvasFrameFrom(source, sourceAlphaMode)` likewise declares the alpha
 mode of an externally produced source for each queued readback.
+The Canvas hands its completed, tightly packed straight RGBA8 buffer to the
+`RasterSurface` for the next publication. Other supported layouts or alpha
+modes provide a packed replacement from the conversion path. Publishing adopts
+that buffer as committed pixels, so readers see the entire frame at once.
 
 GPU pixels can also be attached to an existing semantic component as a
 visual-only layer:
