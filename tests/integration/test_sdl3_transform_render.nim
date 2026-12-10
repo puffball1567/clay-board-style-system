@@ -1157,7 +1157,7 @@ suite "SDL3 transform rendering":
       check renderer.cacheUsage().rasterFullUploads == 2
       check renderer.cacheUsage().rasterPartialUploads == 1
 
-  test "raster surfaces use partial uploads for consecutive revisions":
+  test "raster texture uploads catch up across recent publications":
     let previousDriver = getEnv("SDL_VIDEODRIVER")
     putEnv("SDL_VIDEODRIVER", "dummy")
     defer:
@@ -1198,9 +1198,22 @@ suite "SDL3 transform rendering":
       rasterRegion(3, 3, 1, 1), @[0'u8, 0, 255, 255]
     )
     check surface.publish()
+    renderer.requestFrameCapture()
+    renderer.render(commands, rgb(0, 0, 0))
+    check renderer.cacheUsage.rasterFullUploads == 1
+    check renderer.cacheUsage.rasterPartialUploads == 2
+    let recent = renderer.capturedFrame().get
+    check recent.pixel(25, 25).g > 220
+    check recent.pixel(35, 35).b > 220
+
+    for _ in 0 .. MaxRasterDirtyRevisions:
+      surface.updateRegion(rasterRegion(0, 0, 1, 1), [255'u8, 0, 0, 255])
+      check surface.publish()
+    renderer.requestFrameCapture()
     renderer.render(commands, rgb(0, 0, 0))
     check renderer.cacheUsage.rasterFullUploads == 2
-    check renderer.cacheUsage.rasterPartialUploads == 1
+    check renderer.cacheUsage.rasterPartialUploads == 2
+    check renderer.capturedFrame().get.pixel(5, 5).r > 220
 
   test "bounded Canvas layers apply portable composition modes":
     let previousDriver = getEnv("SDL_VIDEODRIVER")

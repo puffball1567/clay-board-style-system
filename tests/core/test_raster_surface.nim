@@ -64,6 +64,32 @@ suite "retained raster surface":
     check surface.pixels == @[0'u8, 255, 0, 255, 0, 0, 255, 255]
     check surface.dirtyRegions == @[rasterRegion(0, 0, 2, 1)]
 
+  test "dirty history merges missed revisions and expires at the ring boundary":
+    let surface = newRasterSurface(8, 1)
+    let base = surface.revision
+    let pixel = [255'u8, 0, 0, 255]
+    for x in 1 .. 2:
+      surface.updateRegion(rasterRegion(x, 0, 1, 1), pixel)
+      check surface.publish()
+    var regions: seq[RasterRegion]
+    check surface.collectDirtyRegionsSince(base, regions)
+    check regions == @[rasterRegion(1, 0, 2, 1)]
+    check surface.dirtyRegions == @[rasterRegion(2, 0, 1, 1)]
+
+    for _ in 3 .. MaxRasterDirtyRevisions:
+      surface.updateRegion(rasterRegion(6, 0, 1, 1), pixel)
+      check surface.publish()
+    check surface.collectDirtyRegionsSince(base, regions)
+    check regions == @[rasterRegion(1, 0, 2, 1), rasterRegion(6, 0, 1, 1)]
+    surface.updateRegion(rasterRegion(6, 0, 1, 1), pixel)
+    check surface.publish()
+    check not surface.collectDirtyRegionsSince(base, regions)
+    check regions.len == 0
+    check surface.collectDirtyRegionsSince(base + 1, regions)
+    check regions == @[rasterRegion(2, 0, 1, 1), rasterRegion(6, 0, 1, 1)]
+    check surface.collectDirtyRegionsSince(surface.revision, regions)
+    check regions.len == 0
+
   test "invalid replace preserves pending updates and pending bytes are bounded":
     let surface = newRasterSurface(2, 1, maxBytes = 8)
     surface.updateRegion(rasterRegion(0, 0, 1, 1), @[255'u8, 0, 0, 255])

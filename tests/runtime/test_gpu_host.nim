@@ -1972,8 +1972,8 @@ suite "GPU raster texture synchronization":
     check upload.closeGpuRasterTexture()
     host.close()
 
-  test "skipped revisions and excessive dirty regions use one full upload":
-    block skippedRevision:
+  test "raster uploads catch up through history and fall back after its limits":
+    block missedRevisions:
       let context = newContext()
       let host = openGpuHost(context.backend, ghoOwned)
       let namespace = host.createGpuNamespace("raster-skipped", standardBudget())
@@ -1989,15 +1989,28 @@ suite "GPU raster texture synchronization":
       check raster.publish()
 
       let frame = host.beginGpuFrame()
-      let synced = upload.syncGpuRasterTexture()
-      check synced.kind == grtskFull
-      check synced.regionCount == 1
-      check synced.uploadedBytes == 64
-      check context.textureUpdates == 1
+      let recent = upload.syncGpuRasterTexture()
+      check recent.kind == grtskPartial
+      check recent.regionCount == 2
+      check recent.uploadedBytes == 8
+      check context.textureUpdates == 2
+      check context.lastTextureUpdateRegion == GpuTextureUpdateRegion(
+        x: 3, y: 3, width: 1, height: 1
+      )
+      host.endGpuFrame(frame)
+      for _ in 0 .. MaxRasterDirtyRevisions:
+        raster.updateRegion(rasterRegion(0, 0, 1, 1), [9'u8, 8, 7, 255])
+        check raster.publish()
+      let refresh = host.beginGpuFrame()
+      let expired = upload.syncGpuRasterTexture()
+      check expired.kind == grtskFull
+      check expired.regionCount == 1
+      check expired.uploadedBytes == 64
+      check context.textureUpdates == 3
       check context.lastTextureUpdateRegion == GpuTextureUpdateRegion(
         width: 4, height: 4
       )
-      host.endGpuFrame(frame)
+      host.endGpuFrame(refresh)
       check upload.closeGpuRasterTexture()
       host.close()
 
@@ -2012,6 +2025,7 @@ suite "GPU raster texture synchronization":
       raster.updateRegion(
         rasterRegion(0, 0, 1, 1), @[1'u8, 2, 3, 255]
       )
+      check raster.publish()
       raster.updateRegion(
         rasterRegion(3, 3, 1, 1), @[4'u8, 5, 6, 255]
       )

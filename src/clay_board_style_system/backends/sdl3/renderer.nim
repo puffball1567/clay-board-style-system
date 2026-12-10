@@ -4145,15 +4145,13 @@ proc uploadRasterSurface(
     target: var Sdl3Renderer;
     texture: pointer;
     surface: RasterSurface;
-    partial: bool
+    regions: openArray[RasterRegion] = []
 ): bool =
   let pixels = surface.pixels
   if pixels.len == 0:
     return false
-  if partial:
-    if surface.dirtyRegionCount == 0:
-      return false
-    for region in surface.dirtyRegions:
+  if regions.len > 0:
+    for region in regions:
       var updateRect = SDL_Rect(
         x: cint(region.x),
         y: cint(region.y),
@@ -4201,14 +4199,11 @@ proc rasterSurfaceTexture(
       target.rasterSurfaceCache.delete(entryIndex)
       entryIndex = -1
     elif entry.revision != surface.revision:
-      let consecutive = entry.revision < high(uint64) and
-        entry.revision + 1 == surface.revision
-      if consecutive:
-        if not target.uploadRasterSurface(entry.texture, surface, true):
-          if not target.uploadRasterSurface(entry.texture, surface, false):
-            return none(pointer)
-      elif not target.uploadRasterSurface(entry.texture, surface, false):
-        return none(pointer)
+      var regions: seq[RasterRegion]
+      discard surface.collectDirtyRegionsSince(entry.revision, regions)
+      if not target.uploadRasterSurface(entry.texture, surface, regions):
+        if regions.len == 0 or not target.uploadRasterSurface(entry.texture, surface):
+          return none(pointer)
       entry.revision = surface.revision
       entry.lastUsed = target.frameId
       target.rasterSurfaceCache[entryIndex] = entry
@@ -4228,7 +4223,7 @@ proc rasterSurfaceTexture(
     return none(pointer)
   discard SDL3.setTextureBlendMode(texture, sdlBlendModeBlend)
   discard SDL3.setTextureScaleMode(texture, SDL_SCALEMODE_LINEAR)
-  if not target.uploadRasterSurface(texture, surface, false):
+  if not target.uploadRasterSurface(texture, surface):
     SDL3.destroyTexture(texture)
     return none(pointer)
   target.rasterSurfaceCache.add Sdl3RasterSurfaceCacheEntry(

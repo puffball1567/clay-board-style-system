@@ -2193,14 +2193,20 @@ proc verifyGpuRasterFilterDisplayPixels(host: GpuHost;
 
   raster.updateRegion(rasterRegion(2, 2, 1, 1), @[0'u8, 0, 255, 128])
   doAssert raster.publish()
+  raster.updateRegion(rasterRegion(0, 4, 1, 1), [0'u8, 255, 0, 255])
+  doAssert raster.publish()
   let second = host.beginGpuFrame()
   doAssert filtered.queueUpdatedGpuRasterFrame(second)
+  doAssert host.gpuNamespaceUsage(ns).transientBytes == 8
   host.endGpuFrame(second)
   drain()
   doAssert display.readbackSurface().rasterSurface.publish()
   display.readbackSurface().rasterSurface.pixels.requireRasterPixel(
     5, 2, 2, Pixel(red: 255, alpha: 128),
-    "raster dirty upload through GPU matrix and display readback")
+    "earlier raster revision through GPU matrix and display readback")
+  display.readbackSurface().rasterSurface.pixels.requireRasterPixel(
+    5, 0, 4, Pixel(green: 255, alpha: 255),
+    "latest raster revision through GPU matrix and display readback")
   let replacement = newRasterSurface(5, 5)
   replacement.updateRegion(rasterRegion(1, 1, 1, 1),
     @[0'u8, 255, 0, 255])
