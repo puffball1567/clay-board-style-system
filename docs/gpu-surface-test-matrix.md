@@ -50,8 +50,8 @@ jobs and must not be replaced by a mock-only success.
 | Real compositor | direct Texture and RenderTarget through the same-host offscreen compositor; ordinary graphics pass sampling a previous RenderTarget; rectangular UV crop, straight/premultiplied/opaque alpha, opacity, rounded mask pixels, latest-ready coalescing, top-left row orientation, logical target origins, two-times pixel scale, fractional-position texel alignment, ordered surface composition, a window pass and offscreen pixels after a native-window resize | unsupported adapter falls back or fails closed | transform and final-window pixel stacking | Linux Mesa OpenGL pixel CI under ARC and ORC; AMD Renoir runs on 2026-11-03 and 2026-12-02 |
 | Motion Scene and independent compute | a premultiplied Motion Scene RenderTarget and a compute-written RGBA8 texture compose with SDL paint under one window owner | a compute view starts without the previous graphics view's clear or framebuffer | compute revisions leave the Motion Scene pixels intact; Motion Scene updates after the compute namespace closes; the SDL clip and overlay preserve paint order | Linux Mesa OpenGL pixel CI under ARC and ORC; AMD Renoir run on 2026-11-29 |
 | Partial texture upload pixels | tight and padded updates preserve row colors and untouched columns | malformed spans are rejected in the adapter contract matrix | unaligned 7-byte pitch; pitches 65534, 65535, 65536; a single row with UINT32_MAX stride | Linux Mesa OpenGL pixel CI under ARC and ORC |
-| Bounded producer pressure | 64 update/composition cycles each with double and triple buffering; two independent producer namespaces; buffer reuse across eight frames between readbacks | a saturated queue rejects the extra resource without retaining it; an outstanding lease prevents close | latest-ready coalescing, cancellation and retirement, fixed resource/byte accounting, every pixel at batch boundaries, surviving producer after peer teardown | Linux Mesa OpenGL pixel CI and AMD Renoir under ARC and ORC |
-| Hardware stress | two producers cycle large sampled RenderTargets through double and triple buffering | namespace byte budget rejects an extra allocation; cancellation preserves the visible frame; closing one producer before output collection preserves the submitted pixels | 256 cycles each with 96 MiB and 128 MiB of producer allocations; remaining producer draws after peer teardown | Opt-in AMD Renoir RadeonSI OpenGL under ARC and ORC; wider driver coverage and device-wide memory exhaustion remain open |
+| Bounded producer pressure | 64 update/composition cycles each with double and triple buffering; two independent producer namespaces; buffer reuse across eight frames between readbacks | a saturated queue rejects the extra resource without retaining it; an outstanding lease prevents close | latest-ready coalescing, cancellation and retirement, fixed resource/byte accounting, every pixel at batch boundaries, surviving producer after peer teardown, and distinct pixels after peer restart | Linux Mesa OpenGL pixel CI and AMD Renoir under ARC and ORC |
+| Hardware stress | two producers cycle large sampled RenderTargets through double and triple buffering | namespace byte budget rejects an extra allocation; cancellation preserves the visible frame; closing one producer before output collection preserves the submitted pixels | 256 cycles per buffering mode; configurable target sizes; a replacement producer allocates its full budget and draws alongside its surviving peer | Opt-in OpenGL fixture under ARC and ORC; wider driver coverage and device-wide memory exhaustion remain open |
 
 The primary executable matrix lives in
 `tests/runtime/test_gpu_host.nim`. The same test unit is included in ARC, ORC,
@@ -91,6 +91,8 @@ slots are released and samples the last published pixels after cancellation.
 The fixture fills each producer's byte budget, checks that another allocation
 is rejected, and closes one producer after submitting the last composite and
 before polling its pixels. The surviving producer then draws another frame.
+A replacement producer allocates the same number of resources in a new
+namespace. The fixture verifies both producers' pixels in a shared composite.
 The hybrid fixture also retries close after an active frame, publishes another
 frame through both paths, and checks close again with a presentation lease.
 The same fixture covers direct, filtered, and readback Motion Scene output,
@@ -121,12 +123,19 @@ fixture passed on Mesa llvmpipe with Xvfb under both memory models.
 
 Set `CBSS_GPU_PIXEL_STRESS=1` when running `nimble testBgfxPixels` to add the
 large-RenderTarget pressure checks. Both producers clear and reuse 2048 × 2048
-RGBA8 RenderTargets for 256 cycles per buffering mode, with a spare target per
-producer for testing queue rejection. The combined producer allocations are
-96 MiB for double buffering and 128 MiB for triple buffering. The fixture
-collects a 4 × 2 composite every eight cycles. The default run uses the smaller
-texture workload. The large-RenderTarget checks passed on AMD Renoir RadeonSI
-OpenGL under ARC and ORC on 2026-12-03.
+RGBA8 RenderTargets by default for 256 cycles per buffering mode, with a spare
+target per producer for testing queue rejection. Set
+`CBSS_GPU_PIXEL_STRESS_TARGET_SIDE` to choose a different square target size
+within the renderer's reported texture limit. At 2048, the combined producer
+allocations are 96 MiB for double buffering and 128 MiB for triple buffering.
+At 2560, they are 150 MiB and 200 MiB. These figures count the fixture's RGBA8
+targets. The fixture collects a 4 × 2 composite every eight cycles. The default
+run uses the smaller texture workload. The 2048 × 2048 pressure and teardown
+checks passed on AMD Renoir RadeonSI OpenGL under ARC and ORC on 2026-12-03.
+
+On 2026-12-10 the expanded pressure fixture passed all 256 cycles per buffering
+mode, followed by producer restart, on AMD RadeonSI OpenGL at 2560 × 2560 and
+Mesa llvmpipe at 1024 × 1024 under ARC and ORC.
 
 The pixel fixtures run on Linux X11/OpenGL. The portable adapter jobs cover
 native-window mappings and backend contracts across Linux, Windows, and macOS.

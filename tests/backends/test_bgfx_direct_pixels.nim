@@ -2792,54 +2792,56 @@ proc checkProducerPressure(
     else:
       host.updateGpuTexture(resource, solid(color.red, color.green, color.blue))
 
-  try:
-    for producer in 0 .. 1:
-      namespaces[producer] = host.createGpuNamespace(
-        "pressure-" & $bufferCount & "-" & $producer,
-        GpuResourceBudget(
-          persistentBytes: producerBytes,
-          transientBytesPerFrame: 64,
-          workUnitsPerFrame: uint32(
-            if renderTargetSide == 0: bufferCount - 1 else: bufferCount + 1),
-          maxResources: uint32(bufferCount + 2)
-        )
+  proc openProducer(producer: int; initial: Pixel) =
+    namespaces[producer] = host.createGpuNamespace(
+      "pressure-" & $bufferCount & "-" & $producer,
+      GpuResourceBudget(
+        persistentBytes: producerBytes,
+        transientBytesPerFrame: 64,
+        workUnitsPerFrame: uint32(
+          if renderTargetSide == 0: bufferCount - 1 else: bufferCount + 1),
+        maxResources: uint32(bufferCount + 2)
       )
-      var config = defaultGpuDirectSurfaceConfig(side, side)
-      config.bufferCount = bufferCount
-      sources[producer].surface = host.newGpuDirectSurface(
-        namespaces[producer], config
-      )
-      # One extra resource probes rejection when every surface slot is occupied.
-      for index in 0 .. bufferCount:
-        let label = "pressure-buffer-" & $index
-        if renderTargetSide != 0:
-          resources[producer].add host.createGpuRenderTarget(
-            namespaces[producer], GpuRenderTargetDescriptor(
-              width: side, height: side, format: gtfRgba8,
-              usage: {gtuRenderTarget, gtuSampled}, label: label))
-        else:
-          resources[producer].add host.createGpuTexture(
-            namespaces[producer], GpuTextureDescriptor(
-              width: side, height: side, format: gtfRgba8,
-              usage: {gtuSampled}, access: gtaDynamic, label: label),
-            solid(0, 0, 0))
-      try:
-        discard host.createGpuTexture(namespaces[producer], GpuTextureDescriptor(
-          width: 1, height: 1, format: gtfRgba8, usage: {gtuSampled}))
-        doAssert false, "allocation exceeded the producer's byte budget"
-      except GpuHostError as error:
-        doAssert error.msg.contains("persistent budget exceeded"), error.msg
-      sources[producer].resource = resources[producer][0]
-
+    )
+    var config = defaultGpuDirectSurfaceConfig(side, side)
+    config.bufferCount = bufferCount
+    sources[producer].surface = host.newGpuDirectSurface(
+      namespaces[producer], config
+    )
+    resources[producer].setLen(0)
+    # One extra resource probes rejection when every surface slot is occupied.
+    for index in 0 .. bufferCount:
+      let label = "pressure-buffer-" & $index
+      if renderTargetSide != 0:
+        resources[producer].add host.createGpuRenderTarget(
+          namespaces[producer], GpuRenderTargetDescriptor(
+            width: side, height: side, format: gtfRgba8,
+            usage: {gtuRenderTarget, gtuSampled}, label: label))
+      else:
+        resources[producer].add host.createGpuTexture(
+          namespaces[producer], GpuTextureDescriptor(
+            width: side, height: side, format: gtfRgba8,
+            usage: {gtuSampled}, access: gtaDynamic, label: label),
+          solid(initial.red, initial.green, initial.blue))
+    try:
+      discard host.createGpuTexture(namespaces[producer], GpuTextureDescriptor(
+        width: 1, height: 1, format: gtfRgba8, usage: {gtuSampled}))
+      doAssert false, "allocation exceeded the producer's byte budget"
+    except GpuHostError as error:
+      doAssert error.msg.contains("persistent budget exceeded"), error.msg
+    sources[producer].resource = resources[producer][0]
     if renderTargetSide != 0:
       # Touch every allocation, including the spare which probes queue overflow.
       let initialize = host.beginGpuFrame()
       try:
-        for producer in 0 .. 1:
-          for resource in resources[producer]:
-            writeColor(producer, resource, Pixel())
+        for resource in resources[producer]:
+          writeColor(producer, resource, initial)
       finally:
         host.endGpuFrame(initialize)
+
+  try:
+    for producer in 0 .. 1:
+      openProducer(producer, Pixel(alpha: 255))
     publishSources(host, sources[0], sources[1])
 
     for cycle in 1 .. cycles:
@@ -2956,7 +2958,23 @@ proc checkProducerPressure(
     for y in 0 .. 1:
       for x in 0 .. 3:
         pixels.requirePixel(x, y, expected[1], "surviving producer")
-    echo "GPU direct cancellation: ", cycles, " cycles and teardown passed with ",
+
+    # Reallocate the closed producer's full budget while its peer stays live.
+    expected[0] = Pixel(red: 255, green: 255, alpha: 255)
+    openProducer(0, expected[0])
+    host.publishSources(sources[0])
+    let restart = host.beginGpuFrame()
+    for producer in 0 .. 1:
+      host.draw(
+        compositor, target, bounds, rect(float32(producer * 2), 0, 2, 2),
+        sources[producer]
+      )
+    host.endGpuFrame(restart)
+    let restarted = host.readPixels(compositorNamespace, target, 4, 2)
+    for y in 0 .. 1:
+      for x in 0 .. 3:
+        restarted.requirePixel(x, y, expected[x div 2], "producer restart")
+    echo "GPU direct cancellation: ", cycles, " cycles, teardown and restart passed with ",
       bufferCount, " buffers per producer (", side, "x", side, ", ",
       producerBytes * 2, " bytes in producer resources)"
   finally:
@@ -2969,12 +2987,18 @@ proc checkProducerPressure(
     doAssert host.releaseGpuResource(target)
 
 proc run() =
-  const StressTargetSide = 2048'u32
   let stress = case getEnv("CBSS_GPU_PIXEL_STRESS", "0")
     of "0": false
     of "1": true
     else: raise newException(ValueError, "CBSS_GPU_PIXEL_STRESS must be 0 or 1")
-  let presentationLimit = if stress: StressTargetSide else: 64'u32
+  var stressTargetSide = 0'u32
+  if stress:
+    let side = parseUInt(getEnv("CBSS_GPU_PIXEL_STRESS_TARGET_SIDE", "2048"))
+    if side == 0 or side > uint(high(uint16)):
+      raise newException(ValueError,
+        "CBSS_GPU_PIXEL_STRESS_TARGET_SIDE must be in 1..65535")
+    stressTargetSide = uint32(side)
+  let presentationLimit = max(64'u32, stressTargetSide)
   let shaderc = getEnv("CBSS_SHADERC")
   let shaderIncludes = getEnv("CBSS_BGFX_SHADER_INCLUDE")
   if shaderc.len == 0 or not fileExists(shaderc) or
@@ -3015,6 +3039,10 @@ proc run() =
       )
     )
     doAssert host.backendInfo.rendererName.toLowerAscii.contains("opengl")
+    let maxTextureSize = host.backendInfo.maxTextureSize
+    if maxTextureSize != 0 and stressTargetSide > maxTextureSize:
+      raise newException(ValueError,
+        "GPU pressure target side exceeds the renderer limit of " & $maxTextureSize)
     host.verifyCanvasReadbackCancellation()
     host.verifyHybridDisplayPixels()
     host.verifyGpuColorMatrixPixels(shaderc, shaderIncludes, workDirectory)
@@ -3710,7 +3738,7 @@ proc run() =
       host.checkProducerPressure(compositor, compositorNamespace, bufferCount)
       if stress:
         host.checkProducerPressure(compositor, compositorNamespace, bufferCount,
-          cycles = 256, renderTargetSide = StressTargetSide)
+          cycles = 256, renderTargetSide = stressTargetSide)
     host.verifyHybridDisplayRecovery()
     echo "CBSS bgfx direct pixel conformance passed (", host.backendInfo.rendererName,
       ")"
