@@ -32,6 +32,7 @@ when defined(cbssTestSdl3PlatformData):
   ) {.importc: "cbss_sdl3_platform_stub_configure", cdecl.}
 proc shutdownCount(): uint32 {.importc: "cbss_bgfx_stub_shutdown_count", cdecl.}
 proc frameCount(): uint32 {.importc: "cbss_bgfx_stub_frame_count", cdecl.}
+proc setFrameCount(count: uint32) {.importc: "cbss_bgfx_stub_set_frame_count", cdecl.}
 proc lastFrameFlags(): uint8 {.
   importc: "cbss_bgfx_stub_last_frame_flags", cdecl.}
 proc touchCount(): uint32 {.importc: "cbss_bgfx_stub_touch_count", cdecl.}
@@ -1600,6 +1601,39 @@ suite "optional bgfxim adapter":
     check host.backendInfo.rendererName == "CBSS bgfx stub"
     host.close()
     check shutdownCount() == 0
+
+  test "borrowed attachments ignore completion from an earlier runtime":
+    resetCounters()
+    let backend = newBgfxBackend()
+    let owned = openGpuHost(backend, ghoOwned, config())
+    for index in 0 ..< 4:
+      owned.endGpuFrame(owned.beginGpuFrame())
+    owned.close()
+
+    for start in [0'u32, high(uint32)]:
+      var init: bgfx_init_t
+      BGFX.initCtor(addr init)
+      init.swapChain.width = config().width
+      init.swapChain.height = config().height
+      require BGFX.init(addr init)
+      defer: BGFX.shutdown()
+      setFrameCount(start)
+      let borrowed = openGpuHost(backend, ghoBorrowed, config())
+      let resources = borrowed.createGpuNamespace("borrowed-readback",
+        GpuResourceBudget(persistentBytes: 4, readbackBytesPerFrame: 4,
+          workUnitsPerFrame: 1, maxResources: 1))
+      let staging = borrowed.createGpuTexture(resources,
+        GpuTextureDescriptor(width: 1, height: 1, format: gtfRgba8,
+          usage: {gtuBlitDestination, gtuReadback}))
+      let frame = borrowed.beginGpuFrame()
+      let readback = borrowed.requestGpuReadback(resources, staging)
+      var data: GpuReadbackData
+      check borrowed.gpuReadbackState(readback) == grsPending
+      borrowed.endGpuFrame(frame)
+      check borrowed.tryTakeGpuReadback(readback, data)
+      check data.pixels == @[0'u8, 1, 2, 3]
+      check borrowed.releaseGpuResource(staging)
+      borrowed.close()
 
   test "owned mode recreates bgfx with the latest host configuration":
     resetCounters()

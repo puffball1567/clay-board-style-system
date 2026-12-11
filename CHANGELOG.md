@@ -46,6 +46,9 @@ release. Before 1.0, minor releases may contain public API changes.
 - A transient GPU readback poll error leaves completed pixels queued for retry.
   A hybrid display advances its direct revision once collection can proceed.
 
+- Reattaching a bgfx adapter starts with fresh readback completion tracking,
+  including when the new runtime's frame counter wraps to zero.
+
 - Hybrid display checks the readback budget and blit-source usage before
   taking a direct presentation slot.
 
