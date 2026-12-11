@@ -961,6 +961,8 @@ uniform,
 encoder, view, frame, and destruction calls inside a CBSS-owned host. The
 portable API-159 adapter contract additionally executes storage-buffer copy and
 readback calls against the pinned headers and verifies their exact ranges. It
+checks that readbacks stay pending until the attached runtime advances its
+frame counter, including across a wrap to zero after reattachment. It
 also verifies mapped formats, vertex layouts, index width,
 initial data, labels, updates, offscreen target flags, shader bytecode copies,
 program creation, dependency-safe destruction, graphics submission, compute

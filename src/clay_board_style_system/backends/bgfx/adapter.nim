@@ -1,6 +1,8 @@
 when not defined(cbssGpuBgfx):
   {.error: "the bgfx adapter requires -d:cbssGpuBgfx and the optional bgfxim package".}
 
+import std/options
+
 import bgfx
 
 import ../../core/geometry
@@ -40,7 +42,7 @@ type
     initialized: bool
     config: GpuHostConfig
     swapChain: bgfx_swap_chain_t
-    completedFrame: uint32
+    completedFrame: Option[uint32]
 
   BgfxOpenGlRenderTargetSource = ref object of GpuBackendRenderTargetSource
     context: pointer
@@ -171,6 +173,7 @@ proc releaseContext(value: BgfxAdapterContext) =
   value.attached = false
   value.owned = false
   value.initialized = false
+  value.completedFrame = none(uint32)
 
 proc initializeOwned(
     value: BgfxAdapterContext;
@@ -210,7 +213,7 @@ proc initializeOwned(
   if not BGFX.init(addr init):
     return gbsUnavailable
   value.initialized = true
-  value.completedFrame = 0
+  value.completedFrame = none(uint32)
   if value.options.debugTextScale != 0:
     BGFX.setDebug(
       BGFX_DEBUG_NONE,
@@ -271,7 +274,7 @@ proc endFrame(
   let flags =
     if value.options.flushWithoutPresent: BGFX_FRAME_FLUSH
     else: BGFX_FRAME_NONE
-  value.completedFrame = BGFX.frame(flags)
+  value.completedFrame = some(BGFX.frame(flags))
   gbsOk
 
 proc resize(
@@ -1580,7 +1583,8 @@ proc pollReadback(
   let value = rawContext.context
   if not value.attached or completionToken > uint64(high(uint32)):
     return gbsInvalidConfiguration
-  ready = cast[int32](value.completedFrame - uint32(completionToken)) >= 0
+  ready = value.completedFrame.isSome and
+    cast[int32](value.completedFrame.get - uint32(completionToken)) >= 0
   gbsOk
 
 proc destroyResource(
