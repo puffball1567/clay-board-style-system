@@ -14,6 +14,11 @@ Every host chooses one mode explicitly:
 - `ghoBorrowed`: the application creates a compatible runtime, CBSS attaches
   to it, and CBSS detaches without destroying it.
 
+Only one live host can use a `GpuBackendContext`, even if callers copy its
+backend vtable. A second open fails before invoking any backend callbacks.
+The host keeps its claim through device loss and restoration. Once the host
+closes, another host can open or attach the context.
+
 The backend API version must match `gpuHostApiVersion`. A presentation host
 requires a non-zero viewport, permits only one active frame token, and cannot
 resize during an active frame. Device loss advances the host generation and

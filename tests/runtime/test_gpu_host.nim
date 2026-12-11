@@ -975,6 +975,35 @@ suite "GPU host lifecycle":
     check context.borrowedDetaches == 1
     check context.ownedCloses == 0
 
+  test "a backend context belongs to one host through device loss and close":
+    for ownership in [ghoOwned, ghoBorrowed]:
+      let context = newContext()
+      let backend = context.backend
+      let host = openGpuHost(backend, ownership)
+      for contender in [ghoOwned, ghoBorrowed]:
+        expect GpuHostError:
+          discard openGpuHost(backend, contender)
+      check context.ownedOpens == ord(ownership == ghoOwned)
+      check context.borrowedAttaches == ord(ownership == ghoBorrowed)
+      check context.ownedCloses == 0
+      check context.borrowedDetaches == 0
+      let frame = host.beginGpuFrame()
+      host.endGpuFrame(frame)
+
+      require host.markGpuDeviceLost()
+      expect GpuHostError:
+        discard openGpuHost(backend, ownership)
+      host.restoreGpuHost()
+      check host.isReady()
+      host.close()
+
+      let reopened = openGpuHost(backend, ownership)
+      host.close()
+      expect GpuHostError:
+        discard openGpuHost(backend, ownership)
+      check reopened.isReady()
+      reopened.close()
+
   test "invalid presentation configuration and unsupported ownership fail closed":
     let context = newContext()
     expect GpuHostError:
@@ -1001,6 +1030,10 @@ suite "GPU host lifecycle":
       discard openGpuHost(context.backend, ghoOwned)
     check context.ownedOpens == 1
     check context.ownedCloses == 1
+    context.openStatus = gbsOk
+    let retry = openGpuHost(context.backend, ghoOwned)
+    check retry.isReady()
+    retry.close()
 
   test "inconsistent direct presentation capabilities close the opened backend":
     let owned = newContext()
