@@ -134,3 +134,6 @@ suite "SDL3 form window":
       false
     ui.runFormWindow("Pointer", 424, 398, captureFirstFrame = exercise)
     check ui.hasText("Badge updated for Aoi")
+
+# Release unittest's global console formatter before the Valgrind exit check.
+resetOutputFormatters()

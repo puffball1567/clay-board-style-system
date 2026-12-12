@@ -21,6 +21,10 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Fixed
 
+- Keep font families, OpenType features and variation settings alive while
+  cosmic-text measures, rasterizes and positions text. Empty registries now
+  return half-em font units without asking cosmic-text to shape a missing font.
+
 - GPU namespaces use distinct IDs across hosts, preventing foreign resource and
   readback handles from matching local objects.
 
