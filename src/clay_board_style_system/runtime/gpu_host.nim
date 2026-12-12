@@ -1078,6 +1078,9 @@ proc close*(host: GpuHost) =
             "GPU host cannot close with presentation-retained resources"
           )
   if host.ownershipValue == ghoBorrowed:
+    if host.activeFrame:
+      raise newException(GpuHostError,
+        "a borrowed GPU host cannot detach during an active frame")
     for id, entry in host.namespaces.pairs:
       discard id
       if entry.readbacks.len != 0:

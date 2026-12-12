@@ -34,6 +34,9 @@ release. Before 1.0, minor releases may contain public API changes.
 - Retained GPU filter displays use readback on backends that can present
   textures directly but cannot present their RenderTarget outputs directly.
 
+- Borrowed GPU hosts keep active frames and their resources available until
+  callers finish the frame and retry closing the host.
+
 - Filtered Motion Scene displays preserve the previous output when the GPU
   host rejects the replacement frame, including the hybrid readback fallback.
 

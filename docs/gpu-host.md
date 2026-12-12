@@ -43,6 +43,10 @@ The host is UI-thread-owned. Lifecycle, frame, namespace, and resource-accountin
 operations run on the presentation thread. Worker threads should return
 immutable command or data buffers to that thread instead of mutating a host.
 
+Before closing a borrowed host, end its active frame and drain its readbacks.
+A close attempt during the frame leaves it active and keeps its resources
+available so the caller can end the frame and retry.
+
 ### Device Loss and Namespace Restoration
 
 Device loss invalidates every retained handle immediately. Old handles never
