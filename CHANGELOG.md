@@ -147,6 +147,10 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Added
 
+- Added an opt-in SDL3 `runFormWindow` helper and a `nimble firstForm` example
+  for keyboard and pointer input, IME composition, form validation and retained
+  Canvas updates. The validation demo uses the same event loop.
+
 - Added a retained GPU-input filter display that manages scratch and output
   buffers across repeated direct, readback, and hybrid UI frames.
 
