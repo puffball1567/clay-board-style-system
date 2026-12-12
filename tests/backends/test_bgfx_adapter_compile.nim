@@ -32,6 +32,7 @@ when defined(cbssTestSdl3PlatformData):
   ) {.importc: "cbss_sdl3_platform_stub_configure", cdecl.}
 proc shutdownCount(): uint32 {.importc: "cbss_bgfx_stub_shutdown_count", cdecl.}
 proc frameCount(): uint32 {.importc: "cbss_bgfx_stub_frame_count", cdecl.}
+proc setFrameCount(count: uint32) {.importc: "cbss_bgfx_stub_set_frame_count", cdecl.}
 proc lastFrameFlags(): uint8 {.
   importc: "cbss_bgfx_stub_last_frame_flags", cdecl.}
 proc touchCount(): uint32 {.importc: "cbss_bgfx_stub_touch_count", cdecl.}
@@ -970,7 +971,7 @@ suite "optional bgfxim adapter":
     check textureUpdateY() == 1
     check textureUpdateWidth() == 2
     check textureUpdateHeight() == 1
-    check textureUpdatePitch() == 12
+    check textureUpdatePitch() == high(uint16)
 
     let storageTexture = host.createGpuTexture(
       resourceNamespace,
@@ -1437,7 +1438,7 @@ suite "optional bgfxim adapter":
           usage: {gtuSampled}, access: gtaDynamic
         )
       )
-      for stride in [rowBytes, rowBytes + 3, 65534, 65535, 65536]:
+      for stride in [rowBytes, rowBytes * 2, rowBytes + 3, 65534, 65535, 65536]:
         var pixels = newSeq[byte](2 * stride + rowBytes)
         for row in 0 ..< 3:
           for column in 0 ..< rowBytes:
@@ -1452,17 +1453,14 @@ suite "optional bgfxim adapter":
           uint32(stride)
         )
         host.endGpuFrame(frame)
-        let packed = stride >= int(high(uint16)) or
-          stride mod int(format.gpuTextureBytesPerPixel()) != 0
-        let uploadedStride = if packed: rowBytes else: stride
-        check textureUpdatePitch() ==
-          (if packed or stride == rowBytes: high(uint16) else: uint16(stride))
-        check textureUpdateDataBytes() == uint32(2 * uploadedStride + rowBytes)
+        let packed = stride != rowBytes
+        check textureUpdatePitch() == high(uint16)
+        check textureUpdateDataBytes() == uint32(3 * rowBytes)
         check memoryAllocCount() == allocations + (if packed: 1'u32 else: 0'u32)
         check memoryCopyCount() == copies + (if packed: 0'u32 else: 1'u32)
         for row in 0 ..< 3:
           for column in 0 ..< rowBytes:
-            check textureUpdateByte(uint32(row * uploadedStride + column)) ==
+            check textureUpdateByte(uint32(row * rowBytes + column)) ==
               byte(1 + row * rowBytes + column)
       let frame = host.beginGpuFrame()
       let allocations = memoryAllocCount()
@@ -1480,44 +1478,43 @@ suite "optional bgfxim adapter":
     host.close()
 
   test "wide raster synchronization packs only the published dirty rectangle":
-    resetCounters()
-    let host = openGpuHost(newBgfxBackend(), ghoOwned, config())
-    let resources = host.createGpuNamespace(
-      "wide-raster",
-      GpuResourceBudget(
-        persistentBytes: 128 * 1024,
-        transientBytesPerFrame: 128 * 1024,
-        workUnitsPerFrame: 1,
-        maxResources: 1
+    for width in [4096, 16384]:
+      resetCounters()
+      let host = openGpuHost(newBgfxBackend(), ghoOwned, config())
+      let resources = host.createGpuNamespace(
+        "wide-raster",
+        GpuResourceBudget(
+          persistentBytes: 128 * 1024,
+          transientBytesPerFrame: 128 * 1024,
+          workUnitsPerFrame: 1,
+          maxResources: 1
+        )
       )
-    )
-    let raster = newRasterSurface(16384, 2)
-    let uploaded = host.newGpuRasterTexture(resources, raster)
-    let texture = uploaded.texture
-    let updates = textureUpdateCount()
-    let allocations = memoryAllocCount()
-    raster.updateRegion(
-      rasterRegion(16383, 0, 1, 2),
-      @[1'u8, 2, 3, 255, 4, 5, 6, 255]
-    )
-    check raster.publish()
-    let frame = host.beginGpuFrame()
-    let sync = uploaded.syncGpuRasterTexture()
-    check sync.kind == grtskPartial
-    check sync.regionCount == 1
-    check sync.uploadedBytes == 65540
-    check uploaded.texture == texture
-    check textureUpdateCount() == updates + 1
-    check memoryAllocCount() == allocations + 1
-    check textureUpdatePitch() == high(uint16)
-    check textureUpdateDataBytes() == 8
-    for offset, expected in [1'u8, 2, 3, 255, 4, 5, 6, 255]:
-      check textureUpdateByte(uint32(offset)) == expected
-    check uploaded.syncGpuRasterTexture().kind == grtskUnchanged
-    check textureUpdateCount() == updates + 1
-    host.endGpuFrame(frame)
-    check uploaded.closeGpuRasterTexture()
-    host.close()
+      let raster = newRasterSurface(width, 2)
+      let uploaded = host.newGpuRasterTexture(resources, raster)
+      let texture = uploaded.texture
+      let updates = textureUpdateCount()
+      let allocations = memoryAllocCount()
+      let pixels = [1'u8, 2, 3, 255, 4, 5, 6, 255]
+      raster.updateRegion(rasterRegion(width - 1, 0, 1, 2), pixels)
+      check raster.publish()
+      let frame = host.beginGpuFrame()
+      let sync = uploaded.syncGpuRasterTexture()
+      check sync.kind == grtskPartial
+      check sync.regionCount == 1
+      check sync.uploadedBytes == uint64((width + 1) * RasterBytesPerPixel)
+      check uploaded.texture == texture
+      check textureUpdateCount() == updates + 1
+      check memoryAllocCount() == allocations + 1
+      check textureUpdatePitch() == high(uint16)
+      check textureUpdateDataBytes() == uint32(pixels.len)
+      for offset, expected in pixels:
+        check textureUpdateByte(uint32(offset)) == expected
+      check uploaded.syncGpuRasterTexture().kind == grtskUnchanged
+      check textureUpdateCount() == updates + 1
+      host.endGpuFrame(frame)
+      check uploaded.closeGpuRasterTexture()
+      host.close()
 
   test "adapter rejects invalid texture spans before allocating or submitting":
     resetCounters()
@@ -1601,6 +1598,84 @@ suite "optional bgfxim adapter":
     host.close()
     check shutdownCount() == 0
 
+  test "borrowed attachments ignore completion from an earlier runtime":
+    resetCounters()
+    let backend = newBgfxBackend()
+    let owned = openGpuHost(backend, ghoOwned, config())
+    for index in 0 ..< 4:
+      owned.endGpuFrame(owned.beginGpuFrame())
+    owned.close()
+
+    for start in [0'u32, high(uint32)]:
+      var init: bgfx_init_t
+      BGFX.initCtor(addr init)
+      init.swapChain.width = config().width
+      init.swapChain.height = config().height
+      require BGFX.init(addr init)
+      defer: BGFX.shutdown()
+      setFrameCount(start)
+      let borrowed = openGpuHost(backend, ghoBorrowed, config())
+      let resources = borrowed.createGpuNamespace("borrowed-readback",
+        GpuResourceBudget(persistentBytes: 4, readbackBytesPerFrame: 4,
+          workUnitsPerFrame: 1, maxResources: 1))
+      let staging = borrowed.createGpuTexture(resources,
+        GpuTextureDescriptor(width: 1, height: 1, format: gtfRgba8,
+          usage: {gtuBlitDestination, gtuReadback}))
+      let frame = borrowed.beginGpuFrame()
+      let readback = borrowed.requestGpuReadback(resources, staging)
+      var data: GpuReadbackData
+      check borrowed.gpuReadbackState(readback) == grsPending
+      borrowed.endGpuFrame(frame)
+      check borrowed.tryTakeGpuReadback(readback, data)
+      check data.pixels == @[0'u8, 1, 2, 3]
+      check borrowed.releaseGpuResource(staging)
+      borrowed.close()
+
+  test "borrowed context stays claimed until frame and readback both drain":
+    resetCounters()
+    var init: bgfx_init_t
+    BGFX.initCtor(addr init)
+    init.swapChain.width = config().width
+    init.swapChain.height = config().height
+    require BGFX.init(addr init)
+    defer: BGFX.shutdown()
+
+    var resizeCalls = 0
+    var options = defaultBgfxHostOptions()
+    options.resizeBorrowed = proc(width, height, flags: uint32): GpuBackendStatus =
+      inc resizeCalls
+      gbsOk
+    let backend = newBgfxBackend(options)
+    let host = openGpuHost(backend, ghoBorrowed, config())
+    let resources = host.createGpuNamespace("borrowed-drain",
+      GpuResourceBudget(persistentBytes: 4, readbackBytesPerFrame: 4,
+        workUnitsPerFrame: 1, maxResources: 1))
+    let staging = host.createGpuTexture(resources,
+      GpuTextureDescriptor(width: 1, height: 1, format: gtfRgba8,
+        usage: {gtuBlitDestination, gtuReadback}))
+    setFrameCount(high(uint32))
+    let frame = host.beginGpuFrame()
+    let pending = host.requestGpuReadback(resources, staging)
+    expect GpuHostError:
+      host.close()
+    expect GpuHostError:
+      host.resizeGpuHost(800, 600)
+    check resizeCalls == 0
+    check not host.discardReadyGpuReadback(pending)
+    host.endGpuFrame(frame)
+    expect GpuHostError:
+      host.close()
+    expect GpuHostError:
+      discard openGpuHost(backend, ghoOwned, config())
+    require host.discardReadyGpuReadback(pending)
+    host.close()
+    let next = openGpuHost(backend, ghoBorrowed, config())
+    next.resizeGpuHost(800, 600)
+    check resizeCalls == 1
+    check next.config.width == 800
+    next.close()
+    check shutdownCount() == 0
+
   test "owned mode recreates bgfx with the latest host configuration":
     resetCounters()
     let host = openGpuHost(newBgfxBackend(), ghoOwned, config())
@@ -1620,6 +1695,67 @@ suite "optional bgfxim adapter":
 
     host.close()
     check shutdownCount() == 2
+
+  test "borrowed resize requires authorization from the runtime owner":
+    resetCounters()
+    let settings = config()
+    var init: bgfx_init_t
+    BGFX.initCtor(addr init)
+    init.swapChain.width = settings.width
+    init.swapChain.height = settings.height
+    require BGFX.init(addr init)
+    defer: BGFX.shutdown()
+
+    let host = openGpuHost(newBgfxBackend(), ghoBorrowed, settings)
+    expect GpuHostError:
+      host.resizeGpuHost(901, 507)
+    check resetCount() == 0
+    check stubWidth() == settings.width
+    check stubHeight() == settings.height
+    check host.config().width == settings.width
+    check host.config().height == settings.height
+    host.close()
+    check shutdownCount() == 0
+
+  test "borrowed resize reflects the runtime owner's result":
+    resetCounters()
+    var settings = config()
+    settings.resetFlags = BGFX_RESET_VSYNC
+    var init: bgfx_init_t
+    BGFX.initCtor(addr init)
+    init.swapChain.width = settings.width
+    init.swapChain.height = settings.height
+    require BGFX.init(addr init)
+    defer: BGFX.shutdown()
+
+    var swapChain = init.swapChain
+    var requests: seq[tuple[width, height, flags: uint32]]
+    var options = defaultBgfxHostOptions()
+    options.resizeBorrowed = proc(width, height, flags: uint32): GpuBackendStatus =
+      requests.add (width, height, flags)
+      if width == 901:
+        return gbsFailed
+      swapChain.width = width
+      swapChain.height = height
+      BGFX.reset(flags, addr swapChain)
+      gbsOk
+    let host = openGpuHost(newBgfxBackend(options), ghoBorrowed, settings)
+    expect GpuHostError:
+      host.resizeGpuHost(901, 507)
+    check resetCount() == 0
+    check host.config().width == settings.width
+    check host.config().height == settings.height
+
+    host.resizeGpuHost(800, 600)
+    check requests == @[(901'u32, 507'u32, settings.resetFlags),
+      (800'u32, 600'u32, settings.resetFlags)]
+    check resetCount() == 1
+    check stubWidth() == 800
+    check stubHeight() == 600
+    check host.config().width == 800
+    check host.config().height == 600
+    host.close()
+    check shutdownCount() == 0
 
   test "borrowed mode requires its owner to restore and reattach bgfx":
     resetCounters()

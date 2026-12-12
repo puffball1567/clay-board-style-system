@@ -1,6 +1,8 @@
 when not defined(cbssGpuBgfx):
   {.error: "the bgfx adapter requires -d:cbssGpuBgfx and the optional bgfxim package".}
 
+import std/options
+
 import bgfx
 
 import ../../core/geometry
@@ -19,6 +21,10 @@ type
     maxBuffers: uint8
     maxWidth, maxHeight: uint32
 
+  BgfxBorrowedResizeProc* = proc(
+    width, height, resetFlags: uint32
+  ): GpuBackendStatus {.closure, raises: [].}
+
   BgfxHostOptions* = object
     rendererType*: bgfx_renderer_type_t
     vendorId*, deviceId*: uint16
@@ -32,6 +38,8 @@ type
     flushWithoutPresent*: bool
       ## Submit offscreen frames without swapping. Requires a GpuHost
       ## configuration with presentation disabled.
+    resizeBorrowed*: BgfxBorrowedResizeProc
+      ## The runtime owner applies and reports a borrowed window resize.
 
   BgfxAdapterContext = ref object of GpuBackendContext
     options: BgfxHostOptions
@@ -40,7 +48,7 @@ type
     initialized: bool
     config: GpuHostConfig
     swapChain: bgfx_swap_chain_t
-    completedFrame: uint32
+    completedFrame: Option[uint32]
 
   BgfxOpenGlRenderTargetSource = ref object of GpuBackendRenderTargetSource
     context: pointer
@@ -171,6 +179,7 @@ proc releaseContext(value: BgfxAdapterContext) =
   value.attached = false
   value.owned = false
   value.initialized = false
+  value.completedFrame = none(uint32)
 
 proc initializeOwned(
     value: BgfxAdapterContext;
@@ -210,7 +219,7 @@ proc initializeOwned(
   if not BGFX.init(addr init):
     return gbsUnavailable
   value.initialized = true
-  value.completedFrame = 0
+  value.completedFrame = none(uint32)
   if value.options.debugTextScale != 0:
     BGFX.setDebug(
       BGFX_DEBUG_NONE,
@@ -271,7 +280,7 @@ proc endFrame(
   let flags =
     if value.options.flushWithoutPresent: BGFX_FRAME_FLUSH
     else: BGFX_FRAME_NONE
-  value.completedFrame = BGFX.frame(flags)
+  value.completedFrame = some(BGFX.frame(flags))
   gbsOk
 
 proc resize(
@@ -279,16 +288,20 @@ proc resize(
     width, height: uint32;
     resetFlags: uint32
 ): GpuBackendStatus {.raises: [].} =
-  if not rawContext.context.attached:
-    return gbsFailed
   let value = rawContext.context
+  if not value.attached:
+    return gbsFailed
+  if not value.owned:
+    if value.options.resizeBorrowed.isNil:
+      return gbsUnsupported
+    return value.options.resizeBorrowed(width, height, resetFlags)
+
   value.swapChain.width = width
   value.swapChain.height = height
   BGFX.reset(resetFlags, addr value.swapChain)
-  if rawContext.context.owned:
-    rawContext.context.config.width = width
-    rawContext.context.config.height = height
-    rawContext.context.config.resetFlags = resetFlags
+  value.config.width = width
+  value.config.height = height
+  value.config.resetFlags = resetFlags
   gbsOk
 
 proc restore(
@@ -649,22 +662,12 @@ proc updateTexture(
   if uint64(rowStride) < tightStride or uint64(data.len) != sourceBytes:
     return gbsInvalidConfiguration
 
-  # bgfx's pitch sentinel and pixel-based row lengths cannot encode every byte stride.
-  let packRows = region.height > 1 and
-    (rowStride >= uint32(high(uint16)) and uint64(rowStride) != tightStride or
-      uint64(rowStride) mod bytesPerPixel != 0)
-  let uploadBytes = if packRows:
-      tightStride * uint64(region.height)
-    else:
-      sourceBytes
+  # Borrowed dirty rectangles can span wide source rows. Only copy the pixels
+  # in the update into bgfx-owned memory.
+  let packRows = region.height > 1 and uint64(rowStride) != tightStride
+  let uploadBytes = tightStride * uint64(region.height)
   if uploadBytes > uint64(high(uint32)):
     return gbsInvalidConfiguration
-  var pitch: uint16
-  if packRows or uint64(rowStride) == tightStride or
-      rowStride >= uint32(high(uint16)):
-    pitch = high(uint16)
-  else:
-    pitch = uint16(rowStride)
 
   let memory = if packRows:
       BGFX.alloc(uint32(uploadBytes))
@@ -688,7 +691,7 @@ proc updateTexture(
     uint16(region.width),
     uint16(region.height),
     memory,
-    pitch
+    high(uint16)
   )
   gbsOk
 
@@ -1322,7 +1325,9 @@ proc submitDraw(
     return gbsInvalidConfiguration
   let instances = bindings.instances.buffer.unpackBackendResource()
   if bindings.instances.instanceCount > 0 and
-      (not instances.valid or instances.tag notin {brtStaticVertexBuffer, brtDynamicVertexBuffer}):
+      (not instances.valid or
+       (instances.tag != brtStaticVertexBuffer and
+        instances.tag != brtDynamicVertexBuffer)):
     return gbsInvalidConfiguration
   let bindingStatus = bindings.applyBindings()
   if bindingStatus != gbsOk:
@@ -1580,7 +1585,8 @@ proc pollReadback(
   let value = rawContext.context
   if not value.attached or completionToken > uint64(high(uint32)):
     return gbsInvalidConfiguration
-  ready = cast[int32](value.completedFrame - uint32(completionToken)) >= 0
+  ready = value.completedFrame.isSome and
+    cast[int32](value.completedFrame.get - uint32(completionToken)) >= 0
   gbsOk
 
 proc destroyResource(

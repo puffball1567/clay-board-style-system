@@ -644,7 +644,6 @@ proc destroyImageCache(target: var Sdl3Renderer) =
   target.imageCacheIndex.clear()
   target.imageCacheBytes = 0
   target.imageFailures.setLen(0)
-  target.reportedImageEventKeys.setLen(0)
 
 proc destroyRasterSurfaceCache(target: var Sdl3Renderer) =
   for entry in target.rasterSurfaceCache:
@@ -690,6 +689,18 @@ proc destroyStaticLayer(target: var Sdl3Renderer) =
   target.staticLayerDamageClip = none(SDL_Rect)
   target.staticLayerRetryRegions.setLen(0)
   target.staticLayerBackgroundInitialized = false
+
+proc destroyRenderTargetCaches(target: var Sdl3Renderer) =
+  target.destroyRoundedTextureCache()
+  target.destroyTransformTextureCache()
+  target.destroyStaticLayer()
+
+proc destroyTextureCaches(target: var Sdl3Renderer) =
+  target.destroyRenderTargetCaches()
+  target.destroyTextCache()
+  target.destroyImageCache()
+  target.destroyRasterSurfaceCache()
+  target.destroyShadowTextureCache()
 
 proc destroyCursorCache(target: var Sdl3Renderer) =
   for cursor in CursorKind:
@@ -808,13 +819,8 @@ proc close*(target: var Sdl3Renderer) =
   target.gpuLayerShaderFilter = nil
   target.cancelNativeMouseCapture()
   target.destroyCursorCache()
-  target.destroyTextCache()
-  target.destroyImageCache()
-  target.destroyRasterSurfaceCache()
-  target.destroyRoundedTextureCache()
-  target.destroyShadowTextureCache()
-  target.destroyTransformTextureCache()
-  target.destroyStaticLayer()
+  target.destroyTextureCaches()
+  target.reportedImageEventKeys.setLen(0)
   if not target.renderer.isNil:
     SDL3.destroyRenderer(target.renderer)
     target.renderer = nil
@@ -1188,9 +1194,13 @@ proc pollEventFromRaw(
       event = Sdl3Event(kind: sekQuit, timestamp: raw.common.timestamp)
       return true
     of SDL_EVENT_RENDER_TARGETS_RESET, SDL_EVENT_RENDER_DEVICE_RESET:
-      target.invalidateShaderSources()
-      target.invalidateStaticLayer()
-      event = Sdl3Event(kind: sekExpose, timestamp: raw.common.timestamp)
+      if raw.render.windowID != SDL3.getWindowID(target.window):
+        continue
+      if SDL_EventType(raw.`type`) == SDL_EVENT_RENDER_DEVICE_RESET:
+        target.destroyTextureCaches()
+      else:
+        target.destroyRenderTargetCaches()
+      event = Sdl3Event(kind: sekExpose, timestamp: raw.render.timestamp)
       return true
     of SDL_EVENT_WINDOW_EXPOSED, SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
       event = Sdl3Event(kind: sekExpose, timestamp: raw.window.timestamp)
@@ -1646,6 +1656,7 @@ proc scaleTextStyle(style: ComputedTextStyle; scale: float32): ComputedTextStyle
 
 proc clearImageCache*(target: var Sdl3Renderer) =
   target.destroyImageCache()
+  target.reportedImageEventKeys.setLen(0)
   target.destroyRoundedTextureCache()
   target.invalidateStaticLayer()
 
@@ -4145,15 +4156,13 @@ proc uploadRasterSurface(
     target: var Sdl3Renderer;
     texture: pointer;
     surface: RasterSurface;
-    partial: bool
+    regions: openArray[RasterRegion] = []
 ): bool =
   let pixels = surface.pixels
   if pixels.len == 0:
     return false
-  if partial:
-    if surface.dirtyRegionCount == 0:
-      return false
-    for region in surface.dirtyRegions:
+  if regions.len > 0:
+    for region in regions:
       var updateRect = SDL_Rect(
         x: cint(region.x),
         y: cint(region.y),
@@ -4201,14 +4210,11 @@ proc rasterSurfaceTexture(
       target.rasterSurfaceCache.delete(entryIndex)
       entryIndex = -1
     elif entry.revision != surface.revision:
-      let consecutive = entry.revision < high(uint64) and
-        entry.revision + 1 == surface.revision
-      if consecutive:
-        if not target.uploadRasterSurface(entry.texture, surface, true):
-          if not target.uploadRasterSurface(entry.texture, surface, false):
-            return none(pointer)
-      elif not target.uploadRasterSurface(entry.texture, surface, false):
-        return none(pointer)
+      var regions: seq[RasterRegion]
+      discard surface.collectDirtyRegionsSince(entry.revision, regions)
+      if not target.uploadRasterSurface(entry.texture, surface, regions):
+        if regions.len == 0 or not target.uploadRasterSurface(entry.texture, surface):
+          return none(pointer)
       entry.revision = surface.revision
       entry.lastUsed = target.frameId
       target.rasterSurfaceCache[entryIndex] = entry
@@ -4228,7 +4234,7 @@ proc rasterSurfaceTexture(
     return none(pointer)
   discard SDL3.setTextureBlendMode(texture, sdlBlendModeBlend)
   discard SDL3.setTextureScaleMode(texture, SDL_SCALEMODE_LINEAR)
-  if not target.uploadRasterSurface(texture, surface, false):
+  if not target.uploadRasterSurface(texture, surface):
     SDL3.destroyTexture(texture)
     return none(pointer)
   target.rasterSurfaceCache.add Sdl3RasterSurfaceCacheEntry(

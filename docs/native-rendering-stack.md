@@ -63,7 +63,7 @@ model.
 
 ## Optional bgfx GPU Capability
 
-bgfx is the planned standard GPU adapter. Its low-level Nim C99 binding,
+bgfx is the standard optional GPU adapter. Its low-level Nim C99 binding,
 [bgfxim](https://github.com/puffball1567/bgfxim), is an independent package so
 games and visualization libraries may use it without CBSS. CBSS depends on
 that package only when the bgfx capability is selected. `bgfxim` is already
@@ -73,9 +73,11 @@ implemented. A GPU Canvas can now be mounted as a visual-only underlay or
 overlay of an ordinary CBSS component while that component retains layout,
 input, focus, and accessibility ownership. Same-host direct composition into
 bgfx RenderTargets and the bgfx-owned window pass has OpenGL fixture coverage,
-with a recorded physical AMD OpenGL run. Zero-copy sharing into SDL
-renderer-owned intermediate textures and broader hardware qualification
-remain open. See the [GPU surface test matrix](gpu-surface-test-matrix.md).
+with a recorded physical AMD OpenGL run. The opt-in Linux X11/EGL/OpenGL
+path also shares SDL-owned intermediate textures without CPU readback.
+Mesa software OpenGL and AMD Renoir cover mixed layers. Other window
+systems and drivers still need qualification. See the
+[GPU surface test matrix](gpu-surface-test-matrix.md).
 
 The public `GpuHost` contract is renderer-neutral. It records an explicit
 `owned` or `borrowed` runtime, rejects incompatible adapter versions, allows

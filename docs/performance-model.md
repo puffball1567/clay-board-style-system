@@ -222,10 +222,10 @@ surface:
 
 `tests/perf/render_surface_benchmark.nim` rejects a large-surface result that
 scales materially with total pixels. The benchmark covers owned patch copy,
-dirty-region publication, and committed-pixel update; SDL3 upload behavior is
-separately fixed by an integration test that requires one partial upload for a
-consecutive revision and a safe full upload after skipped revisions. Absolute
-times are machine-local; the structural near-equality is the release property.
+dirty-region publication, and committed-pixel update. The SDL3 integration
+test checks partial uploads across multiple recent publications and full
+uploads when the history expires. Absolute times are machine-local. The release
+check compares the cost across the two raster sizes.
 
 ### Version 0.5 validation gate
 
