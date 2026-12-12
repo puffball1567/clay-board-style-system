@@ -930,6 +930,13 @@ reads the matching native properties instead of relying on probe order.
 Exactly one component owns presentation for that window. The SDL high-level
 renderer and bgfx must not independently present to the same window.
 
+An application that lends its bgfx runtime can set
+`BgfxHostOptions.resizeBorrowed` to handle calls to `resizeGpuHost`. The
+callback receives the requested width, height, and host reset flags. It uses
+the application's current swap-chain descriptor and returns `gbsOk` once the
+resize is accepted. CBSS then records the new viewport. Without a callback,
+resizing a borrowed bgfx host reports an unsupported operation.
+
 ```nim
 import clay_board_style_system/backends/bgfx/adapter
 import clay_board_style_system/backends/bgfx/sdl3_platform_data

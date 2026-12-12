@@ -1621,6 +1621,67 @@ suite "optional bgfxim adapter":
     host.close()
     check shutdownCount() == 2
 
+  test "borrowed resize requires authorization from the runtime owner":
+    resetCounters()
+    let settings = config()
+    var init: bgfx_init_t
+    BGFX.initCtor(addr init)
+    init.swapChain.width = settings.width
+    init.swapChain.height = settings.height
+    require BGFX.init(addr init)
+    defer: BGFX.shutdown()
+
+    let host = openGpuHost(newBgfxBackend(), ghoBorrowed, settings)
+    expect GpuHostError:
+      host.resizeGpuHost(901, 507)
+    check resetCount() == 0
+    check stubWidth() == settings.width
+    check stubHeight() == settings.height
+    check host.config().width == settings.width
+    check host.config().height == settings.height
+    host.close()
+    check shutdownCount() == 0
+
+  test "borrowed resize reflects the runtime owner's result":
+    resetCounters()
+    var settings = config()
+    settings.resetFlags = BGFX_RESET_VSYNC
+    var init: bgfx_init_t
+    BGFX.initCtor(addr init)
+    init.swapChain.width = settings.width
+    init.swapChain.height = settings.height
+    require BGFX.init(addr init)
+    defer: BGFX.shutdown()
+
+    var swapChain = init.swapChain
+    var requests: seq[tuple[width, height, flags: uint32]]
+    var options = defaultBgfxHostOptions()
+    options.resizeBorrowed = proc(width, height, flags: uint32): GpuBackendStatus =
+      requests.add (width, height, flags)
+      if width == 901:
+        return gbsFailed
+      swapChain.width = width
+      swapChain.height = height
+      BGFX.reset(flags, addr swapChain)
+      gbsOk
+    let host = openGpuHost(newBgfxBackend(options), ghoBorrowed, settings)
+    expect GpuHostError:
+      host.resizeGpuHost(901, 507)
+    check resetCount() == 0
+    check host.config().width == settings.width
+    check host.config().height == settings.height
+
+    host.resizeGpuHost(800, 600)
+    check requests == @[(901'u32, 507'u32, settings.resetFlags),
+      (800'u32, 600'u32, settings.resetFlags)]
+    check resetCount() == 1
+    check stubWidth() == 800
+    check stubHeight() == 600
+    check host.config().width == 800
+    check host.config().height == 600
+    host.close()
+    check shutdownCount() == 0
+
   test "borrowed mode requires its owner to restore and reattach bgfx":
     resetCounters()
     let host = openGpuHost(newBgfxBackend(), ghoBorrowed, config())
