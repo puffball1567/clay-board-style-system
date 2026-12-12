@@ -532,6 +532,9 @@ type
   ): GpuNamespaceRestoreStatus {.closure, raises: [].}
 
   GpuBackendContext* = ref object of RootObj
+    ## One live host owns the context's open and close callbacks.
+    attachedToHost: Atomic[bool]
+
   GpuBackendRenderTargetSource* = ref object of RootObj
     ## Backend-specific description of externally owned image storage.
     rowsTopDown*: bool
@@ -554,6 +557,7 @@ type
     resetFlags: uint32
   ): GpuBackendStatus {.nimcall, raises: [].}
 
+  ## Successful restoration ends all pending writes from the previous device.
   GpuBackendRestoreProc* = proc(
     context: GpuBackendContext;
     info: var GpuBackendInfo
@@ -686,8 +690,9 @@ type
     region: GpuBufferCopyRegion
   ): GpuBackendStatus {.nimcall, raises: [].}
 
-  ## A successful backend request may retain destination until polling reports
-  ## ready, device loss is reported, or the backend close callback returns.
+  ## A successful request may retain its destination until polling reports
+  ## ready, the backend reports device loss, or shutdown or restoration ends
+  ## the old device's queued work.
   ## Failed requests must not retain destination.
   GpuBackendRequestReadbackProc* = proc(
     context: GpuBackendContext;
@@ -822,6 +827,7 @@ type
     ownershipValue: GpuHostOwnership
     stateValue: GpuHostState
     configValue: GpuHostConfig
+    persistentByteLimit: uint64
     infoValue: GpuBackendInfo
     generationValue: uint64
     frameNumber: uint64
@@ -830,6 +836,7 @@ type
     activeSubmission: GpuFrameSubmission
     nextViewOffset: uint16
     namespaces: Table[GpuNamespaceId, GpuNamespaceEntry]
+    lostReadbacks: seq[GpuReadbackEntry]
     restorationActive: bool
     restoringNamespace: GpuNamespaceId
 
@@ -955,8 +962,11 @@ proc validateConfig(config: GpuHostConfig) =
 proc openGpuHost*(
     backend: GpuBackendVTable;
     ownership: GpuHostOwnership;
-    config = GpuHostConfig()
+    config = GpuHostConfig();
+    persistentByteLimit = 0'u64
 ): GpuHost =
+  ## Limit the combined persistent resource bytes charged to all namespaces.
+  ## Zero leaves the limit to the individual namespaces.
   var normalizedConfig = config
   if normalizedConfig.viewIdCount == 0:
     normalizedConfig.viewIdCount = maxGpuViewCount
@@ -972,11 +982,20 @@ proc openGpuHost*(
   if openProc.isNil:
     raise newException(GpuHostError, "GPU backend does not support this ownership mode")
 
+  var unattached = false
+  if not backend.context.attachedToHost.compareExchange(
+      unattached, true, moAcquireRelease, moRelaxed):
+    raise newException(GpuHostError, "GPU backend context already belongs to a host")
+  defer:
+    if result.isNil or result.stateValue != ghsReady:
+      backend.context.attachedToHost.store(false, moRelease)
+
   result = GpuHost(
     backend: backend,
     ownershipValue: ownership,
     stateValue: ghsOpening,
     configValue: normalizedConfig,
+    persistentByteLimit: persistentByteLimit,
     generationValue: 1'u64,
     frameOwner: GpuFrameOwner(),
     namespaces: initTable[GpuNamespaceId, GpuNamespaceEntry]()
@@ -1078,6 +1097,9 @@ proc close*(host: GpuHost) =
             "GPU host cannot close with presentation-retained resources"
           )
   if host.ownershipValue == ghoBorrowed:
+    if host.activeFrame:
+      raise newException(GpuHostError,
+        "a borrowed GPU host cannot detach during an active frame")
     for id, entry in host.namespaces.pairs:
       discard id
       if entry.readbacks.len != 0:
@@ -1105,7 +1127,9 @@ proc close*(host: GpuHost) =
   # Readback destinations must remain alive until the backend has drained its
   # queued work during shutdown or detach.
   host.namespaces.clear()
+  host.lostReadbacks.setLen(0)
   host.stateValue = ghsClosed
+  host.backend.context.attachedToHost.store(false, moRelease)
 
 proc invalidateResources(host: GpuHost) =
   for id, entry in host.namespaces.mpairs:
@@ -1231,7 +1255,9 @@ proc resizeGpuHost*(host: GpuHost; width, height: uint32) =
   host.configValue.width = width
   host.configValue.height = height
 
-proc markGpuDeviceLost*(host: GpuHost): bool =
+proc markGpuDeviceLost*(host: GpuHost; readbackWritesStopped: bool): bool =
+  ## For a borrowed host, its owner can confirm that outstanding readback
+  ## destinations are safe to release. Owned shutdown and restore drain them.
   host.requireHost()
   if host.restorationActive:
     raise newException(
@@ -1240,8 +1266,20 @@ proc markGpuDeviceLost*(host: GpuHost): bool =
     )
   if host.stateValue != ghsReady:
     return false
+  if not readbackWritesStopped:
+    for namespace in host.namespaces.values:
+      for readback in namespace.readbacks.values:
+        if readback.ready:
+          continue
+        if host.ownershipValue == ghoBorrowed:
+          raise newException(GpuHostError,
+            "borrowed GPU host device loss requires stopped readback writes")
+        host.lostReadbacks.add readback
   host.enterDeviceLost()
   true
+
+proc markGpuDeviceLost*(host: GpuHost): bool =
+  host.markGpuDeviceLost(readbackWritesStopped = false)
 
 proc restoreGpuHostWithReport*(host: GpuHost): GpuRestoreReport =
   host.requireHost()
@@ -1254,6 +1292,9 @@ proc restoreGpuHostWithReport*(host: GpuHost): GpuRestoreReport =
   var restoredInfo = host.infoValue
   let status = host.backend.restore(host.backend.context, restoredInfo)
   raiseForStatus(status)
+  # The backend has drained old writes even if we reject its new capabilities.
+  host.lostReadbacks.setLen(0)
+  restoredInfo.validateBackendInfo()
   host.infoValue = restoredInfo
   host.stateValue = ghsReady
 
@@ -1422,6 +1463,20 @@ proc ensureResourceCapacity(
   if entry.nextResourceId == 0:
     raise newException(GpuHostError, "GPU resource identifier space exhausted")
 
+proc ensureResourceCapacity(
+    host: GpuHost;
+    namespace: GpuNamespaceId;
+    bytes: uint64
+) =
+  host.namespaces[namespace].ensureResourceCapacity(bytes)
+  if host.persistentByteLimit == 0 or bytes == 0:
+    return
+  var remaining = host.persistentByteLimit
+  for entry in host.namespaces.values:
+    remaining -= entry.usage.persistentBytes
+  if bytes > remaining:
+    raise newException(GpuHostError, "GPU host persistent budget exceeded")
+
 proc requireNamespaceAccess(host: GpuHost; namespace: GpuNamespaceId) =
   if namespace notin host.namespaces:
     raise newException(GpuHostError, "unknown GPU namespace")
@@ -1500,7 +1555,7 @@ proc reserveGpuResource*(
       "retained GPU resources cannot be reserved during an active frame"
     )
   host.requireNamespaceAccess(namespace)
-
+  host.ensureResourceCapacity(namespace, bytes)
   host.insertGpuResource(namespace, kind, bytes)
 
 proc gpuTextureBytesPerPixel*(format: GpuTextureFormat): uint64 =
@@ -1693,7 +1748,7 @@ proc createGpuTexture*(
   let bytes = descriptor.textureBytes()
   if initialData.len != 0 and uint64(initialData.len) != bytes:
     raise newException(GpuHostError, "GPU texture initial data size is invalid")
-  host.namespaces[namespace].ensureResourceCapacity(bytes)
+  host.ensureResourceCapacity(namespace, bytes)
   if host.backend.createTexture.isNil or host.backend.destroyResource.isNil or
       (descriptor.access == gtaDynamic and host.backend.updateTexture.isNil):
     raise newException(
@@ -1739,7 +1794,7 @@ proc createGpuBuffer*(
   descriptor.validateBufferDescriptor(initialData)
   if descriptor.role == gbrStorage and not host.infoValue.computeSupported:
     raise newException(GpuHostError, "GPU storage buffers require compute support")
-  host.namespaces[namespace].ensureResourceCapacity(descriptor.byteSize)
+  host.ensureResourceCapacity(namespace, descriptor.byteSize)
   if host.backend.createBuffer.isNil or host.backend.destroyResource.isNil:
     raise newException(GpuHostError, "GPU backend does not support buffers")
 
@@ -1794,7 +1849,7 @@ proc registerGpuRenderTarget(
   if descriptor.label.len > maxGpuResourceLabelBytes:
     raise newException(GpuHostError, "GPU resource label is too long")
   let bytes = descriptor.renderTargetBytes()
-  host.namespaces[namespace].ensureResourceCapacity(bytes)
+  host.ensureResourceCapacity(namespace, bytes)
   var backendResource: GpuBackendResourceId
   var status: GpuBackendStatus
   if source.isNil:
@@ -1916,7 +1971,7 @@ proc createGpuShader*(
         )
       occupiedStages.incl image.stage
   let bytes = uint64(bytecode.len)
-  host.namespaces[namespace].ensureResourceCapacity(bytes)
+  host.ensureResourceCapacity(namespace, bytes)
   if host.backend.createShader.isNil or host.backend.destroyResource.isNil:
     raise newException(GpuHostError, "GPU backend does not support shaders")
 
@@ -1979,7 +2034,7 @@ proc createGpuUniform*(
     raise newException(GpuHostError, "GPU uniform array length must be non-zero")
   let bytes = descriptor.uniformType.uniformFloatCount() *
     uint64(descriptor.arrayLength) * uint64(sizeof(float32))
-  host.namespaces[namespace].ensureResourceCapacity(bytes)
+  host.ensureResourceCapacity(namespace, bytes)
   if host.backend.createUniform.isNil or host.backend.destroyResource.isNil:
     raise newException(GpuHostError, "GPU backend does not support uniforms")
 
@@ -3800,21 +3855,20 @@ proc requestGpuBufferReadback*(
 proc refreshGpuReadback(host: GpuHost; handle: GpuReadbackHandle) =
   if not host.isGpuReadbackLive(handle):
     return
-  var namespaceEntry = host.namespaces[handle.namespace]
-  if namespaceEntry.readbacks[handle.readback].ready:
+  let readback = host.namespaces[handle.namespace].readbacks[handle.readback]
+  if readback.ready:
     return
   var ready = false
   let status = host.backend.pollReadback(
     host.backend.context,
-    namespaceEntry.readbacks[handle.readback].completionToken,
+    readback.completionToken,
     ready
   )
   if status == gbsDeviceLost:
     host.enterDeviceLost()
   raiseForStatus(status)
   if ready:
-    namespaceEntry.readbacks[handle.readback].ready = true
-    host.namespaces[handle.namespace] = namespaceEntry
+    readback.ready = true
 
 proc gpuReadbackState*(host: GpuHost; handle: GpuReadbackHandle): GpuReadbackState =
   if not host.isGpuReadbackLive(handle):
@@ -3826,6 +3880,19 @@ proc gpuReadbackState*(host: GpuHost; handle: GpuReadbackHandle): GpuReadbackSta
     grsReady
   else:
     grsPending
+
+proc removeReadyReadback(entry: var GpuNamespaceEntry; readback: GpuReadbackId) =
+  let resource = entry.readbacks[readback].resource
+  if resource in entry.resources and entry.resources[resource].dependentCount != 0:
+    dec entry.resources[resource].dependentCount
+  entry.readbacks.del(readback)
+
+proc discardReadyGpuReadback*(host: GpuHost; handle: GpuReadbackHandle): bool =
+  ## Release a completed texture or buffer readback without collecting its data.
+  if host.gpuReadbackState(handle) != grsReady:
+    return false
+  host.namespaces[handle.namespace].removeReadyReadback(handle.readback)
+  true
 
 proc normalizeReadbackRows(readback: GpuReadbackEntry; rowStride: uint32) =
   if not readback.rowsBottomUp or readback.textureDescriptor.height <= 1:
@@ -3849,8 +3916,7 @@ proc tryTakeGpuReadback*(
 ): bool =
   if host.gpuReadbackState(handle) != grsReady:
     return false
-  var namespaceEntry = host.namespaces[handle.namespace]
-  var readback = namespaceEntry.readbacks[handle.readback]
+  let readback = host.namespaces[handle.namespace].readbacks[handle.readback]
   if readback.kind != grkTexture:
     raise newException(GpuHostError, "GPU readback does not contain texture data")
   let rowStride = uint32(
@@ -3865,11 +3931,7 @@ proc tryTakeGpuReadback*(
     rowStride: rowStride,
     pixels: move(readback.data)
   )
-  if readback.resource in namespaceEntry.resources and
-      namespaceEntry.resources[readback.resource].dependentCount != 0:
-    dec namespaceEntry.resources[readback.resource].dependentCount
-  namespaceEntry.readbacks.del(handle.readback)
-  host.namespaces[handle.namespace] = namespaceEntry
+  host.namespaces[handle.namespace].removeReadyReadback(handle.readback)
   true
 
 proc tryTakeGpuBufferReadback*(
@@ -3879,19 +3941,14 @@ proc tryTakeGpuBufferReadback*(
 ): bool =
   if host.gpuReadbackState(handle) != grsReady:
     return false
-  var namespaceEntry = host.namespaces[handle.namespace]
-  var readback = namespaceEntry.readbacks[handle.readback]
+  let readback = host.namespaces[handle.namespace].readbacks[handle.readback]
   if readback.kind != grkBuffer:
     raise newException(GpuHostError, "GPU readback does not contain buffer data")
   data = GpuBufferReadbackData(
     offsetBytes: readback.bufferOffsetBytes,
     bytes: move(readback.data)
   )
-  if readback.resource in namespaceEntry.resources and
-      namespaceEntry.resources[readback.resource].dependentCount != 0:
-    dec namespaceEntry.resources[readback.resource].dependentCount
-  namespaceEntry.readbacks.del(handle.readback)
-  host.namespaces[handle.namespace] = namespaceEntry
+  host.namespaces[handle.namespace].removeReadyReadback(handle.readback)
   true
 
 proc pendingGpuReadbackCount*(host: GpuHost; namespace: GpuNamespaceId): int =
