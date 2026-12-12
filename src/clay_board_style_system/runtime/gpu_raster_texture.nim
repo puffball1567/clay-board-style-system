@@ -162,10 +162,9 @@ proc replaceSource*(
   surface.uploadSubmission = nil
   true
 
-proc pendingGpuRasterTextureSync*(
-    surface: GpuRasterTexture
-): GpuRasterTextureSyncResult {.discardable.} =
-  ## Estimate the next upload without consuming frame work or changing state.
+proc planGpuRasterTextureSync(
+    surface: GpuRasterTexture; regions: var seq[RasterRegion]
+): GpuRasterTextureSyncResult =
   surface.requireOpen()
   let revision = surface.sourceValue.revision
   let uploaded = surface.uploadedRevision()
@@ -175,30 +174,37 @@ proc pendingGpuRasterTextureSync*(
   if revision < uploaded:
     raise newException(GpuHostError, "GPU raster texture revision moved backwards")
 
-  let consecutive = uploaded + 1 == revision
-  let dirtyCount = surface.sourceValue.dirtyRegionCount
-  if not surface.needsFullUpload() and consecutive and dirtyCount > 0 and
-      dirtyCount <= surface.configValue.maxPartialRegions:
+  if not surface.needsFullUpload() and
+      surface.sourceValue.collectDirtyRegionsSince(uploaded, regions) and
+      regions.len > 0 and regions.len <= surface.configValue.maxPartialRegions:
     let sourceStride = surface.sourceValue.width * RasterBytesPerPixel
     var uploadBytes = 0'u64
-    for region in surface.sourceValue.dirtyRegions:
+    for region in regions:
       let rowBytes = region.width * RasterBytesPerPixel
       let byteLength = (region.height - 1) * sourceStride + rowBytes
       if uint64(byteLength) > high(uint64) - uploadBytes:
         raise newException(GpuHostError, "GPU raster texture upload size overflows")
       uploadBytes += uint64(byteLength)
     result.kind = grtskPartial
-    result.regionCount = dirtyCount
+    result.regionCount = regions.len
     result.uploadedBytes = uploadBytes
   else:
     result.kind = grtskFull
     result.regionCount = 1
     result.uploadedBytes = uint64(surface.sourceValue.pixels.len)
 
+proc pendingGpuRasterTextureSync*(
+    surface: GpuRasterTexture
+): GpuRasterTextureSyncResult {.discardable.} =
+  ## Estimate the next upload without consuming frame work or changing state.
+  var regions: seq[RasterRegion]
+  surface.planGpuRasterTextureSync(regions)
+
 proc syncGpuRasterTexture*(
     surface: GpuRasterTexture
 ): GpuRasterTextureSyncResult {.discardable.} =
-  result = surface.pendingGpuRasterTextureSync()
+  var regions: seq[RasterRegion]
+  result = surface.planGpuRasterTextureSync(regions)
   if result.kind == grtskUnchanged:
     return
   if result.kind == grtskPartial:
@@ -209,7 +215,7 @@ proc syncGpuRasterTexture*(
     )
     let pixels = surface.sourceValue.pixels
     let sourceStride = surface.sourceValue.width * RasterBytesPerPixel
-    for region in surface.sourceValue.dirtyRegions:
+    for region in regions:
       let byteOffset =
         (region.y * surface.sourceValue.width + region.x) * RasterBytesPerPixel
       let rowBytes = region.width * RasterBytesPerPixel

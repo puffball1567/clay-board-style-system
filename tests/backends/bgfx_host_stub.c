@@ -1039,6 +1039,7 @@ void cbss_bgfx_stub_reset_counters(void)
 
 uint32_t cbss_bgfx_stub_shutdown_count(void) { return cbss_shutdown_count; }
 uint32_t cbss_bgfx_stub_frame_count(void) { return cbss_frame_count; }
+void cbss_bgfx_stub_set_frame_count(uint32_t count) { cbss_frame_count = count; }
 uint8_t cbss_bgfx_stub_last_frame_flags(void) { return cbss_last_frame_flags; }
 uint32_t cbss_bgfx_stub_touch_count(void) { return cbss_touch_count; }
 uint32_t cbss_bgfx_stub_reset_count(void) { return cbss_reset_count; }

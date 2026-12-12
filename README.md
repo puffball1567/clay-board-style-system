@@ -126,10 +126,24 @@ validation.
 ```sh
 git clone https://github.com/puffball1567/clay-board-style-system.git
 cd clay-board-style-system
+nimble install --depsOnly -y
 nimble setupBundled
-nimble test
-nimble sdl3Demo
+nimble firstForm
 ```
+
+[First form](examples/first_form.nim) opens a name badge editor. Select
+**Update badge** with an empty field to see validation return focus to the
+input. Enter a name, press Tab, then Enter. The retained Canvas redraws the
+badge. To try Japanese, enable a desktop IME and install a Japanese font
+such as Noto Sans CJK JP. Commit the conversion before pressing Tab.
+
+Import `clay_board_style_system/backends/sdl3/form_window` and call
+`ui.runFormWindow("My form", 424, 398)` on the main thread to run your own
+`UiRoot`. This single-window helper owns SDL, configures text and clipboard
+access, and waits for input between updates. It requires no bgfx setup.
+For a custom event loop with animations, see
+[the full SDL3 demo](examples/sdl3_demo.nim) or run `nimble sdl3Demo`.
+Run `nimble test` separately for the development test suite.
 
 The focused demos isolate component authoring, Canvas/color behavior, and an
 event-driven loading animation. The declarative and Cue motion demos run

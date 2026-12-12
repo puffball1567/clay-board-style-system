@@ -14,6 +14,11 @@ Every host chooses one mode explicitly:
 - `ghoBorrowed`: the application creates a compatible runtime, CBSS attaches
   to it, and CBSS detaches without destroying it.
 
+Only one live host can use a `GpuBackendContext`, even if callers copy its
+backend vtable. A second open fails before invoking any backend callbacks.
+The host keeps its claim through device loss and restoration. Once the host
+closes, another host can open or attach the context.
+
 The backend API version must match `gpuHostApiVersion`. A presentation host
 requires a non-zero viewport, permits only one active frame token, and cannot
 resize during an active frame. Device loss advances the host generation and
@@ -42,6 +47,10 @@ staging allocation to be sliced on the UI thread without another host-side
 The host is UI-thread-owned. Lifecycle, frame, namespace, and resource-accounting
 operations run on the presentation thread. Worker threads should return
 immutable command or data buffers to that thread instead of mutating a host.
+
+Before closing a borrowed host, end its active frame and drain its readbacks.
+A close attempt during the frame leaves it active and keeps its resources
+available so the caller can end the frame and retry.
 
 ### Device Loss and Namespace Restoration
 
@@ -86,6 +95,11 @@ CBSS: its owner must rebuild the runtime and attach a new host at the outer
 window/runtime boundary. Namespace handlers provide the deterministic retained
 resource rebuild contract after a successful owned-host restoration.
 
+The host validates refreshed capabilities with the same checks used at startup.
+If validation fails, it stays device-lost, keeps its last accepted capability
+data, and reports the error before rebuilding any namespace. Recovery can be
+retried when the backend can report a valid configuration.
+
 ## Resource Namespaces
 
 Independent Nim rendering and compute libraries register a unique, bounded
@@ -101,6 +115,14 @@ Persistent handles carry the namespace, resource kind, and device generation.
 Stale or released handles are rejected. Transient, readback, and work usage is
 reset only when the next valid frame starts; persistent accounting survives
 frames and is cleared on device loss or namespace teardown.
+
+Use `openGpuHost(backend, ownership, persistentByteLimit = 64'u64 * 1024 * 1024)`
+to cap the combined persistent bytes charged to all namespaces on that host.
+The host checks both budgets before a backend allocation or import. Releasing
+a resource, closing its namespace, or invalidating its generation frees its
+charge. A zero limit uses the individual namespace budgets alone. The limit
+uses CBSS descriptor accounting, which includes imported targets and excludes
+driver overhead, deferred backend retirement, and allocations made outside CBSS.
 
 The current implementation establishes safe identity, lifecycle, and
 accounting. `createGpuTexture`, `createGpuBuffer`, `createGpuRenderTarget`,
@@ -191,15 +213,13 @@ a frame is inactive, consume the namespace's transient-byte and work-unit
 budgets, and are ordered before later draw or compute submissions in that frame.
 Readback-only textures remain non-updatable.
 
-The bgfx adapter accepts padded row strides even when they exceed bgfx's
-16-bit pitch range or do not align to a whole pixel. These paths pack the updated rows directly into
-bgfx-owned transfer memory; it does not allocate a second Nim image buffer.
-Tightly packed uploads and representable, pixel-aligned padded pitches retain the direct-copy
-path. A one-row update ignores unused trailing stride and needs no packing.
-Transient-byte accounting still charges the supplied source span, including
-padding, rather than the smaller packed transfer. Invalid spans are rejected
-before allocation or submission, and allocation failures leave the update
-unsubmitted so it can be retried.
+The bgfx adapter copies only the updated pixels into its transfer memory. For
+padded multi-row sources, it packs the rows directly into that memory without
+allocating a second Nim image buffer. Tightly packed and single-row updates use
+one contiguous copy. This also handles strides that exceed bgfx's 16-bit pitch
+range or do not align to whole pixels. Host transient-byte accounting charges
+the supplied source span, including any padding. Invalid spans fail before
+allocation or submission, and allocation failures are retryable.
 
 `GpuRasterTexture` mirrors a retained `RasterSurface` into one dynamic RGBA8
 GPU texture. It is the standard bridge for CPU image processing, camera frames,
@@ -220,20 +240,20 @@ let upload = uploaded.syncGpuRasterTexture()
 host.endGpuFrame(frame)
 ```
 
-Synchronization is revision-based. A consecutive revision with no more than the
-configured dirty-region limit uploads only those rectangles. If the consumer
-missed a revision or the region count exceeds its limit, CBSS performs one
-bounded full upload so stale dirty metadata cannot produce a partially current
-texture. A returned `GpuRasterTextureSyncResult` reports the chosen path,
-revision, region count, and bytes submitted. The mirrored texture keeps one
-resource identity until explicit close or device loss; it does not recreate a
-texture for each source publication.
+Synchronization is revision-based. `RasterSurface` retains the change rectangles
+for the last eight publications. A pending synchronization merges those changes
+since the last uploaded revision when they fit the configured region limit.
+An expired history, an excessive region count, or a source replacement selects
+a full upload. `GpuRasterTextureSyncResult` reports the chosen path,
+revision, region count, and bytes charged to the upload budget. The mirrored
+texture keeps its resource identity across source publications until explicit
+close or device loss.
 
 The partial path passes borrowed row spans directly to the synchronous backend
-copy callback. CBSS does not allocate an intermediate packed image for each
-dirty rectangle. The backend must copy the span before returning and must never
-retain it. Texture updates remain frame-budgeted, bounds-checked, and rejected
-after generation loss. `RasterSurface` mutation, publication, and GPU
+copy callback. The adapter copies the updated pixels before returning and the
+borrowed span expires at that boundary. Texture updates remain frame-budgeted
+and bounds-checked. Generation loss invalidates the update handle.
+`RasterSurface` mutation, publication, and GPU
 synchronization are UI-thread-owned operations. Worker threads must transfer
 immutable or moved buffers through a bounded queue before the UI owner applies
 them.
@@ -719,7 +739,8 @@ if host.tryTakeGpuBufferReadback(pending, result):
 `requestGpuBufferReadback(resources, simulationOutput)` reads the complete
 buffer. Readback requires storage declared shader-writable because this path is
 for GPU-produced results rather than a replacement for retained CPU data. CBSS
-owns the destination memory until `tryTakeGpuBufferReadback` transfers it once.
+owns the destination memory until `tryTakeGpuBufferReadback` transfers it once
+or `discardReadyGpuReadback` releases the completed request.
 The source resource and namespace remain retained while work is pending.
 Readback bytes, work units, pending-request count, device generation, and
 borrowed-host teardown use the same bounded lifecycle as texture readback.
@@ -766,10 +787,11 @@ accepts the command.
 
 Readback is never a synchronous pointer-event operation. The backend writes
 into stable, reference-owned host storage retained until
-`tryTakeGpuReadback` succeeds. Namespace accounting updates, later frames, and
-other readback requests do not copy or relocate that destination. Polling
-returns `pending`, `ready`, or `invalid`; taking a ready result transfers its
-pixel sequence to the caller exactly once. `GpuReadbackData` always stores its
+`tryTakeGpuReadback` or `discardReadyGpuReadback` succeeds. Namespace accounting
+updates, later frames, and other readback requests do not copy or relocate that
+destination. Polling returns `pending`, `ready`, or `invalid`. Taking a ready
+result transfers its pixel sequence to the caller exactly once.
+`GpuReadbackData` always stores its
 first row at the top of the texture. The host normalizes bottom-origin backend
 output before returning it, so CPU consumers and `RasterSurface` do not need
 renderer-specific row-flip logic. Row order is tracked per resource and
@@ -784,6 +806,19 @@ a request still owns that texture. An owned host releases destinations only
 after its backend close callback has drained or cancelled queued work. A
 backend that reports device loss must stop all outstanding destination writes
 before returning that status; device loss then invalidates all requests.
+When the application calls `markGpuDeviceLost()` on an owned host, the handles
+become invalid immediately. Outstanding destinations remain allocated until
+the backend closes or reports a successful restore. A backend failure keeps
+them available for a later attempt or shutdown. Once the backend has stopped
+the writes, CBSS releases these buffers even if capability validation keeps
+the host offline. For a borrowed host,
+collect completed transfers before marking loss, or pass
+`readbackWritesStopped = true` once the external device owner has stopped all
+outstanding destination writes.
+
+`discardReadyGpuReadback` releases a completed texture or buffer readback
+without processing its data. It returns `false` for a pending or invalid
+handle, and a pending destination remains available for the backend to write.
 
 Readback textures intentionally accept exactly
 `{gtuBlitDestination, gtuReadback}` and no initial data. They are CPU transfer
@@ -830,6 +865,10 @@ Filtered output is premultiplied and converted to straight RGBA for the
 `RasterSurface`, independently of the canvas target's alpha mode.
 `queueGpuCanvasFrameFrom(source, sourceAlphaMode)` likewise declares the alpha
 mode of an externally produced source for each queued readback.
+The Canvas hands its completed, tightly packed straight RGBA8 buffer to the
+`RasterSurface` for the next publication. Other supported layouts or alpha
+modes provide a packed replacement from the conversion path. Publishing adopts
+that buffer as committed pixels, so readers see the entire frame at once.
 
 GPU pixels can also be attached to an existing semantic component as a
 visual-only layer:
@@ -865,11 +904,12 @@ introduce a second UI tree or a coordinate-placement API.
 
 The readback ring defaults to three slots. `queueGpuCanvasFrame()` returns
 `false` when every slot is in flight instead of blocking the UI thread. Ready
-requests are collected in submission order; if several complete together,
-only the newest pixels are staged, avoiding redundant UI invalidation while
-preserving ordered resource release. R8 expands to opaque grayscale, BGRA8 is
-swizzled, and straight, premultiplied, or opaque source alpha is normalized to
-the canonical straight-alpha surface.
+requests are collected in submission order. The canvas releases completed
+readbacks from cancelled, rejected, and superseded frames without processing
+their pixels. Only the newest frame eligible for display is staged. For that
+frame, the host normalizes row orientation, R8 expands to opaque grayscale,
+BGRA8 is swizzled, and source alpha is normalized to the canonical
+straight-alpha surface.
 
 Before copying a frame, the canvas checks combined copy and readback work,
 readback bytes, and the remaining GPU view capacity. A budget failure
@@ -930,6 +970,13 @@ reads the matching native properties instead of relying on probe order.
 Exactly one component owns presentation for that window. The SDL high-level
 renderer and bgfx must not independently present to the same window.
 
+An application that lends its bgfx runtime can set
+`BgfxHostOptions.resizeBorrowed` to handle calls to `resizeGpuHost`. The
+callback receives the requested width, height, and host reset flags. It uses
+the application's current swap-chain descriptor and returns `gbsOk` once the
+resize is accepted. CBSS then records the new viewport. Without a callback,
+resizing a borrowed bgfx host reports an unsupported operation.
+
 ```nim
 import clay_board_style_system/backends/bgfx/adapter
 import clay_board_style_system/backends/bgfx/sdl3_platform_data
@@ -961,6 +1008,8 @@ uniform,
 encoder, view, frame, and destruction calls inside a CBSS-owned host. The
 portable API-159 adapter contract additionally executes storage-buffer copy and
 readback calls against the pinned headers and verifies their exact ranges. It
+checks that readbacks stay pending until the attached runtime advances its
+frame counter, including across a wrap to zero after reattachment. It
 also verifies mapped formats, vertex layouts, index width,
 initial data, labels, updates, offscreen target flags, shader bytecode copies,
 program creation, dependency-safe destruction, graphics submission, compute

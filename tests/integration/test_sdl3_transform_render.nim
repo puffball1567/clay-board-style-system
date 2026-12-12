@@ -271,6 +271,73 @@ suite "SDL3 transform rendering":
       let samePixels = cold.pixels == warm.pixels
       check samePixels
 
+  test "renderer resets rebuild retained targets and texture caches":
+    let previousDriver = getEnv("SDL_VIDEODRIVER")
+    when defined(cbssTestSdlOpenGl):
+      putEnv("SDL_VIDEODRIVER", "x11")
+    else:
+      putEnv("SDL_VIDEODRIVER", "dummy")
+    defer:
+      if previousDriver.len > 0: putEnv("SDL_VIDEODRIVER", previousDriver)
+      else: delEnv("SDL_VIDEODRIVER")
+    let tempDir = createTempDir("cbss-render-reset-", "")
+    defer: removeDir(tempDir)
+    let source = tempDir / "red.pam"
+    writeFile(source, "P7\nWIDTH 1\nHEIGHT 1\nDEPTH 4\nMAXVAL 255\n" &
+      "TUPLTYPE RGB_ALPHA\nENDHDR\n\xFF\x00\x00\xFF")
+    var renderer = initSdl3Renderer("CBSS renderer reset test", 64, 48, false)
+    defer: renderer.close()
+
+    let surface = newRasterSurface(1, 1, [0'u8, 255'u8, 0'u8, 255'u8])
+    let imageBounds = rect(4, 4, 20, 20)
+    var commands = @[
+      pushTransform(translationAffine2D(8, 4)),
+      pushClip(imageBounds, radius = 6),
+      drawImage(NodeId(1), source, imageBounds, 1, ComputedImageStyle()),
+      popClip(),
+      popTransform(),
+      drawRasterSurface(NodeId(2), surface, rect(40, 16, 12, 12))]
+    commands.resolveTransformBounds()
+    let cosmic = CosmicTextEngine()
+    let fonts = initFontRegistry()
+    let background = rgb(0, 0, 0)
+    renderer.requestFrameCapture()
+    renderer.renderLayered(commands, cosmic, fonts, background, rebuildStatic = false)
+    let before = renderer.capturedFrame().get
+    check before.pixel(20, 16) == (255'u8, 0'u8, 0'u8)
+    check before.pixel(46, 22) == (0'u8, 255'u8, 0'u8)
+    let cached = renderer.cacheUsage()
+    require cached.imageBytes > 0 and cached.rasterSurfaceBytes > 0
+    require cached.roundedTextureBytes > 0 and cached.transformTextureBytes > 0
+    require renderer.takeImageEvents().len > 0
+
+    for reset in [SDL_EVENT_RENDER_TARGETS_RESET, SDL_EVENT_RENDER_DEVICE_RESET]:
+      var event: Sdl3Event
+      while renderer.pollEvent(event): discard
+      var notification: SDL_Event
+      notification.render = SDL_RenderEvent(`type`: reset,
+        windowID: SDL3.getWindowID(renderer.window))
+      require SDL3.pushEvent(addr notification)
+      require renderer.pollEvent(event)
+      check event.kind == sekExpose
+      let invalidated = renderer.cacheUsage()
+      check invalidated.roundedTextureBytes == 0
+      check invalidated.transformTextureBytes == 0
+      if reset == SDL_EVENT_RENDER_DEVICE_RESET:
+        check invalidated.imageBytes == 0
+        check invalidated.rasterSurfaceBytes == 0
+      else:
+        check invalidated.imageBytes == cached.imageBytes
+        check invalidated.rasterSurfaceBytes == cached.rasterSurfaceBytes
+
+      renderer.requestFrameCapture()
+      renderer.renderLayered(commands, cosmic, fonts, background, rebuildStatic = false)
+      check renderer.capturedFrame().get.pixels == before.pixels
+      check renderer.takeImageEvents().len == 0
+    check renderer.retainedLayerStats().fullRepaints == 3
+    check renderer.cacheUsage().rasterFullUploads == cached.rasterFullUploads + 1
+    check renderer.cacheUsage().rasterPartialUploads == 0
+
   test "affine transform composites a bounded offscreen surface":
     let previousDriver = getEnv("SDL_VIDEODRIVER")
     putEnv("SDL_VIDEODRIVER", "dummy")
@@ -1157,7 +1224,7 @@ suite "SDL3 transform rendering":
       check renderer.cacheUsage().rasterFullUploads == 2
       check renderer.cacheUsage().rasterPartialUploads == 1
 
-  test "raster surfaces use partial uploads for consecutive revisions":
+  test "raster texture uploads catch up across recent publications":
     let previousDriver = getEnv("SDL_VIDEODRIVER")
     putEnv("SDL_VIDEODRIVER", "dummy")
     defer:
@@ -1198,9 +1265,39 @@ suite "SDL3 transform rendering":
       rasterRegion(3, 3, 1, 1), @[0'u8, 0, 255, 255]
     )
     check surface.publish()
+    renderer.requestFrameCapture()
+    renderer.render(commands, rgb(0, 0, 0))
+    check renderer.cacheUsage.rasterFullUploads == 1
+    check renderer.cacheUsage.rasterPartialUploads == 2
+    let recent = renderer.capturedFrame().get
+    check recent.pixel(25, 25).g > 220
+    check recent.pixel(35, 35).b > 220
+
+    for _ in 0 .. MaxRasterDirtyRevisions:
+      surface.updateRegion(rasterRegion(0, 0, 1, 1), [255'u8, 0, 0, 255])
+      check surface.publish()
+    renderer.requestFrameCapture()
     renderer.render(commands, rgb(0, 0, 0))
     check renderer.cacheUsage.rasterFullUploads == 2
-    check renderer.cacheUsage.rasterPartialUploads == 1
+    check renderer.cacheUsage.rasterPartialUploads == 2
+    check renderer.capturedFrame().get.pixel(5, 5).r > 220
+
+    # Miss an entire replacement followed by a one-pixel edit. The texture
+    # must catch up from the newly adopted buffer, including the untouched area.
+    var replacement = newSeq[uint8](4 * 4 * RasterBytesPerPixel)
+    for i in 0 ..< 16:
+      replacement[i * RasterBytesPerPixel + 1] = 255
+      replacement[i * RasterBytesPerPixel + 3] = 255
+    surface.replaceOwnedPixels(replacement)
+    check replacement.len == 0
+    require surface.publish()
+    surface.updateRegion(rasterRegion(3, 3, 1, 1), [255'u8, 0, 0, 255])
+    require surface.publish()
+    renderer.requestFrameCapture()
+    renderer.render(commands, rgb(0, 0, 0))
+    let replaced = renderer.capturedFrame().get
+    check replaced.pixel(5, 5) == (0'u8, 255'u8, 0'u8)
+    check replaced.pixel(35, 35).r > 220
 
   test "bounded Canvas layers apply portable composition modes":
     let previousDriver = getEnv("SDL_VIDEODRIVER")

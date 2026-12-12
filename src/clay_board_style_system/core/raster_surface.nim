@@ -4,6 +4,7 @@ const
   RasterBytesPerPixel* = 4
   DefaultMaxRasterSurfaceBytes* = 256 * 1024 * 1024
   MaxRasterDirtyRegions* = 32
+  MaxRasterDirtyRevisions* = 8
 
 type
   RasterPixelFormat* = enum
@@ -31,7 +32,7 @@ type
     committedPixels: seq[uint8]
     pendingPatches: seq[RasterPatch]
     pendingBytes, maxPendingBytes: int
-    publishedDirty: seq[RasterRegion]
+    dirtyHistory: array[MaxRasterDirtyRevisions, seq[RasterRegion]]
     publishedRevision: uint64
 
 var nextRasterSurfaceId: Atomic[uint64]
@@ -107,6 +108,9 @@ proc mergeDirty(regions: var seq[RasterRegion]; added: RasterRegion) =
       merged = merged.united(current)
     regions = @[merged]
 
+proc dirtySlot(revision: uint64): int {.inline.} =
+  int(revision mod uint64(MaxRasterDirtyRevisions))
+
 proc newRasterSurface*(
     width, height: int;
     initialRgba: array[RasterBytesPerPixel, uint8] = [0'u8, 0'u8, 0'u8, 0'u8];
@@ -139,7 +143,7 @@ proc newRasterSurface*(
         copyLength
       )
       filled += copyLength
-  result.publishedDirty = @[result.fullRegion]
+  result.dirtyHistory[dirtySlot(result.publishedRevision)] = @[result.fullRegion]
 
 proc id*(surface: RasterSurface): uint64 =
   if surface.isNil: 0'u64 else: surface.surfaceId
@@ -163,6 +167,7 @@ proc revision*(surface: RasterSurface): uint64 =
   if surface.isNil: 0'u64 else: surface.publishedRevision
 
 proc pixels*(surface: RasterSurface): lent seq[uint8] =
+  ## Borrow the committed pixels until the next publication.
   if surface.isNil:
     raise newException(ValueError, "raster surface cannot be nil")
   surface.committedPixels
@@ -170,17 +175,39 @@ proc pixels*(surface: RasterSurface): lent seq[uint8] =
 proc dirtyRegions*(surface: RasterSurface): lent seq[RasterRegion] =
   if surface.isNil:
     raise newException(ValueError, "raster surface cannot be nil")
-  surface.publishedDirty
+  surface.dirtyHistory[dirtySlot(surface.publishedRevision)]
 
 proc dirtyRegionCount*(surface: RasterSurface): int {.raises: [].} =
-  if surface.isNil: 0 else: surface.publishedDirty.len
+  if surface.isNil: 0
+  else: surface.dirtyHistory[dirtySlot(surface.publishedRevision)].len
 
 proc dirtyRegionAt*(surface: RasterSurface; index: int): RasterRegion =
   if surface.isNil:
     raise newException(ValueError, "raster surface cannot be nil")
-  if index < 0 or index >= surface.publishedDirty.len:
+  let slot = dirtySlot(surface.publishedRevision)
+  if index < 0 or index >= surface.dirtyHistory[slot].len:
     raise newException(ValueError, "raster dirty region index is out of range")
-  surface.publishedDirty[index]
+  surface.dirtyHistory[slot][index]
+
+proc collectDirtyRegionsSince*(surface: RasterSurface; previousRevision: uint64;
+    regions: var seq[RasterRegion]): bool =
+  ## Collect all changes since a consumer's last revision of this surface.
+  ## False means the consumer needs a full refresh. `regions` is always reset.
+  regions.setLen(0)
+  if surface.isNil or previousRevision == 0 or
+      previousRevision > surface.publishedRevision:
+    return false
+  let distance = surface.publishedRevision - previousRevision
+  if distance > uint64(MaxRasterDirtyRevisions):
+    return false
+  if distance == 1:
+    regions.add surface.dirtyRegions()
+  else:
+    for offset in 1 .. int(distance):
+      let revision = previousRevision + uint64(offset)
+      for region in surface.dirtyHistory[dirtySlot(revision)]:
+        regions.mergeDirty(region)
+  true
 
 proc pendingUpdateCount*(surface: RasterSurface): int =
   if surface.isNil: 0 else: surface.pendingPatches.len
@@ -236,6 +263,18 @@ proc replacePixels*(
     surface.pendingBytes = previousBytes
     raise
 
+proc replaceOwnedPixels*(surface: RasterSurface; source: var seq[uint8]) =
+  ## Take a tightly packed, straight-alpha RGBA8 image as the next replacement.
+  ## The source is emptied after validation. Pixels become visible on publish.
+  if surface.isNil:
+    raise newException(ValueError, "raster surface cannot be nil")
+  if source.len != surface.committedPixels.len:
+    raise newException(ValueError, "raster replacement byte length is invalid")
+  surface.pendingBytes = source.len
+  surface.pendingPatches.setLen(0)
+  surface.pendingPatches.add RasterPatch(region: surface.fullRegion(),
+    pixels: move(source))
+
 proc publish*(surface: RasterSurface): bool {.discardable.} =
   if surface.isNil:
     raise newException(ValueError, "raster surface cannot be nil")
@@ -244,11 +283,17 @@ proc publish*(surface: RasterSurface): bool {.discardable.} =
   if surface.publishedRevision == high(uint64):
     raise newException(ValueError, "raster surface revision space exhausted")
 
-  var dirty: seq[RasterRegion]
+  # Reuse the expired revision's storage on the per-publication hot path.
+  let slot = dirtySlot(surface.publishedRevision + 1)
+  surface.dirtyHistory[slot].setLen(0)
   for patch in surface.pendingPatches:
-    dirty.mergeDirty(patch.region)
+    surface.dirtyHistory[slot].mergeDirty(patch.region)
 
-  for patch in surface.pendingPatches:
+  let wholeSurface = surface.fullRegion()
+  for patch in surface.pendingPatches.mitems:
+    if patch.region == wholeSurface:
+      surface.committedPixels = move(patch.pixels)
+      continue
     let rowBytes = patch.region.width * RasterBytesPerPixel
     for row in 0 ..< patch.region.height:
       let sourceOffset = row * rowBytes
@@ -263,6 +308,5 @@ proc publish*(surface: RasterSurface): bool {.discardable.} =
 
   surface.pendingPatches.setLen(0)
   surface.pendingBytes = 0
-  surface.publishedDirty = move(dirty)
   inc surface.publishedRevision
   true

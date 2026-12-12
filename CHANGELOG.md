@@ -15,24 +15,54 @@ release. Before 1.0, minor releases may contain public API changes.
 - Expanded GPU Gaussian blur and drop-shadow radii from 4 to 16 pixels with
   normalized binomial weights and bounded sample counts.
 
+- bgfx partial texture updates copy only the changed pixels into transfer
+  memory, including narrow rectangles backed by wide raster rows.
+
+- GPU Canvas hands completed, tightly packed RGBA8 buffers directly to
+  RasterSurface publication, reducing CPU image copies during readback.
+
+- GPU Canvas skips CPU pixel processing for completed readbacks that will
+  never be displayed. Texture and buffer callers can also discard completed
+  readbacks explicitly.
+
 - Updated the bundled Linux x86_64 SDL3 libraries and vendored headers to
   stable SDL 3.4.18, and aligned the Nim bindings with its pen-event ABI and
   exported API.
 
 ### Fixed
 
+- Application-reported GPU device loss invalidates readback handles while
+  keeping in-flight destination memory alive through backend shutdown or
+  restoration.
+
+- Keep font families, OpenType features and variation settings alive while
+  cosmic-text measures, rasterizes and positions text. Empty registries now
+  return half-em font units without asking cosmic-text to shape a missing font.
+
 - GPU namespaces use distinct IDs across hosts, preventing foreign resource and
   readback handles from matching local objects.
+
+- GPU recovery validates refreshed presentation capabilities before reopening
+  the host or rebuilding namespaces.
 
 - A GPU frame rejected by the host cannot be queued for direct display after
   a later frame succeeds. Frame tokens are valid only on their issuing host
   and device generation.
 
+- A second open of the same GPU backend context leaves the first host running,
+  including while it is recovering from device loss.
+
 - GPU displays preserve the last accepted output when a caller-owned frame is
   rejected. Filtered raster displays retry its upload and filter work.
 
+- Raster textures and retained layers catch up on all recent publications,
+  preserving changes made between frames and reducing full texture uploads.
+
 - Retained GPU filter displays use readback on backends that can present
   textures directly but cannot present their RenderTarget outputs directly.
+
+- Borrowed GPU hosts keep active frames and their resources available until
+  callers finish the frame and retry closing the host.
 
 - Filtered Motion Scene displays preserve the previous output when the GPU
   host rejects the replacement frame, including the hybrid readback fallback.
@@ -45,6 +75,9 @@ release. Before 1.0, minor releases may contain public API changes.
 
 - A transient GPU readback poll error leaves completed pixels queued for retry.
   A hybrid display advances its direct revision once collection can proceed.
+
+- Reattaching a bgfx adapter starts with fresh readback completion tracking,
+  including when the new runtime's frame counter wraps to zero.
 
 - Hybrid display checks the readback budget and blit-source usage before
   taking a direct presentation slot.
@@ -62,6 +95,9 @@ release. Before 1.0, minor releases may contain public API changes.
 - GPU Canvas and hybrid display shutdown preserve the readback ring while
   another surface retains the Canvas target for presentation.
 
+- Borrowed bgfx hosts delegate window resizing to the runtime owner and update
+  the viewport only after the owner accepts the resize.
+
 - Hybrid GPU displays can close after device loss with uncollected frames
   from the previous host generation.
 
@@ -70,6 +106,10 @@ release. Before 1.0, minor releases may contain public API changes.
 
 - Direct bgfx drawing into SDL3 layers uses SDL3's output-pixel clip, preserving
   the clip edge and texture sampling at fractional coordinates and scales.
+
+- SDL3 rebuilds retained layers and rounded render targets after a target reset.
+  A device reset also recreates cached textures for text, images, Canvas, and
+  shadows before displaying them again.
 
 - SDL3 borders and outlines use output-pixel coverage at fractional scales.
   Translucent borders blend once per pixel, including around subpixel holes.
@@ -146,6 +186,13 @@ release. Before 1.0, minor releases may contain public API changes.
   motion, keeping stroke input and drag auto-scroll sample accurate.
 
 ### Added
+
+- GPU hosts accept an optional shared persistent byte limit across all resource
+  namespaces and check it before sending an allocation to the backend.
+
+- Added an opt-in SDL3 `runFormWindow` helper and a `nimble firstForm` example
+  for keyboard and pointer input, IME composition, form validation and retained
+  Canvas updates. The validation demo uses the same event loop.
 
 - Added a retained GPU-input filter display that manages scratch and output
   buffers across repeated direct, readback, and hybrid UI frames.

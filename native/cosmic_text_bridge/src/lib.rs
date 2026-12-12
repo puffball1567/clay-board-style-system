@@ -602,15 +602,25 @@ pub unsafe extern "C" fn cbss_cosmic_text_font_unit_metrics(
                 })
             })
             .flatten()
-            .filter(|value| value.is_finite() && *value > 0.0)
-            .unwrap_or(font_size * 0.5);
+            .unwrap_or(0.0);
+        let x_height = if x_height.is_finite() && x_height > 0.0 {
+            x_height
+        } else {
+            font_size * 0.5
+        };
 
-        let layout = shaped_cache_entry(font_system, shape_cache, shape_cache_clock, input);
-        let zero_advance = layout
-            .segments
-            .iter()
-            .flat_map(|segment| segment.buffer.layout_runs().map(|run| run.line_w))
-            .fold(0.0f32, f32::max);
+        // Shaping needs a default face. A registry with no loaded fonts can
+        // still report the same half-em fallback as the layout engine.
+        let zero_advance = if font_system.db().faces().next().is_none() {
+            0.0
+        } else {
+            let layout = shaped_cache_entry(font_system, shape_cache, shape_cache_clock, input);
+            layout
+                .segments
+                .iter()
+                .flat_map(|segment| segment.buffer.layout_runs().map(|run| run.line_w))
+                .fold(0.0f32, f32::max)
+        };
         let zero_advance = if zero_advance.is_finite() && zero_advance > 0.0 {
             zero_advance
         } else {
@@ -957,6 +967,25 @@ mod tests {
             assert_eq!(output.ascent, 16.0);
             assert_eq!(output.descent, 4.0);
             cbss_cosmic_text_engine_free(engine);
+        }
+    }
+
+    #[test]
+    fn empty_registry_uses_half_em_for_font_units() {
+        let engine = cbss_cosmic_text_engine_new(0);
+        let input = baseline_test_input(20.0);
+        let mut output = CbssCosmicTextFontMetricsResult {
+            x_height: 0.0,
+            zero_advance: 0.0,
+            ok: 0,
+        };
+        unsafe {
+            let ok = cbss_cosmic_text_font_unit_metrics(engine, &input, &mut output);
+            cbss_cosmic_text_engine_free(engine);
+            assert_eq!(ok, 1);
+            assert_eq!(output.ok, 1);
+            assert_eq!(output.x_height, 10.0);
+            assert_eq!(output.zero_advance, 10.0);
         }
     }
 

@@ -124,7 +124,8 @@ for memory_model in arc orc; do
     "rounded gradient repeats match rectangular sampling and retained damage" \
     "rounded solid backgrounds blend once per output pixel" \
     "translucent borders keep output pixel coverage and retained damage" \
-    "filled and stroked paths sample output pixels under rounded clips"
+    "filled and stroked paths sample output pixels under rounded clips" \
+    "renderer resets rebuild retained targets and texture caches"
 
   # Run in separate processes. The sharing fixture uses bgfx on the SDL thread.
   for fixture in test_bgfx_sdl_gl_sharing test_bgfx_direct_pixels; do

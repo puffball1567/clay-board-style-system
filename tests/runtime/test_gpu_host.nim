@@ -147,6 +147,7 @@ type MockGpuContext = ref object of GpuBackendContext
   readbackSeed: int
   deferReadbackWrites: bool
   flushDeferredReadbacksOnClose: bool
+  flushDeferredReadbacksOnRestore: bool
   pendingReadbackWrites: seq[MockPendingReadbackWrite]
   copySupported: bool
   readbackSupported: bool
@@ -295,8 +296,12 @@ proc restore(
 ): GpuBackendStatus {.raises: [].} =
   let state = context.mock
   inc state.restores
+  info.directComputeOutputPresentationSupported = false
+  info.maxDirectPresentationBuffers = state.maxDirectBuffers
   info.rendererName = "mock-restored"
   info.computeSupported = false
+  if state.restoreStatus == gbsOk and state.flushDeferredReadbacksOnRestore:
+    state.discardPendingReadbacks(writeBeforeDiscard = true)
   state.restoreStatus
 
 proc closeOwned(context: GpuBackendContext) {.raises: [].} =
@@ -975,6 +980,35 @@ suite "GPU host lifecycle":
     check context.borrowedDetaches == 1
     check context.ownedCloses == 0
 
+  test "a backend context belongs to one host through device loss and close":
+    for ownership in [ghoOwned, ghoBorrowed]:
+      let context = newContext()
+      let backend = context.backend
+      let host = openGpuHost(backend, ownership)
+      for contender in [ghoOwned, ghoBorrowed]:
+        expect GpuHostError:
+          discard openGpuHost(backend, contender)
+      check context.ownedOpens == ord(ownership == ghoOwned)
+      check context.borrowedAttaches == ord(ownership == ghoBorrowed)
+      check context.ownedCloses == 0
+      check context.borrowedDetaches == 0
+      let frame = host.beginGpuFrame()
+      host.endGpuFrame(frame)
+
+      require host.markGpuDeviceLost()
+      expect GpuHostError:
+        discard openGpuHost(backend, ownership)
+      host.restoreGpuHost()
+      check host.isReady()
+      host.close()
+
+      let reopened = openGpuHost(backend, ownership)
+      host.close()
+      expect GpuHostError:
+        discard openGpuHost(backend, ownership)
+      check reopened.isReady()
+      reopened.close()
+
   test "invalid presentation configuration and unsupported ownership fail closed":
     let context = newContext()
     expect GpuHostError:
@@ -1001,6 +1035,10 @@ suite "GPU host lifecycle":
       discard openGpuHost(context.backend, ghoOwned)
     check context.ownedOpens == 1
     check context.ownedCloses == 1
+    context.openStatus = gbsOk
+    let retry = openGpuHost(context.backend, ghoOwned)
+    check retry.isReady()
+    retry.close()
 
   test "inconsistent direct presentation capabilities close the opened backend":
     let owned = newContext()
@@ -1068,6 +1106,48 @@ suite "GPU host lifecycle":
     check host.state == ghsDeviceLost
     check host.backendInfo == originalInfo
     check handlerCalls == 0
+    host.close()
+
+  test "restoration validates refreshed capabilities before rebuilding resources":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 3)
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("restored-capabilities", standardBudget())
+    let stale = host.reserveGpuResource(namespace, grkTexture, 16)
+    var handlerCalls = 0
+    var replacement: GpuResourceHandle
+    host.setGpuNamespaceRestoreHandler(namespace,
+      proc(restoringHost: GpuHost; restoringNamespace: GpuNamespaceId;
+          previousGeneration, generation: uint64): GpuNamespaceRestoreStatus {.raises: [].} =
+        inc handlerCalls
+        try:
+          replacement = restoringHost.reserveGpuResource(restoringNamespace,
+            grkTexture, 16)
+          gnrsRestored
+        except CatchableError:
+          gnrsFailed
+    )
+    let originalInfo = host.backendInfo
+    require host.markGpuDeviceLost()
+    let lostGeneration = host.generation
+    context.maxDirectBuffers = 1
+    expect GpuHostError:
+      host.restoreGpuHost()
+    check host.state == ghsDeviceLost
+    check host.generation == lostGeneration
+    check host.backendInfo == originalInfo
+    check host.gpuNamespaceUsage(namespace).resourceCount == 0
+    check handlerCalls == 0
+
+    context.maxDirectBuffers = 2
+    let report = host.restoreGpuHostWithReport()
+    check report.generation == lostGeneration
+    check report.namespaces[0].status == gnrsRestored
+    check host.state == ghsReady
+    check host.backendInfo.maxDirectPresentationBuffers == 2
+    check handlerCalls == 1
+    check not host.isGpuResourceLive(stale)
+    check host.isGpuResourceLive(replacement)
     host.close()
 
   test "namespace restoration runs in deterministic order and replaces stale resources":
@@ -1304,6 +1384,27 @@ suite "GPU host lifecycle":
     check report.namespaces[0].status == gnrsRestored
     check host.isGpuResourceLive(replacement)
     host.close()
+
+  test "borrowed detach leaves an active frame and its resources usable":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoBorrowed)
+    let namespace = host.createGpuNamespace("borrowed-frame", standardBudget())
+    let texture = host.createGpuTexture(namespace, textureDescriptor())
+    let frame = host.beginGpuFrame()
+
+    expect GpuHostError:
+      host.close()
+    check context.borrowedDetaches == 0
+    check context.resourceDestroys == 0
+    require host.isGpuFrameActive(frame)
+    check host.isGpuResourceLive(texture)
+
+    host.endGpuFrame(frame)
+    check host.isGpuFrameComplete(frame)
+    host.close()
+    check context.borrowedDetaches == 1
+    check context.ownedCloses == 0
+    check context.resourceDestroys == 1
 
   test "frames are ordered and nested or stale tokens are rejected":
     let context = newContext()
@@ -1972,8 +2073,8 @@ suite "GPU raster texture synchronization":
     check upload.closeGpuRasterTexture()
     host.close()
 
-  test "skipped revisions and excessive dirty regions use one full upload":
-    block skippedRevision:
+  test "raster uploads catch up through history and fall back after its limits":
+    block missedRevisions:
       let context = newContext()
       let host = openGpuHost(context.backend, ghoOwned)
       let namespace = host.createGpuNamespace("raster-skipped", standardBudget())
@@ -1989,15 +2090,28 @@ suite "GPU raster texture synchronization":
       check raster.publish()
 
       let frame = host.beginGpuFrame()
-      let synced = upload.syncGpuRasterTexture()
-      check synced.kind == grtskFull
-      check synced.regionCount == 1
-      check synced.uploadedBytes == 64
-      check context.textureUpdates == 1
+      let recent = upload.syncGpuRasterTexture()
+      check recent.kind == grtskPartial
+      check recent.regionCount == 2
+      check recent.uploadedBytes == 8
+      check context.textureUpdates == 2
+      check context.lastTextureUpdateRegion == GpuTextureUpdateRegion(
+        x: 3, y: 3, width: 1, height: 1
+      )
+      host.endGpuFrame(frame)
+      for _ in 0 .. MaxRasterDirtyRevisions:
+        raster.updateRegion(rasterRegion(0, 0, 1, 1), [9'u8, 8, 7, 255])
+        check raster.publish()
+      let refresh = host.beginGpuFrame()
+      let expired = upload.syncGpuRasterTexture()
+      check expired.kind == grtskFull
+      check expired.regionCount == 1
+      check expired.uploadedBytes == 64
+      check context.textureUpdates == 3
       check context.lastTextureUpdateRegion == GpuTextureUpdateRegion(
         width: 4, height: 4
       )
-      host.endGpuFrame(frame)
+      host.endGpuFrame(refresh)
       check upload.closeGpuRasterTexture()
       host.close()
 
@@ -2012,6 +2126,7 @@ suite "GPU raster texture synchronization":
       raster.updateRegion(
         rasterRegion(0, 0, 1, 1), @[1'u8, 2, 3, 255]
       )
+      check raster.publish()
       raster.updateRegion(
         rasterRegion(3, 3, 1, 1), @[4'u8, 5, 6, 255]
       )
@@ -4772,8 +4887,18 @@ suite "GPU texture transfer and readback":
     host.endGpuFrame(frame)
 
     let nextFrame = host.beginGpuFrame()
+    let obsolete = host.requestGpuReadback(namespace, texture)
     host.endGpuFrame(nextFrame)
+    check not host.discardReadyGpuReadback(obsolete)
+    check host.pendingGpuReadbackCount(namespace) == 3
+    check context.pendingReadbackWrites.len == 3
     context.readbackReady = true
+    check host.discardReadyGpuReadback(obsolete)
+    check host.gpuReadbackState(obsolete) == grsInvalid
+    check not host.discardReadyGpuReadback(obsolete)
+    check context.pendingReadbackWrites.len == 2
+    expect GpuHostError:
+      discard host.releaseGpuResource(texture)
     var firstData, secondData: GpuReadbackData
     check host.tryTakeGpuReadback(first, firstData)
     check host.tryTakeGpuReadback(second, secondData)
@@ -5052,6 +5177,80 @@ suite "GPU texture transfer and readback":
     check context.pendingReadbackWrites.len == 0
     host.close()
 
+  test "manually marked loss retains readback destinations through owned teardown":
+    for restore in [false, true]:
+      let context = newContext()
+      context.deferReadbackWrites = true
+      context.flushDeferredReadbacksOnClose = true
+      context.flushDeferredReadbacksOnRestore = true
+      let host = openGpuHost(context.backend, ghoOwned)
+      let namespace = host.createGpuNamespace("lost-with-live-readbacks",
+        standardBudget())
+      let texture = host.createGpuTexture(namespace,
+        textureDescriptor(1, 1, usage = {gtuBlitDestination, gtuReadback}))
+      let buffer = host.createGpuBuffer(namespace,
+        storageBufferDescriptor(storageFormat = gsbfFloat32))
+      let frame = host.beginGpuFrame()
+      let pixels = host.requestGpuReadback(namespace, texture)
+      let bytes = host.requestGpuBufferReadback(namespace, buffer, 0, 4)
+      host.endGpuFrame(frame)
+      require context.pendingReadbackWrites.len == 2
+
+      require host.markGpuDeviceLost()
+      check host.gpuReadbackState(pixels) == grsInvalid
+      check host.gpuReadbackState(bytes) == grsInvalid
+      check host.pendingGpuReadbackCount(namespace) == 0
+      check host.closeGpuNamespace(namespace)
+      check context.pendingReadbackWrites.len == 2
+      if restore:
+        context.restoreStatus = gbsFailed
+        expect GpuHostError:
+          host.restoreGpuHost()
+        check host.state == ghsDeviceLost
+        check context.pendingReadbackWrites.len == 2
+        context.restoreStatus = gbsOk
+        host.restoreGpuHost()
+        check host.state == ghsReady
+        check context.pendingReadbackWrites.len == 0
+      host.close()
+      check context.pendingReadbackWrites.len == 0
+      check context.ownedCloses == 1
+
+  test "recovery drains old writes before retrying a capped host with valid capabilities":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 3)
+    context.deferReadbackWrites = true
+    context.flushDeferredReadbacksOnRestore = true
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig(),
+      persistentByteLimit = 4)
+    defer: host.close()
+    let first = host.createGpuNamespace("first", standardBudget())
+    let second = host.createGpuNamespace("second", standardBudget())
+    let descriptor = textureDescriptor(1, 1, usage = {gtuBlitDestination, gtuReadback})
+    let staging = host.createGpuTexture(first, descriptor)
+    let frame = host.beginGpuFrame()
+    let pending = host.requestGpuReadback(first, staging)
+    host.endGpuFrame(frame)
+    require host.markGpuDeviceLost()
+    check context.pendingReadbackWrites.len == 1
+    context.maxDirectBuffers = 1
+    expect GpuHostError:
+      host.restoreGpuHost()
+    check context.pendingReadbackWrites.len == 0
+    check host.state == ghsDeviceLost
+    check not host.discardReadyGpuReadback(pending)
+    expect GpuHostError:
+      discard openGpuHost(context.backend, ghoBorrowed, presentationConfig())
+
+    context.maxDirectBuffers = 2
+    host.restoreGpuHost()
+    let replacement = host.createGpuTexture(second, descriptor)
+    expect GpuHostError:
+      discard host.createGpuTexture(first, descriptor)
+    check host.gpuNamespaceUsage(first).persistentBytes == 0
+    check host.gpuNamespaceUsage(second).persistentBytes == 4
+    check host.releaseGpuResource(replacement)
+
   test "borrowed hosts must drain readbacks before detaching":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoBorrowed)
@@ -5078,9 +5277,31 @@ suite "GPU texture transfer and readback":
     expect GpuHostError:
       host.close()
     check context.borrowedDetaches == 0
+    expect GpuHostError:
+      discard host.markGpuDeviceLost()
+    check host.isReady()
+    check host.pendingGpuReadbackCount(namespace) == 1
     context.readbackReady = true
     var data: GpuReadbackData
     check host.tryTakeGpuReadback(readback, data)
+    host.close()
+    check context.borrowedDetaches == 1
+
+  test "borrowed device owner can confirm it stopped readback writes":
+    let context = newContext()
+    context.deferReadbackWrites = true
+    let host = openGpuHost(context.backend, ghoBorrowed)
+    let namespace = host.createGpuNamespace("borrowed-readback-loss",
+      standardBudget())
+    let texture = host.createGpuTexture(namespace,
+      textureDescriptor(1, 1, usage = {gtuBlitDestination, gtuReadback}))
+    let frame = host.beginGpuFrame()
+    let readback = host.requestGpuReadback(namespace, texture)
+    host.endGpuFrame(frame)
+    require context.pendingReadbackWrites.len == 1
+    context.discardPendingReadbacks(writeBeforeDiscard = false)
+    check host.markGpuDeviceLost(readbackWritesStopped = true)
+    check host.gpuReadbackState(readback) == grsInvalid
     host.close()
     check context.borrowedDetaches == 1
 
@@ -5273,6 +5494,12 @@ suite "GPU storage buffer transfer and readback":
     check host.tryTakeGpuBufferReadback(readback, data)
     check data.offsetBytes == 0
     check data.bytes.len == 64
+    let nextFrame = host.beginGpuFrame()
+    let obsolete = host.requestGpuBufferReadback(namespace, buffer)
+    host.endGpuFrame(nextFrame)
+    check host.discardReadyGpuReadback(obsolete)
+    check not host.tryTakeGpuBufferReadback(obsolete, data)
+    check host.releaseGpuResource(buffer)
     host.close()
 
   test "buffer transfer rejects incompatible access format range and ownership":
@@ -5866,6 +6093,7 @@ suite "GPU canvas composition bridge":
 
   test "queued frames use backpressure and publish only the latest ready frame":
     let context = newContext()
+    context.deferReadbackWrites = true
     let host = openGpuHost(context.backend, ghoOwned)
     let namespace = host.createGpuNamespace(
       "gpu-canvas-frames",
@@ -5887,6 +6115,8 @@ suite "GPU canvas composition bridge":
     check canvas.queuedFrameNumber == 2
     check context.textureCopies == 2
     check context.readbackRequests == 2
+    require context.pendingReadbackWrites.len == 2
+    let latestStorage = context.pendingReadbackWrites[^1].destination
     host.endGpuFrame(frame)
 
     check not canvas.collectGpuCanvasFrame()
@@ -5900,6 +6130,7 @@ suite "GPU canvas composition bridge":
     check canvas.rasterSurface.publish()
     check canvas.rasterSurface.revision == 2
     check canvas.rasterSurface.pixels == @[1'u8, 2, 3, 4, 5, 6, 7, 8]
+    check cast[pointer](unsafeAddr canvas.rasterSurface.pixels[0]) == latestStorage
     check canvas.closeGpuCanvasSurface()
     host.close()
 
@@ -5975,6 +6206,7 @@ suite "GPU canvas composition bridge":
 
   test "cancelled readbacks drain safely without replacing visible pixels":
     let context = newContext()
+    context.originBottomLeft = true
     context.deferReadbackWrites = true
     let host = openGpuHost(context.backend, ghoOwned)
     let namespace = host.createGpuNamespace(
@@ -5986,7 +6218,7 @@ suite "GPU canvas composition bridge":
         maxResources: 3
       )
     )
-    var config = defaultGpuCanvasConfig(2, 1)
+    var config = defaultGpuCanvasConfig(1, 2)
     config.readbackSlots = 2
     let canvas = host.newGpuCanvasSurface(namespace, config)
 
@@ -6005,7 +6237,7 @@ suite "GPU canvas composition bridge":
     check canvas.pendingFrameCount == 0
     check canvas.completedFrameNumber == 2
     check canvas.rasterSurface.publish()
-    check canvas.rasterSurface.pixels == @[0'u8, 1, 2, 3, 4, 5, 6, 7]
+    check canvas.rasterSurface.pixels == @[4'u8, 5, 6, 7, 0, 1, 2, 3]
 
     let secondToken = host.beginGpuFrame()
     check canvas.queueGpuCanvasFrame()
@@ -6015,7 +6247,7 @@ suite "GPU canvas composition bridge":
     check canvas.collectGpuCanvasFrame()
     check canvas.completedFrameNumber == 4
     check canvas.rasterSurface.publish()
-    check canvas.rasterSurface.pixels == @[3'u8, 4, 5, 6, 7, 8, 9, 10]
+    check canvas.rasterSurface.pixels == @[7'u8, 8, 9, 10, 3, 4, 5, 6]
 
     let thirdToken = host.beginGpuFrame()
     check canvas.queueGpuCanvasFrame()
@@ -6025,7 +6257,8 @@ suite "GPU canvas composition bridge":
     check canvas.completedFrameNumber == 5
     check canvas.pendingFrameCount == 0
     check canvas.rasterSurface.pendingUpdateCount == 0
-    check canvas.rasterSurface.pixels == @[3'u8, 4, 5, 6, 7, 8, 9, 10]
+    check canvas.rasterSurface.pixels == @[7'u8, 8, 9, 10, 3, 4, 5, 6]
+    check context.pendingReadbackWrites.len == 0
     check not canvas.cancelGpuCanvasFrame(5)
     check canvas.closeGpuCanvasSurface()
     host.close()
@@ -6124,12 +6357,18 @@ suite "GPU canvas composition bridge":
       check context.renderTargetCreates == 0
       host.close()
 
-    block rollback:
+    for hostLimit in [0'u64, 32'u64]:
       let context = newContext()
-      let host = openGpuHost(context.backend, ghoOwned)
+      let host = openGpuHost(context.backend, ghoOwned,
+        persistentByteLimit = hostLimit)
+      var producer: GpuNamespaceId
+      if hostLimit != 0:
+        producer = host.createGpuNamespace("gpu-canvas-competing-producer", standardBudget())
+        discard host.reserveGpuResource(producer, grkTexture, 16)
+      let canvasBudget = if hostLimit == 0: 16'u64 else: 32'u64
       let namespace = host.createGpuNamespace(
         "gpu-canvas-rollback",
-        GpuResourceBudget(persistentBytes: 16, maxResources: 4)
+        GpuResourceBudget(persistentBytes: canvasBudget, maxResources: 4)
       )
       var config = defaultGpuCanvasConfig(2, 1)
       config.readbackSlots = 3
@@ -6140,6 +6379,11 @@ suite "GPU canvas composition bridge":
       check context.resourceDestroys == 2
       check host.gpuNamespaceUsage(namespace).persistentBytes == 0
       check host.gpuNamespaceUsage(namespace).resourceCount == 0
+      if hostLimit != 0:
+        check host.gpuNamespaceUsage(producer).persistentBytes == 16
+        check host.closeGpuNamespace(producer)
+        let canvas = host.newGpuCanvasSurface(namespace, config)
+        check canvas.closeGpuCanvasSurface()
       host.close()
 
   test "canvas close preserves the ring while its target is retained":
@@ -6213,6 +6457,59 @@ suite "GPU canvas composition bridge":
     host.close()
 
 suite "GPU resource namespace budgets":
+
+  test "host persistent budget is shared by mapped resources across namespaces":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned, persistentByteLimit = 128)
+    let first = host.createGpuNamespace("budget-textures", standardBudget())
+    let second = host.createGpuNamespace("budget-targets", standardBudget())
+    let texture = textureDescriptor(width = 4, height = 4)
+    let target = renderTargetDescriptor(width = 4, height = 4)
+    let firstTexture = host.createGpuTexture(first, texture)
+    discard host.createGpuRenderTarget(second, target)
+
+    expect GpuHostError:
+      discard host.createGpuTexture(first, texture)
+    expect GpuHostError:
+      discard host.createGpuRenderTarget(second, target)
+    check context.textureCreates == 1
+    check context.renderTargetCreates == 1
+    check host.gpuNamespaceUsage(first).persistentBytes == 64
+    check host.gpuNamespaceUsage(second).persistentBytes == 64
+    discard host.reserveGpuResource(second, grkSampler, 0)
+
+    check host.releaseGpuResource(firstTexture)
+    context.createTextureStatus = gbsFailed
+    expect GpuHostError:
+      discard host.createGpuTexture(first, texture)
+    check context.textureCreates == 2
+    check host.gpuNamespaceUsage(first).persistentBytes == 0
+    context.createTextureStatus = gbsOk
+    discard host.createGpuTexture(first, texture)
+    check host.closeGpuNamespace(second)
+    discard host.createGpuRenderTarget(first, target)
+    check host.gpuNamespaceUsage(first).persistentBytes == 128
+    host.close()
+
+  test "host persistent budget does not wrap and is reclaimed after device loss":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned,
+      persistentByteLimit = high(uint64))
+    let budget = GpuResourceBudget(persistentBytes: high(uint64), maxResources: 2)
+    let first = host.createGpuNamespace("budget-full", budget)
+    let second = host.createGpuNamespace("budget-replacement", budget)
+    let old = host.reserveGpuResource(first, grkBuffer, high(uint64))
+    expect GpuHostError:
+      discard host.reserveGpuResource(second, grkTexture, 1)
+    check host.gpuNamespaceUsage(second).resourceCount == 0
+
+    check host.markGpuDeviceLost()
+    host.restoreGpuHost()
+    check not host.isGpuResourceLive(old)
+    discard host.reserveGpuResource(second, grkBuffer, high(uint64))
+    expect GpuHostError:
+      discard host.reserveGpuResource(first, grkTexture, 1)
+    host.close()
 
   test "persistent byte and resource count budgets reject overflow":
     let context = newContext()
@@ -11954,3 +12251,6 @@ suite "GPU instanced draws":
     check context.drawSubmits == 1
     host.endGpuFrame(next)
     host.close()
+
+# Release unittest's global console formatter before the Valgrind exit check.
+resetOutputFormatters()

@@ -77,7 +77,8 @@ proc markCommandDamage(
 proc markRasterResourceDamage(
     grid: var DirtyTileGrid;
     commands: openArray[PaintCommand];
-    commandIndex: int
+    commandIndex: int;
+    previousRevision: uint64
 ): bool =
   let command = commands[commandIndex]
   if command.kind != pcDrawRasterSurface or command.rasterSurface.isNil or
@@ -86,7 +87,10 @@ proc markRasterResourceDamage(
   let source = command.rasterSourceRegion
   if source.width <= 0 or source.height <= 0:
     return false
-  for dirty in command.rasterSurface.dirtyRegions:
+  var regions: seq[RasterRegion]
+  if not command.rasterSurface.collectDirtyRegionsSince(previousRevision, regions):
+    return false
+  for dirty in regions:
     let x0 = max(dirty.x, source.x)
     let y0 = max(dirty.y, source.y)
     let x1 = min(dirty.x + dirty.width, source.x + source.width)
@@ -134,7 +138,9 @@ proc plan*(
         continue
       if not commandChanged and resourceChanged and
           commands[index].kind == pcDrawRasterSurface:
-        if not tracker.grid.markRasterResourceDamage(commands, index):
+        if not tracker.grid.markRasterResourceDamage(commands, index,
+            tracker.previousResourceRevisions[index].primary) and
+            not tracker.grid.markCommandDamage(commands[index], currentBounds[index]):
           fullRepaint = true
           break
         continue

@@ -1057,10 +1057,14 @@ canonical visual contract.
 | Filters | Ordered GPU filter chains for Canvas, Motion Scene, and explicit raster or GPU inputs. Style subtrees support RGB matrices, bounded Gaussian blur, and packaged fragment shaders with typed parameters, up to four additional textures, owned float animations, bounded effect outsets, and CPU fallback on Linux EGL/OpenGL. SDL reuses eligible source textures across uniform-only frames. | Broader hardware qualification |
 | Motion Scene | Batched 2D shapes including rings, sectors and simple concave polygons, images and atlas sprites, transform and visibility tracks, and direct and filtered display | General paths and text as scene objects and further scene composition capabilities |
 | SDL3 drawing | Output-pixel coverage for solid backgrounds, borders and outlines, and Canvas path fills and strokes. Rounded affine layers, texture sampling, gradient repeats, solid fills, borders, and paths have pixel regression coverage at unit, uneven fractional, and doubled scales. | Wider desktop GPU and driver coverage |
-| Qualification | Linux X11/Mesa OpenGL pixel CI under ARC and ORC covers direct presentation, resize, bounded multi-producer load, Canvas readback cancellation and reuse after deferred close, and mixed SDL layers with Motion Scene and independent compute. On AMD Renoir OpenGL, two producers passed cancellation and teardown under 96 MiB and 128 MiB of RenderTarget allocations. AMD Renoir also covers Canvas teardown with retained targets, deferred shutdown of a shared filter output, hybrid recovery after a marked loss, mixed SDL/bgfx layers, and SDL3 drawing. Mock and bgfx NOOP tests cover device-loss recovery behavior. | More GPU/driver combinations, recovery from driver-reported device loss, and cancellation and teardown near device-wide GPU-memory limits |
+| Qualification | Linux X11/Mesa OpenGL pixel CI under ARC and ORC covers direct presentation, resize, bounded multi-producer load, Canvas readback cancellation and reuse after deferred close, and mixed SDL layers with Motion Scene and independent compute. On AMD RadeonSI OpenGL, two producers passed 256 cycles per buffering mode, cancellation, teardown and restart with 150 MiB and 200 MiB of RenderTarget allocations under ARC and ORC. AMD Renoir also covers Canvas teardown with retained targets, deferred shutdown of a shared filter output, hybrid recovery after a marked loss, mixed SDL/bgfx layers, and SDL3 drawing. Mock and bgfx NOOP tests cover device-loss recovery behavior. | More GPU/driver combinations, recovery from driver-reported device loss, and cancellation and teardown near device-wide GPU-memory limits |
 
 See the [GPU surface test matrix](gpu-surface-test-matrix.md) for the tested
 combinations and the remaining production qualification cases.
+
+SDL3 renderer reset notifications now trigger redraw of retained targets and,
+for a device reset, recreation of cached sampled textures. The software and
+OpenGL regressions inject both notifications and check the rebuilt UI pixels.
 
 The related ordinary-UI shader goal keeps that canonical contract: CBSS
 performs CPU-owned Style resolution, layout, text shaping, and normal paint
@@ -1087,6 +1091,9 @@ starting either operation. `GpuDisplaySurface` now negotiates a direct same-devi
 Texture/RenderTarget path and this deterministic fallback without changing the
 upper Canvas contract. A backend may advertise the direct path only when its
 paint compositor shares the producer's device and ordered queue.
+
+Applications can also cap the persistent resource bytes charged across all
+namespaces on one host.
 
 The standard optional GPU adapter is bgfx, with explicit resource, swapchain,
 shader, synchronization, resize, device-loss, and presentation ownership.
@@ -2462,11 +2469,14 @@ partial host uploads for every shader access direction between frames, allowing
 persistent simulation fields to be restored or patched without rebuilding their
 resource namespace. Dynamic textures accept frame-budgeted full and
 rectangular updates, and `GpuRasterTexture` synchronizes retained
-`RasterSurface` revisions through borrowed dirty row spans with a bounded
-full-upload fallback when revisions are skipped. Device-loss recovery now
-includes deterministic per-namespace rebuild handlers, generation reporting,
-and rollback of partial
-resources from failed owners. A backend-neutral direct Texture/RenderTarget
+`RasterSurface` revisions through borrowed dirty row spans. Consumers can
+catch up across eight publications, with a full upload when the history
+expires or the merged regions exceed the configured limit. Each publication
+reuses the expired revision's region storage. The bgfx adapter copies only
+the dirty pixel rows into transfer memory, even when the source span has
+wide row padding. Device-loss recovery includes deterministic per-namespace
+rebuild handlers, generation reporting, and rollback of partial resources
+from failed owners. A backend-neutral direct Texture/RenderTarget
 surface now adds bounded double/triple buffering, presentation retention,
 latest-ready coalescing, paint-only invalidation, capability negotiation, and
 the existing asynchronous readback fallback. Direct submissions now carry a

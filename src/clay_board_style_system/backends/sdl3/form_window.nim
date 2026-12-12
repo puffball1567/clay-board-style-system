@@ -1,0 +1,193 @@
+## Blocking, single-window host for event-driven forms and retained Canvas.
+## Import explicitly to keep SDL out of the backend-independent API.
+import std/[monotimes, options, times]
+
+import ../../core/[color, diagnostics, geometry, node, style_resolver]
+import ../../generated/default_properties
+import ../../hit/hit_test
+import ../../input/events
+import ../../layout/[layout, scroll_state]
+import ../../runtime/[focus, render_surface, text_focus, ui_root]
+import ../../text/[cosmic_text_engine, font_registry, text_engine]
+import ./[renderer, text_event_guard]
+
+type
+  FormInput = object
+    interaction: InteractionState
+    composition: Option[NodeId]
+    focusChangedAt: uint64
+    blurred: bool
+
+proc dispatch(
+    state: var FormInput; ui: UiRoot; regions: openArray[HitRegion];
+    event: Sdl3Event
+) =
+  let target = state.interaction.focusedTarget
+  if event.isQueuedTextControlEvent and
+      (state.blurred or event.isStaleTextControlEvent(state.focusChangedAt)):
+    return
+  let textFocused = target.isSome and ui.isValidTextInputTarget(target.get)
+  template emitFocused(input: InputEvent) =
+    if target.isSome:
+      discard ui.handleEvent(DispatchResult(
+        target: target, event: input.markFocusOwned(state.interaction)
+      ))
+
+  case event.kind
+  of sekBlur:
+    state.blurred = true
+    emitFocused(InputEvent(kind: iekBlur))
+  of sekFocus:
+    ui.invalidateClipboardText()
+    if state.blurred:
+      state.blurred = false
+      emitFocused(InputEvent(kind: iekFocus))
+  of sekPointerMove, sekPointerDown, sekPointerUp, sekPointerCancel, sekWheel:
+    let input =
+      if event.kind == sekWheel:
+        wheelEvent(vec2(event.wheelMouseX, event.wheelMouseY), event.scrollDelta())
+      else:
+        event.pointerInputEvent().get
+    var hitTarget = none(NodeId)
+    if event.kind == sekPointerDown:
+      let hit = hitTest(regions, input.position.get)
+      if hit.isSome:
+        hitTarget = some(hit.get.node)
+      if ui.closeOpenPopups(hitTarget):
+        return
+    var dispatches = state.interaction.processInput(
+      ui.tree, regions, input, ui.scroll
+    )
+    ui.normalizeTextControlDispatches(regions, dispatches)
+    discard ui.handleEvents(state.interaction, dispatches)
+    if event.kind == sekPointerDown:
+      let textHit = ui.textControlHitAtPoint(regions, input.position.get)
+      ui.normalizeTextControlFocus(state.interaction,
+        if textHit.isSome: some(textHit.get.node) else: hitTarget)
+  of sekKeyDown:
+    if event.key == "Tab" and not event.ctrl and not event.alt and not event.meta:
+      discard ui.moveTextControlFocus(state.interaction, if event.shift: -1 else: 1)
+    elif not textFocused or not event.isPrintableTextKey:
+      # The text controls already implement clipboard and editing shortcuts.
+      emitFocused(keyDownEvent(event.key, ctrlKey = event.ctrl, altKey = event.alt,
+        shiftKey = event.shift, metaKey = event.meta))
+  of sekKeyUp:
+    emitFocused(keyUpEvent(event.key, ctrlKey = event.ctrl, altKey = event.alt,
+      shiftKey = event.shift, metaKey = event.meta))
+  of sekTextInput:
+    if textFocused and (state.composition.isNone or state.composition == target):
+      emitFocused(textInputEvent(event.text))
+    state.composition = none(NodeId)
+  of sekCompositionStart:
+    if textFocused:
+      state.composition = target
+      emitFocused(compositionStartEvent(event.text))
+  of sekCompositionUpdate, sekCompositionEnd:
+    if textFocused and state.composition == target:
+      if event.kind == sekCompositionUpdate:
+        emitFocused(compositionUpdateEvent(event.text))
+      else:
+        emitFocused(compositionEndEvent(event.text))
+        state.composition = none(NodeId)
+  else:
+    discard
+
+proc runFormWindow*(
+    ui: UiRoot; title: string; width, height: int;
+    resizable = true; clearColor = rgb(1, 1, 1);
+    afterEvent: proc(event: Sdl3Event) = nil;
+    captureFirstFrame: proc(layout: LayoutResult; frame: Sdl3CapturedFrame): bool = nil
+) =
+  ## Owns SDL and the text engine until the window closes. Use on the main
+  ## thread with no other SDL host active. The loop sleeps between event batches.
+  ## The host restores the previous text engine and clipboard callbacks and
+  ## unmounts the root's render surfaces on exit. Use a dedicated UiRoot.
+  ## Return true from captureFirstFrame to exit after the first frame.
+  var fonts = ui.fonts
+  fonts.addFallbackFamily("Noto Sans")
+  fonts.addFallbackFamily("Noto Sans CJK JP")
+  var cosmic = initCosmicTextEngine(fonts)
+  defer: cosmic.close()
+  var renderer = initSdl3Renderer(title, width, height, resizable)
+  defer: renderer.close()
+
+  let previousEngine = ui.textEngine
+  let previousFonts = ui.fonts
+  let previousReader = ui.clipboardTextProvider
+  let previousWriter = ui.clipboardTextWriter
+  defer:
+    ui.configureTextLayout(previousEngine, previousFonts)
+    ui.configureClipboardTextProvider(previousReader)
+    ui.configureClipboardTextWriter(previousWriter)
+  ui.configureTextLayout(cosmic.textEngine(), fonts)
+  ui.configureClipboardTextProvider(proc(): string = clipboardText(1_048_576))
+  ui.configureClipboardTextWriter(proc(text: string) = discard setClipboardText(text))
+
+  var state = FormInput(interaction: initInteractionState())
+  defer:
+    if not state.blurred:
+      discard ui.setFocus(state.interaction, none(NodeId))
+    ui.surfaces.unmountAllSurfaces()
+  discard ui.reconcileFocus(state.interaction)
+  var capture = not captureFirstFrame.isNil
+  while true:
+    let viewport = renderer.windowSize()
+    discard ui.takeFrameRequest()
+    discard ui.consumeInvalidation()
+    var diagnostics: Diagnostics
+    let styles = resolveTreeStyles(ui.tree, ui.styleSheets(), defaultProperties(),
+      diagnostics, viewportSize = some(viewport),
+      fontMetricsResolver = ui.textEngine.fontMetricsResolver(fonts))
+    if diagnostics.hasErrors:
+      raise newException(ValueError, "Form style resolution failed: " & $diagnostics.items)
+    let layout = computeLayout(ui.tree, styles, viewport, ui.textEngine, fonts)
+    ui.scroll.syncScrollState(ui.tree, styles, layout)
+    ui.syncRenderSurfaces(styles, layout, renderer.pixelScale())
+    let now = getMonoTime()
+    discard ui.runRenderSurfaceFrames(now.ticks.float64 / 1e9)
+    let regions = buildHitRegions(ui.tree, layout, styles, ui.scroll)
+    if capture:
+      renderer.requestFrameCapture()
+    renderer.render(ui.buildPaintCommands(styles, layout), cosmic, fonts, clearColor)
+
+    var area = none(Rect)
+    let target = state.interaction.focusedTarget
+    if not state.blurred and target.isSome and ui.isValidTextInputTarget(target.get):
+      for region in regions:
+        if region.node == target.get:
+          area = some(region.rect)
+          break
+    discard renderer.setTextInputArea(area)
+    if capture:
+      capture = false
+      let frame = renderer.capturedFrame()
+      if frame.isNone:
+        raise newException(IOError, "SDL3 first frame capture failed")
+      if captureFirstFrame(layout, frame.get):
+        return
+
+    var event: Sdl3Event
+    if ui.surfaces.needsSurfaceFrame() or ui.hasPendingInvalidation():
+      let timeout = max(0, 17 - int((getMonoTime() - now).inMilliseconds))
+      if not renderer.waitEventTimeout(event, timeout):
+        continue
+    elif not renderer.waitEvent(event):
+      continue
+    while true:
+      if event.kind == sekQuit:
+        return
+      if event.kind == sekPointerMove:
+        renderer.setCursor(cursorAt(regions, vec2(event.x, event.y)))
+      let serial = state.interaction.focusSerial
+      state.dispatch(ui, regions, event)
+      if not afterEvent.isNil:
+        afterEvent(event)
+      discard ui.reconcilePointerCapture(state.interaction)
+      discard ui.reconcileFocus(state.interaction)
+      if serial != state.interaction.focusSerial or event.kind == sekBlur:
+        # Retain newer commits already queued for the newly focused control.
+        state.focusChangedAt = max(state.focusChangedAt, event.timestamp)
+        state.composition = none(NodeId)
+        discard renderer.clearTextComposition()
+      if not renderer.pollEvent(event):
+        break

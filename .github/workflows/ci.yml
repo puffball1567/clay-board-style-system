@@ -238,6 +238,11 @@ jobs:
           ref: ddbeeae05779f84f97694553eb41605a60f86f0a
           path: bimg
 
+      - name: Prepare the Windows Nim archive extractor
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash tools/ci/prepare_nim_unzip.sh
+
       - name: Install Nim
         uses: jiro4989/setup-nim-action@1dba098c77a0e800c96a7d92a0888ac2af26f19f # v2
         with:
@@ -379,6 +384,11 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Prepare the Windows Nim archive extractor
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash tools/ci/prepare_nim_unzip.sh
 
       - name: Install Nim
         uses: jiro4989/setup-nim-action@1dba098c77a0e800c96a7d92a0888ac2af26f19f # v2
@@ -549,6 +559,11 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Prepare the Windows Nim archive extractor
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash tools/ci/prepare_nim_unzip.sh
 
       - name: Install Nim
         uses: jiro4989/setup-nim-action@1dba098c77a0e800c96a7d92a0888ac2af26f19f # v2
@@ -759,6 +774,26 @@ jobs:
 
       - name: Build locked image bridge
         run: cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml
+
+      - name: Install Nim
+        uses: jiro4989/setup-nim-action@1dba098c77a0e800c96a7d92a0888ac2af26f19f # v2
+        with:
+          nim-version: '2.2.10'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check SDL3 form and native text lifetimes under ARC and ORC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y valgrind
+          nimble install --depsOnly -y
+          export LD_LIBRARY_PATH=native/cosmic_text_bridge/target/release:native/image_bridge/target/release
+          for model in arc orc; do
+            nim c --mm:"$model" -d:useMalloc --path:src -d:cbssSdl3LinkMode=bundled \
+              -d:cbssRuntimeRoot="$PWD/vendor/sdl3" --nimcache:"$RUNNER_TEMP/form_cache_$model" \
+              --out:"$RUNNER_TEMP/form_$model" tests/integration/test_sdl3_form_window.nim
+            valgrind --vgdb=no --leak-check=full --errors-for-leak-kinds=definite,indirect \
+              --error-exitcode=99 "$RUNNER_TEMP/form_$model"
+          done
 
   release-hygiene:
     name: Release hygiene
