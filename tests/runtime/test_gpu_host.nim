@@ -1305,6 +1305,27 @@ suite "GPU host lifecycle":
     check host.isGpuResourceLive(replacement)
     host.close()
 
+  test "borrowed detach leaves an active frame and its resources usable":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoBorrowed)
+    let namespace = host.createGpuNamespace("borrowed-frame", standardBudget())
+    let texture = host.createGpuTexture(namespace, textureDescriptor())
+    let frame = host.beginGpuFrame()
+
+    expect GpuHostError:
+      host.close()
+    check context.borrowedDetaches == 0
+    check context.resourceDestroys == 0
+    require host.isGpuFrameActive(frame)
+    check host.isGpuResourceLive(texture)
+
+    host.endGpuFrame(frame)
+    check host.isGpuFrameComplete(frame)
+    host.close()
+    check context.borrowedDetaches == 1
+    check context.ownedCloses == 0
+    check context.resourceDestroys == 1
+
   test "frames are ordered and nested or stale tokens are rejected":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
