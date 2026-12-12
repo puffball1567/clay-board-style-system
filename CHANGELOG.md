@@ -21,6 +21,10 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Fixed
 
+- Keep font families, OpenType features and variation settings alive while
+  cosmic-text measures, rasterizes and positions text. Empty registries now
+  return half-em font units without asking cosmic-text to shape a missing font.
+
 - GPU namespaces use distinct IDs across hosts, preventing foreign resource and
   readback handles from matching local objects.
 
@@ -146,6 +150,10 @@ release. Before 1.0, minor releases may contain public API changes.
   motion, keeping stroke input and drag auto-scroll sample accurate.
 
 ### Added
+
+- Added an opt-in SDL3 `runFormWindow` helper and a `nimble firstForm` example
+  for keyboard and pointer input, IME composition, form validation and retained
+  Canvas updates. The validation demo uses the same event loop.
 
 - Added a retained GPU-input filter display that manages scratch and output
   buffers across repeated direct, readback, and hybrid UI frames.
