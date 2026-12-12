@@ -19,6 +19,10 @@ type
     maxBuffers: uint8
     maxWidth, maxHeight: uint32
 
+  BgfxBorrowedResizeProc* = proc(
+    width, height, resetFlags: uint32
+  ): GpuBackendStatus {.closure, raises: [].}
+
   BgfxHostOptions* = object
     rendererType*: bgfx_renderer_type_t
     vendorId*, deviceId*: uint16
@@ -32,6 +36,8 @@ type
     flushWithoutPresent*: bool
       ## Submit offscreen frames without swapping. Requires a GpuHost
       ## configuration with presentation disabled.
+    resizeBorrowed*: BgfxBorrowedResizeProc
+      ## The runtime owner applies and reports a borrowed window resize.
 
   BgfxAdapterContext = ref object of GpuBackendContext
     options: BgfxHostOptions
@@ -279,16 +285,20 @@ proc resize(
     width, height: uint32;
     resetFlags: uint32
 ): GpuBackendStatus {.raises: [].} =
-  if not rawContext.context.attached:
-    return gbsFailed
   let value = rawContext.context
+  if not value.attached:
+    return gbsFailed
+  if not value.owned:
+    if value.options.resizeBorrowed.isNil:
+      return gbsUnsupported
+    return value.options.resizeBorrowed(width, height, resetFlags)
+
   value.swapChain.width = width
   value.swapChain.height = height
   BGFX.reset(resetFlags, addr value.swapChain)
-  if rawContext.context.owned:
-    rawContext.context.config.width = width
-    rawContext.context.config.height = height
-    rawContext.context.config.resetFlags = resetFlags
+  value.config.width = width
+  value.config.height = height
+  value.config.resetFlags = resetFlags
   gbsOk
 
 proc restore(
