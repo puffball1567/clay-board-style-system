@@ -7,6 +7,12 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ## [Unreleased]
 
+### Added
+
+- Motion Scene sprites now support per-frame durations, finite and continuous
+  playback, pause and resume, and optional frame-entry events. The opt-in
+  player schedules wake-ups at frame boundaries.
+
 ## [0.8.0] - 2026-12-14
 
 ### Changed

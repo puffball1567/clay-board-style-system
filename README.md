@@ -239,6 +239,11 @@ cbss_configure system
 The selection is written to the application's ignored `.cbss/` directory.
 CBSS does not ship native runtime binaries inside its Nimble package.
 
+## Unreleased on devel
+
+- [Sprite animation](docs/motion-scene.md#duration-based-sprite-playback) with
+  per-frame durations, repeat counts and frame events on a retained atlas.
+
 ## What Version 0.8.0 Contains
 
 - [CBSS Studio](docs/v08-studio.md) with interactive color comparison, pixel
