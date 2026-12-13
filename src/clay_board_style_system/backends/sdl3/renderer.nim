@@ -943,6 +943,8 @@ proc toSdlCursor(cursor: CursorKind): SDL_SystemCursor =
     SDL_SYSTEM_CURSOR_MOVE
   of ckNotAllowed:
     SDL_SYSTEM_CURSOR_NOT_ALLOWED
+  of ckEwResize:
+    SDL_SYSTEM_CURSOR_EW_RESIZE
   of ckAuto, ckDefault:
     SDL_SYSTEM_CURSOR_DEFAULT
 

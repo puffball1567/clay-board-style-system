@@ -187,6 +187,9 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Added
 
+- Added the `ew-resize` cursor (`ckEwResize`) for horizontal adjustments in
+  SDL3, including the comparison divider and sliders in CBSS Studio.
+
 - GPU hosts accept an optional shared persistent byte limit across all resource
   namespaces and check it before sending an allocation to the backend.
 

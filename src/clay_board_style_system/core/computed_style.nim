@@ -182,7 +182,8 @@ type
     ckText,
     ckCrosshair,
     ckMove,
-    ckNotAllowed
+    ckNotAllowed,
+    ckEwResize
 
   UserSelect* = enum
     usAuto,

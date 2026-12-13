@@ -382,6 +382,14 @@ suite "style context merge":
     check not diagnostics.hasErrors
     check style.visual.cursor == some(ckCrosshair)
 
+  test "horizontal drag cursor resolves from typed and keyword declarations":
+    for declaration in [cursor(ckEwResize), decl("cursor", keyword("ew-resize"))]:
+      var diagnostics: Diagnostics
+      let style = resolveStyles(styleContext([declaration]), defaultProperties(),
+        ResolveEnv(), diagnostics)
+      check not diagnostics.hasErrors
+      check style.visual.cursor == some(ckEwResize)
+
   test "p1 alignment and input extension properties resolve to computed style":
     let context = styleContext([
       decl("order", number(3)),

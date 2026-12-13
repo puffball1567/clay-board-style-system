@@ -4,7 +4,7 @@
 set -eu
 
 if [ "$#" -lt 4 ] || [ "$#" -gt 5 ]; then
-  echo "usage: $0 <bgfxim-dir> <bgfx-dir> <bx-dir> <bimg-dir> [host|showcase]" >&2
+  echo "usage: $0 <bgfxim-dir> <bgfx-dir> <bx-dir> <bimg-dir> [host|showcase|studio]" >&2
   exit 2
 fi
 
@@ -39,7 +39,7 @@ case "$demo_kind" in
       }
     done
     ;;
-  showcase)
+  showcase|studio)
     test -n "${CBSS_SHADERC:-}" && test -x "$CBSS_SHADERC" || {
       echo "CBSS_SHADERC must point to the official bgfx shaderc executable" >&2
       exit 2
@@ -51,7 +51,7 @@ case "$demo_kind" in
     ;;
 esac
 
-if ! pkg-config --exists sdl3; then
+if [ "$demo_kind" != studio ] && ! pkg-config --exists sdl3; then
   echo "SDL3 development files were not found through pkg-config" >&2
   exit 2
 fi
@@ -65,8 +65,16 @@ simd_flag=
 case $(uname -m) in
   x86_64|amd64) simd_flag=-msse4.1 ;;
 esac
-sdl_cflags=$(pkg-config --cflags sdl3)
-sdl_libs=$(pkg-config --libs sdl3)
+if [ "$demo_kind" = studio ]; then
+  cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml
+  cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml
+  export LD_LIBRARY_PATH="$PWD/native/cosmic_text_bridge/target/release:$PWD/native/image_bridge/target/release${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export SDL_RENDER_DRIVER=opengl SDL_VIDEO_FORCE_EGL=1
+  export CBSS_BGFX_SHADER_INCLUDE="$bgfx_dir/src"
+  set -- -d:cbssSdl3LinkMode=bundled "-d:cbssRuntimeRoot=$PWD/vendor/sdl3"
+else
+  set -- -d:cbssSdl3LinkMode=system "--passC:$(pkg-config --cflags sdl3)" "--passL:$(pkg-config --libs sdl3)"
+fi
 
 echo "Building the optional CBSS bgfx OpenGL demo..."
 
@@ -118,15 +126,16 @@ if [ "$demo_kind" = showcase ]; then
     --varyingdef "$shader_source/varying.def.sc" \
     -i "$bgfx_dir/src"
   demo_source=examples/v07_gpu_showcase_demo.nim
+elif [ "$demo_kind" = studio ]; then
+  demo_source=examples/v08_studio_demo.nim
 fi
 
 nim c -r --mm:arc -d:release -d:cbssGpuBgfx \
-  -d:cbssSdl3LinkMode=system --path:src --path:"$bgfxim_dir" \
+  "$@" --path:src --path:"$bgfxim_dir" \
   --nimcache:"$build_dir/nim" --out:"$build_dir/cbss-bgfx-host-demo" \
   --passC:"-I$bgfx_dir/include" --passC:"-I$bx_dir/include" \
-  --passC:"$sdl_cflags" \
   --passL:"$build_dir/bgfx.o" --passL:"$build_dir/libbimg.a" \
   --passL:"$build_dir/bx.o" --passL:-lstdc++ --passL:-pthread \
-  --passL:-ldl --passL:-lm --passL:"$sdl_libs" \
+  --passL:-ldl --passL:-lm \
   "$demo_source" \
   "$shader_dir"

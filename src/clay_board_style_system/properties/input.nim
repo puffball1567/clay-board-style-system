@@ -59,6 +59,8 @@ proc applyCursor(
       style.visual.cursor = some(ckMove)
     of "not-allowed":
       style.visual.cursor = some(ckNotAllowed)
+    of "ew-resize":
+      style.visual.cursor = some(ckEwResize)
     else:
       diagnostics.addError(declaration.property, "unsupported cursor keyword")
   of mmInitial, mmUnset:
