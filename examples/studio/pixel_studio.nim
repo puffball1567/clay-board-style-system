@@ -95,6 +95,12 @@ func paletteBox(index: int): Rect =
   Rect(x: panelX + float32(index mod 5 * 54), y: 252 + float32(index div 5 * 54),
     w: 48, h: 48)
 
+func overPixelTool*(editor: PixelStudio; p: Vec2): bool =
+  for i in 0 ..< palette.len:
+    if paletteBox(i).contains(p): return true
+  pair(1, 400).contains(p) or
+    (editor.history.len > 0 and pair(0, 400).contains(p))
+
 proc drag*(editor: var PixelStudio; p: Vec2) =
   if not artboard.contains(p):
     editor.lastX = -1

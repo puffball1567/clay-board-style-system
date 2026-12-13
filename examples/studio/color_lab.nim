@@ -12,8 +12,8 @@ type ColorLab* = object
 
 const
   presets = ["Sunset", "Lagoon", "Sepia", "Mono"]
-  strengthBar = track(388)
-  splitBar = track(468)
+  strengthBar = upperTrack
+  splitBar = lowerTrack
 
 # Bake an original travel print once. Only the comparison clip and layer
 # coefficients change while dragging.
@@ -101,9 +101,9 @@ proc grade(lab: ColorLab): LayerColorFilter =
 proc drag*(lab: var ColorLab; start, p: Vec2) =
   if artboard.contains(start):
     lab.split = artboard.fraction(p.x)
-  elif splitBar.contains(start):
+  elif splitBar.onSlider(start):
     lab.split = splitBar.fraction(p.x)
-  elif strengthBar.contains(start):
+  elif strengthBar.onSlider(start):
     lab.strength = strengthBar.fraction(p.x)
 
 proc press*(lab: var ColorLab; p: Vec2) =

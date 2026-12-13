@@ -6,8 +6,8 @@ import ./controls
 
 const
   patterns = ["Bloom", "Orbit", "Ripple", "Star"]
-  speedBar = track(388)
-  twistBar = track(468)
+  speedBar = upperTrack
+  twistBar = lowerTrack
   w = int(artboard.w)
   h = int(artboard.h)
   tau = 2 * PI.float32
@@ -29,9 +29,9 @@ proc advance*(lab: var MotionLab; seconds: float32) =
     lab.pending = true
 
 proc drag*(lab: var MotionLab; start, p: Vec2) =
-  if speedBar.contains(start):
+  if speedBar.onSlider(start):
     lab.speed = speedBar.fraction(p.x)
-  elif twistBar.contains(start) or artboard.contains(start):
+  elif twistBar.onSlider(start) or artboard.contains(start):
     lab.twist = (if artboard.contains(start): artboard else: twistBar).fraction(p.x)
     lab.pending = true
 

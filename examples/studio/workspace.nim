@@ -35,6 +35,22 @@ proc release*(studio: var Studio) =
 func dragging*(studio: Studio): bool =
   studio.start.isSome
 
+func studioCursor*(studio: Studio; position: Vec2): CursorKind =
+  # Keep the tool cursor until the drag ends, even over another control.
+  let p = studio.start.get(position)
+  if artboard.contains(p):
+    return if studio.scene == pixels: ckCrosshair else: ckEwResize
+  for scene in Scene:
+    if tab(scene.ord).contains(p): return ckPointer
+  if pair(0, 540).contains(p) or pair(1, 540).contains(p): return ckPointer
+  if studio.scene == pixels:
+    if studio.editor.overPixelTool(p): return ckPointer
+  else:
+    if upperTrack.onSlider(p) or lowerTrack.onSlider(p): return ckEwResize
+    for i in 0 .. 3:
+      if pair(i, 250).contains(p): return ckPointer
+  ckDefault
+
 proc select*(studio: var Studio; scene: Scene) =
   studio.release()
   studio.scene = scene
@@ -44,7 +60,9 @@ proc press*(studio: var Studio; p: Vec2) =
     if tab(scene.ord).contains(p):
       studio.select(scene)
       return
-  studio.start = some(p)
+  studio.release()
+  if studio.studioCursor(p) in {ckCrosshair, ckEwResize}:
+    studio.start = some(p)
   case studio.scene
   of colors: studio.lab.press(p)
   of pixels: studio.editor.press(p)

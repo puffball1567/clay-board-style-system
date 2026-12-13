@@ -30,6 +30,7 @@ proc run() =
 
   let c = newCanvas2D()
   var previous = getMonoTime()
+  var pointerPos = vec2(-1, -1)
   while true:
     let now = getMonoTime()
     let elapsed = min(0.05'f32, (now - previous).inMicroseconds.float32 / 1e6'f32)
@@ -62,26 +63,25 @@ proc run() =
             studio.key(event.key)
             changed = true
         of sekPointerDown:
+          pointerPos = vec2(event.buttonX, event.buttonY)
           if event.button == 1:
-            studio.press(vec2(event.buttonX, event.buttonY))
+            studio.press(pointerPos)
             changed = true
         of sekPointerMove:
-          let p = vec2(event.x, event.y)
-          if artboard.contains(p):
-            renderer.setCursor(ckCrosshair)
-          else:
-            renderer.setCursor(ckDefault)
+          pointerPos = vec2(event.x, event.y)
           if studio.dragging:
-            studio.drag(p)
+            studio.drag(pointerPos)
             changed = true
         of sekPointerUp:
-          if event.button == 1:
-            studio.drag(vec2(event.buttonX, event.buttonY))
+          pointerPos = vec2(event.buttonX, event.buttonY)
+          if event.button == 1 and studio.dragging:
+            studio.drag(pointerPos)
             studio.release()
             changed = true
         of sekPointerCancel, sekBlur: studio.release()
         of sekExpose, sekResize: changed = true
         else: discard
+        renderer.setCursor(studio.studioCursor(pointerPos))
         if not renderer.pollEvent(event): break
 
 when isMainModule:

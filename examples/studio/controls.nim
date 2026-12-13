@@ -46,6 +46,15 @@ proc button*(c: Canvas2D; box: Rect; label: string; selected = false;
 func track*(y: float32): Rect =
   Rect(x: panelX, y: y, w: panelWidth, h: 30)
 
+const
+  upperTrack* = track(388)
+  lowerTrack* = track(468)
+
+func onSlider*(box: Rect; p: Vec2): bool =
+  # The knob extends nine pixels past the track at either endpoint.
+  p.x >= box.x - 9 and p.x < box.x + box.w + 9 and
+    p.y >= box.y and p.y < box.y + box.h
+
 func fraction*(box: Rect; x: float32): float32 =
   clamp((x - box.x) / box.w, 0'f32, 1'f32)
 

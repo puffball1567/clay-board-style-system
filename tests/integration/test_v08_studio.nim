@@ -4,6 +4,32 @@ import clay_board_style_system
 import ../../examples/studio/workspace
 
 suite "CBSS Studio":
+  test "cursors follow the current tool even when the pointer stays still":
+    var app = newStudio()
+    let point = vec2(300, 260)
+    check app.studioCursor(point) == ckEwResize
+    check app.studioCursor(vec2(340, 32)) == ckPointer
+    check app.studioCursor(vec2(735, 402)) == ckEwResize
+    check app.studioCursor(vec2(825, 270)) == ckPointer
+    check app.studioCursor(vec2(804, 550)) == ckPointer
+    check app.studioCursor(vec2(805, 187)) == ckDefault
+    app.key("2")
+    check app.studioCursor(point) == ckCrosshair
+    check app.studioCursor(vec2(754, 260)) == ckPointer
+    check app.studioCursor(vec2(795, 260)) == ckDefault
+    check app.studioCursor(vec2(805, 420)) == ckDefault
+    app.press(point)
+    check app.studioCursor(vec2(805, 420)) == ckCrosshair
+    app.release()
+    check app.studioCursor(vec2(805, 420)) == ckPointer
+    app.key("3")
+    check app.studioCursor(point) == ckEwResize
+    app.press(vec2(1009, 482))
+    check app.dragging
+    check app.studioCursor(vec2(805, 550)) == ckEwResize
+    app.release()
+    check app.studioCursor(vec2(805, 550)) == ckPointer
+
   test "comparison and sliders clamp while dragging beyond the panel":
     var app = newStudio()
     app.press(vec2(100, 320))
