@@ -7,13 +7,12 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-14
+
 ### Changed
 
 - SDL3 skips shared OpenGL context handoffs and bgfx frame submissions for
   direct draws fully outside the output-pixel clip.
-
-- Expanded GPU Gaussian blur and drop-shadow radii from 4 to 16 pixels with
-  normalized binomial weights and bounded sample counts.
 
 - bgfx partial texture updates copy only the changed pixels into transfer
   memory, including narrow rectangles backed by wide raster rows.
@@ -187,6 +186,10 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Added
 
+- [CBSS Studio](docs/v08-studio.md) includes Color Lab, Pixel Studio and
+  Motion Lab in one interactive SDL3 window. Run `nimble v08Studio` to try
+  them, or use `nimble v08GpuStudio` for the optional bgfx color filter.
+
 - Added the `ew-resize` cursor (`ckEwResize`) for horizontal adjustments in
   SDL3, including the comparison divider and sliders in CBSS Studio.
 
@@ -282,9 +285,8 @@ release. Before 1.0, minor releases may contain public API changes.
   and filtered displays, preserving registered UI visuals while forcing a
   complete upload of the new image.
 
-- Added configurable 0–4 pixel GPU Gaussian blur radius to direct blur,
-  drop-shadow, and ordered filter-chain stages; the default keeps the prior
-  radius-two result.
+- GPU Gaussian blur and drop shadows support radii from 0 to 16 pixels in
+  direct passes and ordered filter chains. The default radius is two pixels.
 
 - Added filtered raster alpha masks for Style through GPU readback and hybrid
   display paths, using the completed raster inside Style's mask layer.
