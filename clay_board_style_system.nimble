@@ -175,7 +175,7 @@ task runBgfxHostDemo, "Build and run the optional visible bgfx GPU-host demo":
   else:
     echo "The current visible bgfx host demo runner targets Linux SDL3."
 
-task runV07GpuShowcase, "Build and run the five-scene Version 0.7 GPU showcase":
+proc runGpuShowcase(kind: string) =
   when defined(linux):
     let bgfximPath = getEnv("CBSS_BGFXIM_PATH")
     let bgfxPath = getEnv("CBSS_BGFX_PATH")
@@ -193,9 +193,15 @@ task runV07GpuShowcase, "Build and run the five-scene Version 0.7 GPU showcase":
         ValueError,
         "CBSS_SHADERC must point to the official bgfx shaderc executable"
       )
-    exec "examples/run_bgfx_host_demo.sh \"" & bgfximPath & "\" \"" & bgfxPath & "\" \"" & bxPath & "\" \"" & bimgPath & "\" showcase"
+    exec "examples/run_bgfx_host_demo.sh \"" & bgfximPath & "\" \"" & bgfxPath & "\" \"" & bxPath & "\" \"" & bimgPath & "\" " & kind
   else:
-    echo "The current visible Version 0.7 GPU showcase runner targets Linux SDL3."
+    echo "The GPU showcase runner targets Linux SDL3."
+
+task runV07GpuShowcase, "Build and run the five-scene Version 0.7 GPU showcase":
+  runGpuShowcase("showcase")
+
+task v08GpuStudio, "Run CBSS Studio using bgfx for Color Lab on Linux EGL":
+  runGpuShowcase("studio")
 
 task checkExplicitEventOutcomes, "Reject implicit boolean outcomes in first-party event handlers":
   exec "nim check --mm:arc -d:cbssStrictEventOutcomes --path:src --nimcache:/tmp/clay_board_style_system_strict_events_public src/clay_board_style_system.nim"
@@ -670,6 +676,11 @@ task luxuryHotelDemo, "Run the luxury hotel concierge application demo":
   exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
   exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
   exec "env LD_LIBRARY_PATH=native/cosmic_text_bridge/target/release:native/image_bridge/target/release nim c -r --mm:arc --path:src --nimcache:/tmp/clay_board_style_system_luxury_hotel_demo_nimcache --out:/tmp/clay_board_style_system_luxury_hotel_demo examples/luxury_hotel_demo.nim"
+
+task v08Studio, "Explore color filters, pixel editing and animated curves":
+  exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
+  exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
+  exec "env LD_LIBRARY_PATH=native/cosmic_text_bridge/target/release:native/image_bridge/target/release nim c -r -d:release --mm:arc --path:src --nimcache:nimcache/v08_studio --out:nimcache/v08_studio_demo examples/v08_studio_demo.nim"
 
 task v07DesignShowcase, "Run the five-scene Version 0.7 design showcase":
   exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"

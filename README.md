@@ -164,6 +164,7 @@ nimble popInfographicDemo
 nimble kawaiiCompanionDemo
 nimble luxuryHotelDemo
 nimble v07DesignShowcase
+nimble v08Studio
 ```
 
 `cueMotionGraphicsDemo` demonstrates kinetic typography and sequenced visual
@@ -191,6 +192,12 @@ commands rather than a 3D asset.
 CBSS Image fitting and clipping, layered Style content, serif/sans typography,
 reservation details, and concierge panels. Asset provenance is recorded in
 `examples/assets/README.md`.
+
+[CBSS Studio](docs/v08-studio.md) lets you drag a color comparison across a
+mountain lake, paint a pixel cat and twist animated light trails. Run
+`nimble v08Studio` and press **1**, **2** or **3** to switch tools. The
+optional `nimble v08GpuStudio` task applies the color filter through bgfx
+on Linux X11 with EGL and OpenGL.
 
 `v07DesignShowcase` presents five original native design directions in one
 switchable application: an infinite heart parade, candy radio, sticker
@@ -454,6 +461,7 @@ Rust-native ownership and error handling.
 | Direct GPU display and readback fallback | [GPU Display Surfaces](docs/gpu-direct-surfaces.md) |
 | Typed GPU shaders and build-only packaging | [GPU Shaders](docs/gpu-shaders.md) |
 | Version 0.7 design and GPU examples | [Version 0.7 Showcases](docs/v07-showcases.md) |
+| Interactive color, pixel and motion examples | [CBSS Studio](docs/v08-studio.md) |
 | SDL3, CPU vector, bgfx, and color management | [Native Rendering Stack](docs/native-rendering-stack.md) |
 | Optional platform primitive candidates | [Platform Primitives](docs/platform-primitives.md) |
 | Navigation and Link | [Navigation](docs/navigation.md) |
