@@ -4160,7 +4160,8 @@ proc uploadRasterSurface(
     surface: RasterSurface;
     regions: openArray[RasterRegion] = []
 ): bool =
-  let pixels = surface.pixels
+  # Borrow the published bytes for these synchronous SDL texture updates.
+  let pixels {.cursor.} = surface.pixels
   if pixels.len == 0:
     return false
   if regions.len > 0:

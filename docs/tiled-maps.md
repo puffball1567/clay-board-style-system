@@ -32,7 +32,7 @@ The viewport bounds use Canvas-local coordinates. The origin is the map
 position in unscaled pixels at the top left of the viewport. Drawing appends
 clipped commands in layer order and leaves subsequent commands unclipped by
 the map. Rebuild the map commands when the view, layer visibility or animation
-frame changes. Static layers currently emit commands on every draw.
+frame changes. Direct drawing emits a raster command for each visible tile.
 
 Pass nonnegative elapsed milliseconds from a monotonic clock. Tiles loop using
 the exported frame durations. Late draws sample the current frame directly.
@@ -44,6 +44,49 @@ zero-based column and row, including empty cells. Use
 `garden.tileAt(layer, column, row, elapsedMs)` to inspect the tile, its flips
 and its current atlas region. Hidden layers remain queryable.
 `garden.setLayerVisible(layer, visible)` returns whether the state changed.
+
+## Cache layers
+
+For pixel art or mostly static maps, create one cache per simultaneous view.
+Keep it across frames and pass it to the same drawing and scheduling API.
+
+```nim
+import clay_board_style_system
+import clay_board_style_system/runtime/[tiled_map, tiled_map_cache, tiled_map_canvas]
+
+proc makeCache(garden: TiledMap): TiledMapCache =
+  newTiledMapCache(garden, maxBytes = 32 * 1024 * 1024)
+
+proc paintCached(canvas: Canvas2D; cache: TiledMapCache; view: TiledViewport;
+    scheduler: var FrameScheduler; elapsedMs: int64; nowSeconds: float64) =
+  let draw = canvas.drawTiledMap(cache, view, elapsedMs)
+  draw.requestNextFrame(scheduler, nowSeconds)
+```
+
+Each visible, nonempty layer emits one raster command. The cache samples
+animated tiles at the supplied time and checks published atlas revisions.
+When a frame changes, it replaces the affected cells in the retained surface.
+Atlas edits refresh cells that use the changed source regions. If the atlas
+has discarded the relevant revision history, all its cells are refreshed.
+Draw again after publishing an atlas edit, even on a static map.
+
+Use a retained renderer such as SDL3's `renderLayered` to limit repainting to
+damaged regions. At its initial zoom the garden demo emits two Canvas commands
+for 176 tiles. Each water frame updates 24 tiles. The other layer keeps its
+texture. Use `cache.stats` to inspect `cachedLayers`, `updatedTiles`,
+`pixelBytes` and `usedDirectDrawing` after each draw.
+
+The cache samples at pixel centers with nearest-neighbor scaling. Use direct
+drawing for backend-specific filtering. Changing the visible cell range or
+tile size rebuilds that layer. Panning within the same range changes the crop.
+Hidden layers release their cache entries. Previously emitted commands still
+reference live surfaces, so use a separate cache for each independent view.
+
+The default budget is 64 MiB of retained RGBA pixels, configurable up to
+256 MiB. Planning counts whole visible cells, including empty cells and
+partially clipped edges. The budget excludes temporary buffers, cell metadata
+and renderer textures. Fractional pixel boundaries or an oversized allocation
+switch the whole draw to direct rendering. The grid limits below still apply.
 
 ## Export settings and limits
 
