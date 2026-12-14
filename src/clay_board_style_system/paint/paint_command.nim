@@ -1,8 +1,11 @@
 import std/[math, options, strutils, unicode]
-import ../core/[color, computed_style, geometry, node, raster_surface]
+import ../core/[color, computed_style, custom_paint_parameter, geometry, node, raster_surface]
 import ../runtime/gpu_direct_surface
 import ./path_geometry
 import ./layer_color_filter
+import ./layer_blur
+
+const MaxLayerShaderEffectOutset* = 256.0'f32
 
 type
   LayerCompositeMode* = enum
@@ -10,6 +13,11 @@ type
     lcmCopy,
     lcmAdditive,
     lcmDestinationIn
+
+  LayerShaderFilter* = object
+    ## A backend-neutral material reference. An empty name disables the shader.
+    material*: string
+    parameters*: CustomPaintParameters
 
   PaintCommandKind* = enum
     pcPushTransform,
@@ -42,6 +50,8 @@ type
       layerOpacity*: float32
       layerCompositeMode*: LayerCompositeMode
       layerColorFilter*: LayerColorFilter
+      layerBlurRadius*: LayerBlurRadius
+      layerShaderFilter*: LayerShaderFilter
     of pcPopLayer:
       discard
     of pcPushClip:
@@ -101,9 +111,12 @@ type
     of pcDrawRasterSurface:
       rasterSurface*: RasterSurface
       rasterRect*: Rect
+      rasterSourceRegion*: RasterRegion
       rasterOpacity*: float32
+      rasterTint*: Color
     of pcDrawGpuDirectSurface:
       gpuDirectSurface*: GpuDirectSurface
+      gpuFallbackSurface*: RasterSurface
       gpuSurfaceRect*: Rect
       gpuSurfaceOpacity*: float32
 
@@ -133,6 +146,19 @@ proc pushLayer*(
 proc popLayer*(): PaintCommand =
   PaintCommand(kind: pcPopLayer)
 
+proc pushBlurLayer*(
+    bounds: Rect;
+    radius: LayerBlurRadius;
+    opacity = 1.0'f32;
+    compositeMode = lcmSourceOver
+): PaintCommand =
+  ## Blur the completed layer before composition. Radius is in layer pixels.
+  result = pushLayer(bounds, opacity, compositeMode)
+  result.layerBlurRadius = radius
+
+proc hasSpatialLayerFilter(command: PaintCommand): bool =
+  command.layerBlurRadius != 0 or command.layerShaderFilter.material.len != 0
+
 type TransformBoundsFrame = object
   commandIndex: int
   bounds: Option[Rect]
@@ -144,6 +170,29 @@ proc expanded(bounds: Rect; amount: float32): Rect =
     max(0.0'f32, bounds.w + amount * 2.0'f32),
     max(0.0'f32, bounds.h + amount * 2.0'f32)
   )
+
+proc validateLayerShaderEffectOutset*(outset: float32) =
+  if outset.classify in {fcNan, fcInf, fcNegInf} or
+      outset < 0 or outset > MaxLayerShaderEffectOutset:
+    raise newException(ValueError, "shader effect outset must be between 0 and " &
+      $MaxLayerShaderEffectOutset & " logical pixels")
+
+proc pushShaderFilterLayer*(
+    bounds: Rect;
+    shader: LayerShaderFilter;
+    opacity = 1.0'f32;
+    fallback: LayerColorFilter = nil;
+    effectOutset = 0.0'f32
+): PaintCommand =
+  ## Apply a shader to a completed layer. The outset expands its texture and
+  ## output bounds in local logical pixels. Paint inside the layer sets any
+  ## source clip. The matrix is the CPU fallback.
+  validateLayerShaderEffectOutset(effectOutset)
+  let layerBounds =
+    if effectOutset > 0 and not bounds.isEmpty: bounds.expanded(effectOutset)
+    else: bounds
+  result = pushLayer(layerBounds, opacity = opacity, colorFilter = fallback)
+  result.layerShaderFilter = shader
 
 proc includeBounds(bounds: var Option[Rect]; value: Rect) =
   if value.isEmpty:
@@ -244,6 +293,10 @@ proc samePaintCommand*(first, second: PaintCommand): bool =
     first.layerBounds == second.layerBounds and
       first.layerOpacity == second.layerOpacity and
       first.layerCompositeMode == second.layerCompositeMode and
+      first.layerBlurRadius == second.layerBlurRadius and
+      first.layerShaderFilter.material == second.layerShaderFilter.material and
+      sameCustomPaintParameters(first.layerShaderFilter.parameters,
+        second.layerShaderFilter.parameters) and
       sameLayerColorFilter(first.layerColorFilter, second.layerColorFilter)
   of pcPushClip:
     first.clipRect == second.clipRect and first.clipRadius == second.clipRadius
@@ -298,9 +351,12 @@ proc samePaintCommand*(first, second: PaintCommand): bool =
   of pcDrawRasterSurface:
     first.rasterSurface == second.rasterSurface and
       first.rasterRect == second.rasterRect and
-      first.rasterOpacity == second.rasterOpacity
+      first.rasterSourceRegion == second.rasterSourceRegion and
+      first.rasterOpacity == second.rasterOpacity and
+      first.rasterTint == second.rasterTint
   of pcDrawGpuDirectSurface:
     first.gpuDirectSurface == second.gpuDirectSurface and
+      first.gpuFallbackSurface == second.gpuFallbackSurface and
       first.gpuSurfaceRect == second.gpuSurfaceRect and
       first.gpuSurfaceOpacity == second.gpuSurfaceOpacity
 
@@ -311,7 +367,8 @@ proc resolvedVisualBounds*(commands: openArray[PaintCommand]): seq[Option[Rect]]
   result = newSeq[Option[Rect]](commands.len)
   var transforms = @[identityAffine2D()]
   var clips: seq[Rect]
-  var layerClipDepths: seq[int]
+  var layerScopes: seq[tuple[clipDepth: int, filterBounds: Option[Rect]]]
+  var filterBounds: Option[Rect]
   for index, command in commands:
     case command.kind
     of pcPushTransform:
@@ -328,20 +385,25 @@ proc resolvedVisualBounds*(commands: openArray[PaintCommand]): seq[Option[Rect]]
       if clips.len > 0:
         discard clips.pop()
     of pcPushLayer:
-      layerClipDepths.add clips.len
+      layerScopes.add (clips.len, filterBounds)
       var transformed = transforms[^1].transformedBounds(command.layerBounds)
       if clips.len > 0:
         transformed = transformed.intersection(clips[^1])
       clips.add transformed
+      if command.hasSpatialLayerFilter and filterBounds.isNone:
+        filterBounds = some(transformed)
     of pcPopLayer:
-      if layerClipDepths.len > 0:
-        clips.setLen(layerClipDepths.pop())
+      if layerScopes.len > 0:
+        let scope = layerScopes.pop()
+        clips.setLen(scope.clipDepth)
+        filterBounds = scope.filterBounds
     else:
       let local = command.visualBounds()
       if local.isSome:
         var bounds = transforms[^1].transformedBounds(local.get)
         if clips.len > 0:
           bounds = bounds.intersection(clips[^1])
+        bounds = filterBounds.get(bounds)
         if not bounds.isEmpty:
           result[index] = some(bounds)
 
@@ -357,13 +419,15 @@ proc resolvedVisualBoundsFor*(
     return none(Rect)
   var transforms = @[identityAffine2D()]
   var clips: seq[Rect]
-  var layerClipDepths: seq[int]
+  var layerScopes: seq[tuple[clipDepth: int, filterBounds: Option[Rect]]]
+  var filterBounds: Option[Rect]
   for index in 0 .. commandIndex:
     let command = commands[index]
     if index == commandIndex:
       var bounds = transforms[^1].transformedBounds(localBounds)
       if clips.len > 0:
         bounds = bounds.intersection(clips[^1])
+      bounds = filterBounds.get(bounds)
       if not bounds.isEmpty:
         return some(bounds)
       return none(Rect)
@@ -382,14 +446,18 @@ proc resolvedVisualBoundsFor*(
       if clips.len > 0:
         discard clips.pop()
     of pcPushLayer:
-      layerClipDepths.add clips.len
+      layerScopes.add (clips.len, filterBounds)
       var transformed = transforms[^1].transformedBounds(command.layerBounds)
       if clips.len > 0:
         transformed = transformed.intersection(clips[^1])
       clips.add transformed
+      if command.hasSpatialLayerFilter and filterBounds.isNone:
+        filterBounds = some(transformed)
     of pcPopLayer:
-      if layerClipDepths.len > 0:
-        clips.setLen(layerClipDepths.pop())
+      if layerScopes.len > 0:
+        let scope = layerScopes.pop()
+        clips.setLen(scope.clipDepth)
+        filterBounds = scope.filterBounds
     else:
       discard
 
@@ -546,23 +614,32 @@ proc drawRasterSurface*(
     node: NodeId;
     surface: RasterSurface;
     bounds: Rect;
-    opacity = 1.0'f32
+    opacity = 1.0'f32;
+    sourceRegion = RasterRegion();
+    tint = rgb(1, 1, 1)
 ): PaintCommand =
   if surface.isNil:
     raise newException(ValueError, "raster surface cannot be nil")
+  for channel in [tint.r, tint.g, tint.b, tint.a]:
+    if channel.classify in {fcNan, fcInf, fcNegInf} or
+        channel < 0 or channel > 1:
+      raise newException(ValueError, "raster tint must be in the unit interval")
   PaintCommand(
     kind: pcDrawRasterSurface,
     owner: some(node),
     rasterSurface: surface,
     rasterRect: bounds,
-    rasterOpacity: clamp(opacity, 0.0'f32, 1.0'f32)
+    rasterSourceRegion: surface.resolvedRasterSourceRegion(sourceRegion),
+    rasterOpacity: clamp(opacity, 0.0'f32, 1.0'f32),
+    rasterTint: tint
   )
 
 proc drawGpuDirectSurface*(
     node: NodeId;
     surface: GpuDirectSurface;
     bounds: Rect;
-    opacity = 1.0'f32
+    opacity = 1.0'f32;
+    fallback: RasterSurface = nil
 ): PaintCommand =
   if surface.isNil or surface.isClosed:
     raise newException(ValueError, "GPU direct surface cannot be nil or closed")
@@ -570,6 +647,7 @@ proc drawGpuDirectSurface*(
     kind: pcDrawGpuDirectSurface,
     owner: some(node),
     gpuDirectSurface: surface,
+    gpuFallbackSurface: fallback,
     gpuSurfaceRect: bounds,
     gpuSurfaceOpacity: clamp(opacity, 0.0'f32, 1.0'f32)
   )

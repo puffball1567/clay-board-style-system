@@ -1,4 +1,4 @@
-import std/[options, strutils, unittest]
+import std/[options, sequtils, strutils, unittest]
 
 import clay_board_style_system
 import clay_board_style_system/generated/default_properties
@@ -502,6 +502,162 @@ suite "declarative custom paint":
         inc childDraws
     check childDraws == 1
     check ui.takeCustomPaintDiagnostics().len == 0
+
+  test "Style shader retains typed parameters and the portable matrix fallback":
+    let ui = initUiRoot()
+    let panel = ui.box(uiStyle([
+      width(12), height(12), decl("background-color", colorValue(rgb(1, 0, 0))),
+      customPaint("layer-tint", cpsFilter,
+        parameters = [customPaintFloat("u_gain", 0.25)])
+    ]))
+    let resolved = ui.resolvedUi()
+    discard ui.buildPaintCommands(resolved.styles, resolved.layout)
+    discard ui.consumeInvalidation()
+    let token = ui.registerCustomPaintShaderFilterTracked("layer-tint",
+      invertColorFilter(1)).get
+    check ui.consumeInvalidation().roots == @[panel.id]
+    let commands = ui.buildPaintCommands(resolved.styles, resolved.layout)
+    let filter = commands.filterIt(it.kind == pcPushLayer and
+      it.layerShaderFilter.material == "layer-tint")
+    check filter.len == 1
+    check filter[0].layerShaderFilter.parameters[0].floatValue == 0.25
+    check render(commands, 14, 14, rgb(0, 0, 0)).rasterPixel(5, 5) == rgb(0, 1, 1)
+    check ui.unregisterCustomPaintMaterial(token)
+    check ui.consumeInvalidation().domains == {ddPaint}
+
+  test "Style blur applies to descendants and stays inside the rounded owner":
+    let ui = initUiRoot()
+    let panel = ui.box(uiStyle([
+      width(12), height(12), decl("border-radius", px(4)),
+      customPaint("soften", cpsFilter)
+    ]))
+    discard ui.box(uiStyle([
+      width(3), height(3), decl("position", keyword("absolute")),
+      decl("left", px(4)), decl("top", px(4)),
+      decl("background-color", colorValue(rgb(1, 0, 0)))
+    ]), parent = some(panel))
+    let resolved = ui.resolvedUi()
+    discard ui.buildPaintCommands(resolved.styles, resolved.layout)
+    discard ui.consumeInvalidation()
+    let token = ui.registerCustomPaintBlurTracked("soften", 4).get
+    check ui.consumeInvalidation().domains == {ddPaint}
+    let commands = ui.buildPaintCommands(resolved.styles, resolved.layout)
+    check commands.anyIt(it.kind == pcPushLayer and it.layerBlurRadius == 4)
+    let blurred = render(commands, 14, 14, rgb(0, 0, 0))
+    check blurred.rasterPixel(3, 5).r > 0.1
+    check blurred.rasterPixel(5, 5).r < 1
+    check blurred.rasterPixel(0, 0).r == 0
+    check ui.unregisterCustomPaintMaterial(token)
+    check ui.consumeInvalidation().domains == {ddPaint}
+
+  test "shader effect outset expands output bounds and preserves the source clip":
+    let ui = initUiRoot()
+    let panel = ui.box(uiStyle([
+      width(12), height(12), decl("background-color", colorValue(rgb(1, 0, 0))),
+      customPaint("extended", cpsFilter)
+    ]))
+    discard ui.box(uiStyle([
+      width(8), height(3), decl("position", keyword("absolute")),
+      decl("left", px(10)), decl("top", px(4)),
+      decl("background-color", colorValue(rgb(0, 1, 0)))
+    ]), parent = some(panel))
+    let resolved = ui.resolvedUi()
+    discard ui.buildPaintCommands(resolved.styles, resolved.layout)
+    discard ui.consumeInvalidation()
+    check ui.registerCustomPaintShaderFilter("extended", invertColorFilter(1),
+      effectOutset = 4)
+    check ui.consumeInvalidation().roots == @[panel.id]
+    for invalid in [-1.0'f32, MaxLayerShaderEffectOutset + 1, NaN.float32, Inf.float32]:
+      expect ValueError:
+        discard ui.registerCustomPaintShaderFilterTracked("extended", replace = true,
+          effectOutset = invalid)
+
+    let commands = ui.buildPaintCommands(resolved.styles, resolved.layout)
+    let filters = commands.filterIt(it.kind == pcPushLayer and
+      it.layerShaderFilter.material == "extended")
+    require filters.len == 1
+    check filters[0].layerBounds == rect(-4, -4, 20, 20)
+    let frame = render(commands, 20, 16, rgb(0, 0, 0))
+    check frame.rasterPixel(5, 5) == rgb(0, 1, 1)
+    check frame.rasterPixel(11, 5) == rgb(1, 0, 1)
+    check frame.rasterPixel(13, 5) == rgb(0, 0, 0)
+
+  test "shader float animations change only the selected node and finish idle":
+    let ui = initUiRoot()
+    let token = ui.registerCustomPaintShaderFilterTracked("pulse").get
+    let style = uiStyle([width(12), height(12), customPaint("pulse", cpsFilter,
+      parameters = [customPaintFloat("u_gain", 0.25)])])
+    let container = ui.box(uiStyle([width(24), height(48)]))
+    let panel = ui.box(style, parent = some(container))
+    discard ui.box(style, parent = some(container))
+    let resolved = ui.resolvedUi()
+    discard ui.consumeInvalidation()
+    proc gains(): seq[float32] =
+      for command in ui.buildPaintCommands(resolved.styles, resolved.layout):
+        if command.kind == pcPushLayer and command.layerShaderFilter.material == "pulse":
+          result.add command.layerShaderFilter.parameters[0].floatValue
+    check gains() == @[0.25'f32, 0.25'f32]
+    discard ui.animateCustomPaintShaderFloat(panel, token, "u_gain",
+      0, 1, durationSeconds = 2, nowSeconds = 10)
+    check ui.consumeInvalidation().domains == {ddPaint}
+    check gains() == @[0'f32, 0.25'f32]
+    let initial = ui.buildPaintCommands(resolved.styles, resolved.layout).filterIt(
+      it.kind == pcPushLayer and it.layerShaderFilter.material == "pulse")
+    var scheduler = initFrameScheduler()
+    ui.scheduleOwnedAnimations(scheduler, 10)
+    check scheduler.nextDeadline.isSome
+    scheduler.clearDeadline()
+    check ui.tickOwnedAnimations(scheduler, 11) == 1
+    check scheduler.consumeDirty() == {ddPaint}
+    check gains() == @[0.5'f32, 0.25'f32]
+    check initial[0].layerShaderFilter.parameters[0].floatValue == 0
+    scheduler.clearDeadline()
+    check ui.tickOwnedAnimations(scheduler, 12) == 1
+    check gains() == @[1'f32, 0.25'f32]
+    ui.scheduleOwnedAnimations(scheduler, 12)
+    check scheduler.nextDeadline.isNone
+    check ui.clearCustomPaintShaderFloat(panel, token, "u_gain")
+    check gains() == @[0.25'f32, 0.25'f32]
+
+  test "shader animation replacement, reduced motion, and unregistration":
+    let ui = initUiRoot()
+    let token = ui.registerCustomPaintShaderFilterTracked("pulse").get
+    let panel = ui.box(uiStyle([width(12), height(12), customPaint("pulse", cpsFilter)]))
+    let resolved = ui.resolvedUi()
+    let initial = ui.buildPaintCommands(resolved.styles, resolved.layout).filterIt(
+      it.kind == pcPushLayer and it.layerShaderFilter.material == "pulse")
+    check initial.len == 1
+    check initial[0].layerShaderFilter.parameters.isNil
+    let first = ui.animateCustomPaintShaderFloat(panel, token, "u_gain", 0, 0.5, 10, 0)
+    let second = ui.animateCustomPaintShaderFloat(panel, token, "u_gain", 0.5, 1, 10, 0)
+    check not ui.cancelOwnedAnimation(first)
+    var scheduler = initFrameScheduler()
+    ui.setReducedMotion(true)
+    check ui.tickOwnedAnimations(scheduler, 1) == 1
+    check not ui.cancelOwnedAnimation(second)
+    check scheduler.nextDeadline.isNone
+    let commands = ui.buildPaintCommands(resolved.styles, resolved.layout)
+    let filters = commands.filterIt(it.kind == pcPushLayer and
+      it.layerShaderFilter.material == "pulse")
+    check filters[0].layerShaderFilter.parameters[0].floatValue == 1
+    ui.setReducedMotion(false)
+    discard ui.animateCustomPaintShaderFloat(panel, token, "u_gain", 1, 0, 10, 2)
+    check ui.unregisterCustomPaintMaterial(token)
+    let replacement = ui.registerCustomPaintShaderFilterTracked("pulse").get
+    check ui.tickOwnedAnimations(scheduler, 3) == 0
+    check ui.activeAnimationOwners().len == 0
+    expect ValueError:
+      discard ui.animateCustomPaintShaderFloat(panel, token, "u_gain", 0, 1, 1, 3)
+    check not ui.clearCustomPaintShaderFloat(panel, replacement, "u_gain")
+    let restored = ui.buildPaintCommands(resolved.styles, resolved.layout).filterIt(
+      it.kind == pcPushLayer and it.layerShaderFilter.material == "pulse")
+    check restored[0].layerShaderFilter.parameters.isNil
+    discard ui.animateCustomPaintShaderFloat(panel, replacement, "u_gain", 0, 1, 10, 4)
+    var interaction: InteractionState
+    check ui.disposeSubtree(panel, interaction)
+    check ui.tickOwnedAnimations(scheduler, 5) == 0
+    ui.scheduleOwnedAnimations(scheduler, 5)
+    check scheduler.nextDeadline.isNone
 
   test "filters preserve rounded owner clips and masks":
     let ui = initUiRoot()

@@ -5,6 +5,8 @@ import ../runtime/gpu_direct_surface
 import ./[dirty_tiles, paint_command]
 
 type
+  PaintResourceRevisions = tuple[primary, fallback: uint64]
+
   RetainedDamagePlan* = object
     ## Backend-neutral result for one retained paint comparison.
     dirtyTiles*, totalTiles*: int
@@ -17,7 +19,7 @@ type
     grid: DirtyTileGrid
     previousCommands: seq[PaintCommand]
     previousBounds: seq[Option[Rect]]
-    previousResourceRevisions: seq[uint64]
+    previousResourceRevisions: seq[PaintResourceRevisions]
     initialized: bool
 
 proc initRetainedDamageTracker*(
@@ -47,20 +49,19 @@ proc reset*(
   ## Drops the retained snapshot after a target size or tile-policy change.
   tracker = initRetainedDamageTracker(width, height, tileSize)
 
-proc resourceRevision(command: PaintCommand): uint64 =
-  case command.kind
-  of pcDrawRasterSurface:
-    if command.rasterSurface.isNil: 0'u64
-    else: command.rasterSurface.revision
-  of pcDrawGpuDirectSurface:
-    command.gpuDirectSurface.presentedRevision
-  else:
-    0'u64
-
-proc resourceRevisions(commands: openArray[PaintCommand]): seq[uint64] =
-  result = newSeq[uint64](commands.len)
+proc resourceRevisions(commands: openArray[PaintCommand]): seq[PaintResourceRevisions] =
+  result = newSeq[PaintResourceRevisions](commands.len)
   for index, command in commands:
-    result[index] = command.resourceRevision
+    case command.kind
+    of pcDrawRasterSurface:
+      result[index].primary = command.rasterSurface.revision
+    of pcDrawGpuDirectSurface:
+      # The readback can complete on a different frame than direct publication.
+      result[index].fallback = command.gpuFallbackSurface.revision
+      if not command.gpuDirectSurface.isStale:
+        result[index].primary = command.gpuDirectSurface.presentedRevision
+    else:
+      discard
 
 proc markCommandDamage(
     grid: var DirtyTileGrid;
@@ -76,24 +77,33 @@ proc markCommandDamage(
 proc markRasterResourceDamage(
     grid: var DirtyTileGrid;
     commands: openArray[PaintCommand];
-    commandIndex: int
+    commandIndex: int;
+    previousRevision: uint64
 ): bool =
   let command = commands[commandIndex]
   if command.kind != pcDrawRasterSurface or command.rasterSurface.isNil or
       command.rasterRect.isEmpty:
     return false
-  let sourceWidth = command.rasterSurface.width
-  let sourceHeight = command.rasterSurface.height
-  if sourceWidth <= 0 or sourceHeight <= 0:
+  let source = command.rasterSourceRegion
+  if source.width <= 0 or source.height <= 0:
     return false
-  for dirty in command.rasterSurface.dirtyRegions:
+  var regions: seq[RasterRegion]
+  if not command.rasterSurface.collectDirtyRegionsSince(previousRevision, regions):
+    return false
+  for dirty in regions:
+    let x0 = max(dirty.x, source.x)
+    let y0 = max(dirty.y, source.y)
+    let x1 = min(dirty.x + dirty.width, source.x + source.width)
+    let y1 = min(dirty.y + dirty.height, source.y + source.height)
+    if x0 >= x1 or y0 >= y1:
+      continue
     let local = rect(
       command.rasterRect.x +
-        dirty.x.float32 / sourceWidth.float32 * command.rasterRect.w,
+        (x0 - source.x).float32 / source.width.float32 * command.rasterRect.w,
       command.rasterRect.y +
-        dirty.y.float32 / sourceHeight.float32 * command.rasterRect.h,
-      dirty.width.float32 / sourceWidth.float32 * command.rasterRect.w,
-      dirty.height.float32 / sourceHeight.float32 * command.rasterRect.h
+        (y0 - source.y).float32 / source.height.float32 * command.rasterRect.h,
+      (x1 - x0).float32 / source.width.float32 * command.rasterRect.w,
+      (y1 - y0).float32 / source.height.float32 * command.rasterRect.h
     )
     let resolved = commands.resolvedVisualBoundsFor(commandIndex, local)
     if resolved.isSome:
@@ -103,9 +113,11 @@ proc markRasterResourceDamage(
 proc plan*(
     tracker: var RetainedDamageTracker;
     commands: openArray[PaintCommand];
-    forceFullRepaint = false
+    forceFullRepaint: bool;
+    repaintRegions: openArray[Rect]
 ): RetainedDamagePlan =
   ## Compares and retains `commands`, returning regions that must be replayed.
+  ## Merges explicitly requested repaint regions with changes in the snapshot.
   ## Unbounded changes conservatively mark the complete target.
   if tracker.grid.width <= 0 or tracker.grid.height <= 0:
     raise newException(ValueError, "retained damage tracker is not initialized")
@@ -126,7 +138,9 @@ proc plan*(
         continue
       if not commandChanged and resourceChanged and
           commands[index].kind == pcDrawRasterSurface:
-        if not tracker.grid.markRasterResourceDamage(commands, index):
+        if not tracker.grid.markRasterResourceDamage(commands, index,
+            tracker.previousResourceRevisions[index].primary) and
+            not tracker.grid.markCommandDamage(commands[index], currentBounds[index]):
           fullRepaint = true
           break
         continue
@@ -152,6 +166,9 @@ proc plan*(
   if fullRepaint:
     tracker.grid.clear()
     tracker.grid.markAll()
+  else:
+    for region in repaintRegions:
+      discard tracker.grid.markDirty(region)
 
   result = RetainedDamagePlan(
     dirtyTiles: tracker.grid.dirtyTileCount,
@@ -163,3 +180,11 @@ proc plan*(
   tracker.previousBounds = move(currentBounds)
   tracker.previousResourceRevisions = move(currentResourceRevisions)
   tracker.initialized = true
+
+proc plan*(
+    tracker: var RetainedDamageTracker;
+    commands: openArray[PaintCommand];
+    forceFullRepaint = false
+): RetainedDamagePlan =
+  ## Returns the damage caused by changes to the retained paint snapshot.
+  tracker.plan(commands, forceFullRepaint, [])

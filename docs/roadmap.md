@@ -1038,15 +1038,33 @@ an enum-only API.
 
 ## GPU Canvas Capability
 
-Status: `Version 0.7.0 GPU foundation released on 2026-09-19; the Version 0.7
-patch line continues SDL/GPU offscreen-layer interop, broader real-GPU
-qualification, CPU filters, and Motion Scene work`
+Status: `Version 0.7.0 GPU foundation released on 2026-09-19. Current devel
+implements optional 2D GPU Canvas, batched Motion Scene, GPU filter chains,
+and opt-in SDL layer composition and Style filters on Linux EGL/OpenGL.
+Broader production qualification and further scene features remain open.`
 
-CBSS will support optional GPU-backed drawing inside the standard Canvas
+CBSS supports optional GPU-backed drawing inside the standard Canvas
 element. This is a capability for game scenes, charts, visualizations, image
 processing, and other custom drawing workloads; it is not a second renderer
 for normal CBSS buttons, text, or style properties. Normal UI retains one
 canonical visual contract.
+
+**Current GPU scope**
+
+| Area | Implemented | Remaining |
+| --- | --- | --- |
+| Canvas in ordinary UI | Bounded asynchronous readback, optional same-host direct presentation, opt-in zero-copy SDL EGL/OpenGL layer composition on Linux, and hybrid fallback. Mixed drawing uses SDL's output-pixel clip and skips GPU handoff for fully clipped draws. | Mixed-layer coverage beyond the tested Linux X11/EGL/OpenGL configuration |
+| Filters | Ordered GPU filter chains for Canvas, Motion Scene, and explicit raster or GPU inputs. Style subtrees support RGB matrices, bounded Gaussian blur, and packaged fragment shaders with typed parameters, up to four additional textures, owned float animations, bounded effect outsets, and CPU fallback on Linux EGL/OpenGL. SDL reuses eligible source textures across uniform-only frames. | Broader hardware qualification |
+| Motion Scene | Batched 2D shapes including rings, sectors and simple concave polygons, images and atlas sprites, transform and visibility tracks, and direct and filtered display | General paths and text as scene objects and further scene composition capabilities |
+| SDL3 drawing | Output-pixel coverage for solid backgrounds, borders and outlines, and Canvas path fills and strokes. Rounded affine layers, texture sampling, gradient repeats, solid fills, borders, and paths have pixel regression coverage at unit, uneven fractional, and doubled scales. | Wider desktop GPU and driver coverage |
+| Qualification | Linux X11/Mesa OpenGL pixel CI under ARC and ORC covers direct presentation, resize, bounded multi-producer load, Canvas readback cancellation and reuse after deferred close, and mixed SDL layers with Motion Scene and independent compute. On AMD RadeonSI OpenGL, two producers passed 256 cycles per buffering mode, cancellation, teardown and restart with 150 MiB and 200 MiB of RenderTarget allocations under ARC and ORC. AMD Renoir also covers Canvas teardown with retained targets, deferred shutdown of a shared filter output, hybrid recovery after a marked loss, mixed SDL/bgfx layers, and SDL3 drawing. Mock and bgfx NOOP tests cover device-loss recovery behavior. | More GPU/driver combinations, recovery from driver-reported device loss, and cancellation and teardown near device-wide GPU-memory limits |
+
+See the [GPU surface test matrix](gpu-surface-test-matrix.md) for the tested
+combinations and the remaining production qualification cases.
+
+SDL3 renderer reset notifications now trigger redraw of retained targets and,
+for a device reset, recreation of cached sampled textures. The software and
+OpenGL regressions inject both notifications and check the rebuilt UI pixels.
 
 The related ordinary-UI shader goal keeps that canonical contract: CBSS
 performs CPU-owned Style resolution, layout, text shaping, and normal paint
@@ -1068,12 +1086,16 @@ retains destination storage until completion; and rejects unsupported adapters
 before submission. `GpuCanvasSurface` adds a bounded multi-frame readback ring,
 non-blocking backpressure, ordered latest-frame publication, and explicit
 format/alpha normalization before exposing the result as a normal
-`RasterSurface`. `GpuDisplaySurface` now negotiates a direct same-device
+`RasterSurface`. It preflights the combined copy and readback budgets before
+starting either operation. `GpuDisplaySurface` now negotiates a direct same-device
 Texture/RenderTarget path and this deterministic fallback without changing the
 upper Canvas contract. A backend may advertise the direct path only when its
 paint compositor shares the producer's device and ordered queue.
 
-The planned standard GPU adapter is bgfx, with explicit resource, swapchain,
+Applications can also cap the persistent resource bytes charged across all
+namespaces on one host.
+
+The standard optional GPU adapter is bgfx, with explicit resource, swapchain,
 shader, synchronization, resize, device-loss, and presentation ownership.
 SDL3 continues to own windows, native handles, input, event integration, and
 the canonical CPU presentation path. The independent low-level bgfx Nim C99
@@ -1091,8 +1113,12 @@ qualified profile. The standard same-host compositor, restricted
 cross-namespace presentation binding, RenderTarget color-attachment resolution,
 rectangular clip/UV crop, bounded nested rounded-mask composition, typed
 same-host offscreen `RenderTarget` composition, and portable shader source
-contract are implemented. SDL texture-backed offscreen interop and real-GPU
-pixel qualification remain Version 0.7 work. A later wgpu-native adapter
+contract are implemented. An opt-in hybrid direct/readback display path now
+paints SDL texture-backed layers with completed raster pixels when direct
+offscreen composition is unsupported. The opt-in Linux EGL/OpenGL compositor
+draws into SDL-owned layers through shared textures and GPU fences. Linux Mesa
+CI and an AMD Renoir run cover this mixed-layer path. Broader GPU pixel
+qualification remains open. A later wgpu-native adapter
 may implement the same CBSS-owned contract, but it is no longer the standard
 provider or a release prerequisite.
 
@@ -1114,10 +1140,87 @@ against the actual storage resource stages, formats, and access directions
 before backend work.
 See [GPU Shader Authoring And Packaging](gpu-shaders.md).
 
+A same-host GPU RGB matrix pass now applies the immutable Canvas layer filter
+coefficients to sampled Texture or RenderTarget pixels and writes premultiplied
+RGBA8 output. This gives GPU-owned surfaces a bounded filter stage before
+direct display or asynchronous readback. An independent 4×5 GPU channel matrix
+can also transform RGBA together, including alpha derived from sampled color,
+in direct and chained passes. A bounded radius 0–16 separable Gaussian blur
+adds the first GPU spatial filter with an explicit sampled
+scratch target and premultiplied output. A same-host drop-shadow pass reuses
+that configurable blur,
+offsets and tints its alpha, and composites the original source above it.
+Bounded radius 0–8 GPU morphology adds component-wise dilation and erosion
+over premultiplied RGBA, directly or in ordered filter chains.
+A bounded 3×3 GPU convolution pass adds authored image kernels for sharpening
+and edge effects, with optional alpha convolution and ordered chaining.
+An alpha-mask pass multiplies a GPU-owned surface by another sampled surface's
+coverage while preserving premultiplied output. Direct and chained masks can
+invert coverage or blend its strength without rewriting the sampled image.
+They can derive coverage from sampled RGB luminance, with explicit straight,
+premultiplied, or opaque mask-alpha handling.
+Masks of different dimensions can be positioned, clipped, and scaled in the
+destination while keeping transparent coverage outside their bounds.
+Placed masks and foregrounds can now select nearest or linear GPU sampling
+through their materials, including when used in ordered filter chains.
+They can also crop source-pixel rectangles before placement, with linear
+sampling clamped inside each crop for texture-atlas use.
+An independent-alpha source-over pass now composites two sampled GPU surfaces
+into a premultiplied RenderTarget. Its filter-chain stage places an external
+foreground over the current GPU-owned result. Normal, multiply, screen,
+overlay, darken, lighten, color dodge, color burn, hard light, soft light,
+difference, and exclusion complete the twelve separable blend modes for
+GPU-owned surfaces. Hue, saturation, color, and luminosity add the four
+non-separable modes. All sixteen use source-over alpha and premultiplied output.
+Plus-lighter also adds clamped premultiplied color and alpha for GPU-owned
+surface cross-fades, in direct composition and filter chains.
+Direct composition and the filter-chain composite stage can scale foreground
+opacity without rewriting the sampled surface. They can also position, clip,
+and scale a foreground of different dimensions over a same-size backdrop.
+An ordered GPU filter chain now combines up to eight RGB or RGBA matrix,
+opacity, blur,
+shadow, morphology, convolution, alpha-mask, source-over, and RG displacement stages over three reusable
+scratch targets, carrying
+premultiplied alpha into each stage and producing a display-ready RenderTarget.
+The chain, direct blur, direct shadow, and direct morphology now preflight their complete work and
+view budgets before the first pass. An owned
+raster-filter display adapter now bridges published CPU
+`RasterSurface` revisions through partial GPU uploads, the filter chain, and
+the existing direct/readback display surface with bounded output buffering.
+The adapter checks combined upload, filter, and readback work before starting
+a changed frame, leaving the revision available for retry when the frame
+budget or readback ring is full.
+GPU-owned sampled images can also feed the chain before negotiated direct,
+readback, or hybrid UI display with combined budget and backpressure checks.
+A retained GPU-input filter display now owns reusable scratch and output
+targets, so repeated GPU image revisions can reach the same UI paths without
+caller-managed output rings.
+Same-size source replacement keeps its display and Style registrations while
+forcing one full upload of the new image before returning to dirty updates.
+Filter-chain replacement keeps those registrations and reprocesses the current
+raster without a redundant texture upload.
+Explicit refresh requests do the same when an external GPU input such as a mask
+changes while the raster revision stays fixed.
+The filtered raster can also serve as a Style-owned Custom Paint underlay,
+overlay, or alpha mask without an extra UI node. Underlays and overlays use
+direct/readback/hybrid presentation; masks use completed raster pixels in a
+readback or hybrid path. Collection invalidates only material consumers.
+Ordinary Style subtrees use a shared SDL offscreen target for RGB matrix,
+Gaussian blur, and packaged fragment filters on Linux EGL/OpenGL.
+
 Bounded static/dynamic instanced draws now carry 1–5 packed vec4 values per
 instance through the host and bgfx adapter, with typed vertex-shader inputs,
-subrange validation, and up to 65,536 instances per draw. Automatic Motion Scene
-snapshot uploads and timeline-to-GPU synchronization remain subsequent work.
+subrange validation, and up to 65,536 instances per draw. Motion Scene rectangle
+batches upload changed snapshot records and a reusable material owns their
+shader, pipeline, and quad resources. A revision-driven GPU Canvas attachment
+submits changed scenes, clears empty scenes, and publishes completed readbacks
+to ordinary UI paint. Typed Motion Timeline samples now share the UI frame
+scheduler with GPU readback polling, and paint invalidation waits for completed
+pixels.
+
+Motion Scene snapshots can also flow through an ordered GPU filter chain into
+a retained direct, readback, or hybrid UI display. The adapter reuses its source,
+scratch, and output targets and retries changed revisions after backpressure.
 
 CBSS will not claim exclusive ownership of the machine's GPU. A separate
 backend process may own an independent compute device and return bounded Blob,
@@ -1133,11 +1236,11 @@ window. A versioned `GpuHost` supports either CBSS-owned resources or a
 compatible application-owned host borrowed under explicit lifetime rules;
 ownership is never inferred. Independent Nim GPU packages retain cross-frame
 resources through budgeted owner-specific namespaces and submit work through
-the shared frame scheduler rather than creating another swapchain or hidden
-queue policy. Release qualification includes a same-process real-GPU fixture
-combining CBSS Motion rendering and an independent compute package, including
-device loss, cancellation, teardown order, version mismatch, and GPU-memory
-limits.
+the shared frame scheduler. The mixed-layer fixture combines CBSS Motion
+rendering and independent compute in one process and verifies that the scene
+survives compute namespace teardown. Linux Mesa CI and AMD Renoir cover that
+fixture. Recovery from an actual device loss and sustained GPU-memory
+pressure remain production qualification work.
 
 The complete staged plan, including GPU Canvas composition, visualization APIs,
 application compute coexistence, game UI, external engine integration, and
@@ -1255,17 +1358,23 @@ contract and do not duplicate the motion engine.
 
 ### CSS-Like Motion Scene
 
-Status: `CPU snapshots and typed timelines implemented; rounded-rectangle GPU
-instance encoding implemented; automatic GPU execution planned`
+Status: `CPU snapshots and typed timelines implemented; shape and image GPU
+instance upload, UI Canvas, direct and filtered display, and timeline
+scheduling implemented`
 
-The opt-in CPU reference now stores bounded immutable rounded-rectangle batches
-inside one Canvas, with stable IDs, affine/opacity/z-order properties, viewport
-clipping, inverse-transform picking, deterministic replacement, and cancellable
+The opt-in CPU reference now stores bounded immutable rectangle, ellipse, ring,
+sector, annular sector, line, triangle, simple polygon, and image batches inside
+one Canvas, with stable
+IDs, affine/opacity/z-order properties, viewport clipping, inverse-transform
+picking, deterministic replacement, and cancellable
 latest-request tokens. UI publication dirties only the Canvas's paint; a static
 scene requests no continuous frames. Typed numeric tracks reuse AnimationClock
 and FrameScheduler for easing, delay, finite repeats, pause/resume, and reduced
-motion. See [CPU Motion Scene](motion-scene.md) for the current API and remaining
-primitive and backend work.
+motion. The GPU path keeps image textures across revisions, supports atlas
+regions, per-object color tint, color, sector-angle, and local transform tracks,
+and timed sprite and visibility frames. It submits mixed shapes and images in
+paint order. See [CPU Motion Scene](motion-scene.md) for the current API and
+remaining primitive and backend work.
 
 CBSS will provide a retained Motion Scene inside Canvas for motion graphics,
 generative design, high-density charts, particles, sprites, and other visuals
@@ -1308,8 +1417,7 @@ Dependency order is deliberate:
    Nim packages rather than hard-coding an After Effects, chart, or game
    product into CBSS core.
 
-Implementation starts after declarative transitions, but these constraints
-apply immediately so transition work does not close the path:
+These constraints apply to the implemented CPU and bgfx Motion Scene paths.
 
 - UI transitions and Motion Scene tracks use one monotonic time model and
   compatible typed interpolation rules.
@@ -2245,9 +2353,9 @@ RasterSurface, direct/fallback display-surface, and typed shader-authoring
 baseline shipped in Version 0.7.0 on 2026-09-19. Remaining items continue in
 Version 0.7 patch releases.`
 
-Version 0.7 combines the CPU and GPU expression tracks so applications and
-component libraries receive one coherent visual release rather than separate
-backend-shaped feature sets. Its release gates are:
+Version 0.7 combines the CPU and GPU expression tracks. The original visual
+scope is listed below. [GPU Canvas Capability](#gpu-canvas-capability) tracks
+implemented GPU features and remaining production qualification.
 
 - complete CSS-inspired color authoring and defined interpolation behavior for
   gradients, transitions, Canvas, ICC-managed source colors, and GPU materials;
@@ -2324,8 +2432,11 @@ the GPU, clear ranges from retained zero buffers, chain compute passes without
 CPU staging, and retrieve only final output or diagnostics.
 Offscreen Canvas composition is implemented through `GpuCanvasSurface`, and
 `gpuVisualLayer` mounts it as a bounded underlay or overlay of an ordinary
-component without taking over events or accessibility. Typed Shader Builder
-authoring now maps bounded Nim expression graphs to deterministic bgfx source,
+component without taking over events or accessibility.
+Opt-in sampled RGBA8 GPU Canvas targets can now feed the ordered filter chain
+before asynchronous UI readback, with per-frame alpha-mode conversion.
+Typed Shader Builder authoring now maps bounded Nim expression graphs to
+deterministic bgfx source,
 and the append-only C ABI exposes the same graph through opaque handles and
 fixed-width expression IDs. Generated source is compiled only by build tools;
 the resulting artifact enters the existing retained Shader/Pipeline contract
@@ -2358,11 +2469,14 @@ partial host uploads for every shader access direction between frames, allowing
 persistent simulation fields to be restored or patched without rebuilding their
 resource namespace. Dynamic textures accept frame-budgeted full and
 rectangular updates, and `GpuRasterTexture` synchronizes retained
-`RasterSurface` revisions through borrowed dirty row spans with a bounded
-full-upload fallback when revisions are skipped. Device-loss recovery now
-includes deterministic per-namespace rebuild handlers, generation reporting,
-and rollback of partial
-resources from failed owners. A backend-neutral direct Texture/RenderTarget
+`RasterSurface` revisions through borrowed dirty row spans. Consumers can
+catch up across eight publications, with a full upload when the history
+expires or the merged regions exceed the configured limit. Each publication
+reuses the expired revision's region storage. The bgfx adapter copies only
+the dirty pixel rows into transfer memory, even when the source span has
+wide row padding. Device-loss recovery includes deterministic per-namespace
+rebuild handlers, generation reporting, and rollback of partial resources
+from failed owners. A backend-neutral direct Texture/RenderTarget
 surface now adds bounded double/triple buffering, presentation retention,
 latest-ready coalescing, paint-only invalidation, capability negotiation, and
 the existing asynchronous readback fallback. Direct submissions now carry a
@@ -2378,10 +2492,17 @@ now consumes final-window contexts and retained Texture/RenderTarget sources in
 the active presentation frame, including bounded antialiased nested rounded
 clips. GPU-native renderers can provide a typed compositor-owned offscreen
 `RenderTarget`; namespace, generation, dimensions, and feedback hazards are
-validated before submission. SDL texture-backed layer interop, declarative
-filter composition, and broader real-GPU qualification remain open Version 0.7
-work. Owned bgfx hosts
-now recreate the backend from their latest validated configuration after
+validated before submission. SDL texture-backed layers support hybrid readback
+fallback and opt-in zero-copy composition on Linux EGL/OpenGL. The same shared
+contexts can apply an RGB matrix, Gaussian blur, or a packaged typed fragment
+shader to a whole Style UI subtree with CPU fallback. Authored shaders can
+sample registered image textures and completed render targets. Float uniforms
+can use the owned UI animation clock with paint-only invalidation. Style
+shader filters support a declared logical-pixel outset, and SDL can reuse
+eligible unfiltered textures across uniform-only frames. Broader hardware
+qualification remains open.
+Owned bgfx hosts now recreate the backend
+from their latest validated configuration after
 device loss before deterministic namespace restoration begins; borrowed hosts
 continue to require recreation by their external owner.
 The CPU Canvas now fills retained concave and multi-contour `Path2D` geometry
@@ -2417,8 +2538,11 @@ C ABI `0x00010027` now supports copied RGB matrices in retained Canvas and
 Custom Paint command-sink layers, plus a paint-command matrix accessor.
 ABI `0x00010028` connects foreign Style filter callbacks to the same complete
 visual groups, with copied matrix results, typed parameters, identity fallback,
-and generation-safe provider lifetime. Spatial filters, GPU filter composition,
-and the broader Motion Scene remain open Version 0.7 work.
+and generation-safe provider lifetime. Spatial filters and ordered composition
+are implemented for explicit GPU inputs, including GPU Canvas and Motion Scene
+outputs. Ordinary Style-owned UI groups support RGB matrices, bounded Gaussian
+blur, and packaged shaders that sample the isolated group. Additional effects and general path and text objects in
+Motion Scene remain open.
 Backend-neutral named Custom Paint
 materials now connect ordinary Style declarations to bounded underlay and
 overlay command streams without adding nodes. `GpuCanvasSurface` can use that

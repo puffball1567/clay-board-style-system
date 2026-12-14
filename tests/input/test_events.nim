@@ -1,4 +1,4 @@
-import std/[options, sequtils, strutils, unittest]
+import std/[math, options, sequtils, strutils, unittest]
 
 import clay_board_style_system
 
@@ -706,6 +706,10 @@ suite "input events":
     check iekTextInput.eventDefinition.payload ==
       {epfText, epfFocusOwnership}
     check iekSubmit.eventDefinition.payload == {epfFormData}
+    check iekDrop.eventDefinition.payload ==
+      {epfPosition, epfButton, epfPointer, epfDragData,
+       epfDragOperations, epfDropOperation, epfDropDataEntry,
+       epfDragInputMethod}
     check iekPointerDown.eventDefinition.aliasCount == 2
     check iekPointerDown.eventDefinition.aliases ==
       [iekMouseDown, iekPointerDown]
@@ -878,9 +882,456 @@ suite "input events":
       iekDrop,
       iekDragEnd
     ]
+    for dispatch in move & up:
+      if dispatch.event.kind in {
+          iekDragStart, iekDrag, iekDragEnter, iekDragOver,
+          iekDrop, iekDragEnd
+      }:
+        check dispatch.dragInputMethod == some(dimPointer)
     check dragLocal.isSome
     check dragLocal.get.x == 65
     check dragLocal.get.y == 2
+
+  test "pressed source data reaches drag and drop events and then clears":
+    var tree = initTree()
+    let root = tree.addBox(id = "root")
+    let source = tree.addBox(parent = some(root), id = "source")
+    let target = tree.addBox(parent = some(root), id = "target")
+    let regions = @[
+      HitRegion(node: root, rect: rect(0, 0, 140, 40), zIndex: 0),
+      HitRegion(node: source, rect: rect(10, 8, 40, 20), zIndex: 1),
+      HitRegion(node: target, rect: rect(70, 8, 40, 20), zIndex: 1)
+    ]
+    var builder = initFormDataBuilder()
+    builder.addText("text/plain", "card-7")
+    builder.addBlob("application/octet-stream", newBlob([byte 1, 2, 3]))
+    let data = builder.finish()
+    var state = initInteractionState()
+
+    check not state.setDragData(source, data)
+    discard state.processInput(tree, regions, pointerDownEvent(vec2(12, 10)))
+    check not state.setDragData(target, data)
+    check state.setDragData(source, data)
+    let moved = state.processInput(tree, regions, pointerMoveEvent(vec2(75, 10)))
+    check not state.setDragData(source, FormData())
+    let released = state.processInput(tree, regions, pointerUpEvent(vec2(75, 10)))
+    check state.dragData.isNone
+    var registry = initEventRegistry()
+    var dropSeen = false
+    registry.onDrop(target, proc(event: DispatchResult): EventOutcome =
+      dropSeen = event.dragData.isSome and
+        event.dragData.get.values("text/plain")[0].text == "card-7"
+      handledEvent()
+    )
+    discard registry.handle(released)
+    check dropSeen
+
+    var kinds: seq[InputEventKind] = @[]
+    for dispatch in moved & released:
+      if dispatch.event.kind in {
+          iekDragStart, iekDrag, iekDragEnter, iekDragOver,
+          iekDrop, iekDragEnd
+      }:
+        kinds.add dispatch.event.kind
+        check dispatch.dragData.isSome
+        check dispatch.formData.isNone
+        let snapshot = dispatch.dragData.get
+        check snapshot.values("text/plain")[0].text == "card-7"
+        check snapshot.values("application/octet-stream")[0].blob.readAll(3) ==
+          @[byte 1, 2, 3]
+    check kinds == @[
+      iekDragStart, iekDrag, iekDragEnter, iekDragOver,
+      iekDrop, iekDragEnd
+    ]
+
+    discard state.processInput(tree, regions, pointerDownEvent(vec2(12, 10)))
+    let withoutData = state.processInput(tree, regions, pointerMoveEvent(vec2(75, 10)))
+    check withoutData.anyIt(it.event.kind == iekDragStart)
+    check withoutData.allIt(it.dragData.isNone)
+
+  test "canceled drag retains data on exit and end but releases it from state":
+    var tree = initTree()
+    let source = tree.addBox(id = "source")
+    let regions = @[HitRegion(
+      node: source, rect: rect(0, 0, 100, 40), zIndex: 0
+    )]
+    var state = initInteractionState()
+    var builder = initFormDataBuilder()
+    let emptyData = builder.finish()
+    discard state.processInput(tree, regions, pointerDownEvent(vec2(10, 10)))
+    check state.setDragData(source, emptyData)
+    check state.setDragOperations(source, {dgoCopy})
+    discard state.processInput(tree, regions, pointerMoveEvent(vec2(20, 10)))
+    check state.acceptDropOperation(source, dgoCopy)
+    let canceled = state.processInput(tree, regions,
+      positionedEvent(iekPointerCancel, vec2(20, 10)))
+    check state.dragData.isNone
+    check state.dragOperations.isNone
+    check state.dropOperation.isNone
+    check state.dropDataEntry.isNone
+    check canceled.anyIt(it.event.kind == iekDragLeave and it.dragData.isSome)
+    check canceled.anyIt(it.event.kind == iekDragExit and it.dragData.isSome)
+    check canceled.anyIt(it.event.kind == iekDragEnd and it.dragData.isSome)
+    check canceled.allIt(it.event.kind != iekDrop)
+    for dispatch in canceled:
+      if dispatch.dragData.isSome:
+        check dispatch.dragData.get.len == 0
+      if dispatch.event.kind == iekDragEnd:
+        check dispatch.dropOperation.isNone
+        check dispatch.dropDataEntry.isNone
+
+  test "drag feedback follows negotiated operations and clears on exit":
+    var tree = initTree()
+    let root = tree.addBox(id = "root")
+    let source = tree.addBox(parent = some(root), id = "source")
+    let target = tree.addBox(parent = some(root), id = "target")
+    let regions = @[
+      HitRegion(node: source, rect: rect(0, 0, 40, 30), zIndex: 1),
+      HitRegion(node: target, rect: rect(70, 0, 40, 30), zIndex: 1)
+    ]
+    var state = initInteractionState()
+    check state.dragFeedback == dgfNone
+    discard state.processInput(tree, regions, pointerDownEvent(vec2(10, 10)))
+    check state.setDragOperations(source, {dgoCopy, dgoMove, dgoLink})
+    discard state.processInput(tree, regions, pointerMoveEvent(vec2(80, 10)))
+    check state.dragFeedback == dgfNoDrop
+    check state.acceptDropOperation(target, dgoCopy)
+    check state.dragFeedback == dgfCopy
+    check state.acceptDropOperation(target, dgoMove)
+    check state.dragFeedback == dgfMove
+    check state.acceptDropOperation(target, dgoLink)
+    check state.dragFeedback == dgfLink
+    check state.declineDropOperation(target)
+    check state.dragFeedback == dgfNoDrop
+    check state.acceptDropOperation(target, dgoCopy)
+    discard state.processInput(tree, regions, pointerMoveEvent(vec2(150, 10)))
+    check state.dragFeedback == dgfNoDrop
+    discard state.processInput(tree, regions, pointerUpEvent(vec2(150, 10)))
+    check state.dragFeedback == dgfNone
+
+    discard state.processInput(tree, regions, pointerDownEvent(vec2(10, 10)))
+    discard state.processInput(tree, regions, pointerMoveEvent(vec2(80, 10)))
+    check state.dragFeedback == dgfNone
+    discard state.processInput(tree, regions, pointerUpEvent(vec2(80, 10)))
+
+  test "drop target selects a matching typed drag data entry":
+    var tree = initTree()
+    let root = tree.addBox(id = "root")
+    let source = tree.addBox(parent = some(root), id = "source")
+    let target = tree.addBox(parent = some(root), id = "target")
+    let regions = @[
+      HitRegion(node: root, rect: rect(0, 0, 140, 40), zIndex: 0),
+      HitRegion(node: source, rect: rect(10, 8, 40, 20), zIndex: 1),
+      HitRegion(node: target, rect: rect(70, 8, 40, 20), zIndex: 1)
+    ]
+    var state = initInteractionState()
+    var builder = initFormDataBuilder()
+    builder.addText("text/plain", "label")
+    builder.addBlob("image/png", newBlob([byte 1, 2, 3], "image/png"))
+    let data = builder.finish()
+
+    discard state.processInput(tree, regions, pointerDownEvent(vec2(12, 10)))
+    check state.setDragOperations(source, {dgoCopy})
+    check not state.acceptDropDataEntry(target, dgoCopy, "image/png", fdvBlob)
+    check state.setDragData(source, data)
+    discard state.processInput(tree, regions, pointerMoveEvent(vec2(75, 10)))
+    check not state.acceptDropDataEntry(source, dgoCopy, "image/png", fdvBlob)
+    check not state.acceptDropDataEntry(target, dgoMove, "image/png", fdvBlob)
+    check not state.acceptDropDataEntry(target, dgoCopy, "image/jpeg", fdvBlob)
+    check not state.acceptDropDataEntry(target, dgoCopy, "image/png", fdvText)
+    check state.dropOperation.isNone
+    check state.acceptDropDataEntry(target, dgoCopy, "image/png", fdvBlob)
+    check state.dropOperation == some(dgoCopy)
+    check state.dropDataEntry.isSome
+    check state.dropDataEntry.get.name == "image/png"
+    check state.dropDataEntry.get.kind == fdvBlob
+    check state.dropDataEntry.get.blob.readAll(3) == @[byte 1, 2, 3]
+    check state.declineDropOperation(target)
+    check state.dropDataEntry.isNone
+    check state.acceptDropDataEntry(target, dgoCopy, "image/png", fdvBlob)
+    discard state.processInput(tree, regions, pointerMoveEvent(vec2(76, 10)))
+    check state.dropDataEntry.isNone
+    check state.acceptDropDataEntry(target, dgoCopy, "image/png", fdvBlob)
+
+    let released = state.processInput(tree, regions, pointerUpEvent(vec2(76, 10)))
+    for dispatch in released:
+      if dispatch.event.kind in {iekDrop, iekDragEnd}:
+        check dispatch.dropOperation == some(dgoCopy)
+        check dispatch.dropDataEntry.isSome
+        check dispatch.dropDataEntry.get.name == "image/png"
+        check dispatch.dropDataEntry.get.kind == fdvBlob
+        check dispatch.dropDataEntry.get.blob.readAll(3) == @[byte 1, 2, 3]
+    check state.dropDataEntry.isNone
+
+    discard state.processInput(tree, regions, pointerDownEvent(vec2(12, 10)))
+    check state.setDragOperations(source, {dgoCopy})
+    check state.setDragData(source, data)
+    discard state.processInput(tree, regions, pointerMoveEvent(vec2(75, 10)))
+    check state.acceptDropDataEntry(target, dgoCopy, "image/png", fdvBlob)
+    check state.acceptDropOperation(target, dgoCopy)
+    check state.dropDataEntry.isNone
+    let operationOnly = state.processInput(tree, regions,
+      pointerUpEvent(vec2(75, 10)))
+    check operationOnly.anyIt(it.event.kind == iekDrop and
+      it.dropOperation == some(dgoCopy) and it.dropDataEntry.isNone)
+
+  test "keyboard drag follows focus and completes an accepted typed drop":
+    var tree = initTree()
+    let root = tree.addBox(id = "root")
+    let source = tree.addBox(parent = some(root), id = "source")
+    let target = tree.addBox(parent = some(root), id = "target")
+    var state = initInteractionState()
+    var builder = initFormDataBuilder()
+    builder.addText("text/plain", "card-9")
+    let data = builder.finish()
+    check state.startKeyboardDrag(tree, source, {dgoMove}, some(data)).isNone
+    discard state.setFocusedTarget(some(source))
+    let started = state.startKeyboardDrag(tree, source, {dgoMove}, some(data))
+    check started.isSome
+    check started.get.event.kind == iekDragStart
+    check started.get.dragInputMethod == some(dimKeyboard)
+    check started.get.dragData.isSome
+    check started.get.event.position.isNone
+    check state.keyboardDragging
+    check state.startKeyboardDrag(tree, source, {dgoCopy}).isNone
+
+    discard state.setFocusedTarget(some(target))
+    var registry = initEventRegistry()
+    registry.onDragOver(target, proc(event: DispatchResult): EventOutcome =
+      check event.dragInputMethod == some(dimKeyboard)
+      check event.dragOperations == some({dgoMove})
+      check state.acceptDropDataEntry(
+        target, dgoMove, "text/plain", fdvText
+      )
+      handledEvent()
+    )
+    let moved = state.advanceKeyboardDrag(tree)
+    check moved.mapIt(it.event.kind) ==
+      @[iekDrag, iekDragEnter, iekDragOver]
+    discard registry.handle(moved)
+    let completed = state.finishKeyboardDrag(tree)
+    check completed.mapIt(it.event.kind) == @[iekDrop, iekDragEnd]
+    check completed[0].target == some(target)
+    check completed[1].target == some(source)
+    for dispatch in completed:
+      check dispatch.dragInputMethod == some(dimKeyboard)
+      check dispatch.dropOperation == some(dgoMove)
+      check dispatch.dropDataEntry.isSome
+      check dispatch.dropDataEntry.get.text == "card-9"
+    check not state.keyboardDragging
+    check state.dragData.isNone
+    check state.dragOperations.isNone
+    check state.dropOperation.isNone
+    check state.finishKeyboardDrag(tree).len == 0
+
+  test "keyboard drag rejects stale focus and pointer input cancels it":
+    var tree = initTree()
+    let root = tree.addBox(id = "root")
+    let source = tree.addBox(parent = some(root), id = "source")
+    let target = tree.addBox(parent = some(root), id = "target")
+    let regions = @[
+      HitRegion(node: root, rect: rect(0, 0, 120, 40), zIndex: 0),
+      HitRegion(node: source, rect: rect(5, 5, 40, 30), zIndex: 1),
+      HitRegion(node: target, rect: rect(70, 5, 40, 30), zIndex: 1)
+    ]
+    var state = initInteractionState()
+    discard state.setFocusedTarget(some(source))
+    check state.startKeyboardDrag(tree, source, {dgoCopy}).isSome
+    discard state.setFocusedTarget(some(target))
+    discard state.advanceKeyboardDrag(tree)
+    check state.acceptDropOperation(target, dgoCopy)
+    discard state.setFocusedTarget(some(source))
+    let stale = state.finishKeyboardDrag(tree)
+    check stale.len == 1
+    check stale[0].event.kind == iekDragEnd
+    check stale[0].dropOperation.isNone
+
+    check state.startKeyboardDrag(tree, source, {dgoCopy}).isSome
+    discard state.setFocusedTarget(some(target))
+    discard state.advanceKeyboardDrag(tree)
+    check state.acceptDropOperation(target, dgoCopy)
+    let interrupted = state.processInput(
+      tree, regions, pointerDownEvent(vec2(75, 10))
+    )
+    check interrupted.anyIt(it.event.kind == iekDragLeave and
+      it.dragInputMethod == some(dimKeyboard))
+    check interrupted.anyIt(it.event.kind == iekDragEnd and
+      it.dropOperation.isNone and it.dragInputMethod == some(dimKeyboard))
+    check interrupted.anyIt(it.event.kind == iekPointerDown)
+    check interrupted.allIt(it.event.kind != iekDrop)
+    check not state.keyboardDragging
+    check state.dragOperations.isNone
+    discard state.processInput(tree, regions, pointerUpEvent(vec2(75, 10)))
+
+    tree.setInert(target)
+    discard state.setFocusedTarget(some(source))
+    check state.startKeyboardDrag(tree, source, {dgoCopy}).isSome
+    discard state.setFocusedTarget(some(target))
+    let inert = state.advanceKeyboardDrag(tree)
+    check inert.allIt(it.event.kind != iekDragOver)
+    check state.finishKeyboardDrag(tree).allIt(it.event.kind != iekDrop)
+
+    discard state.setFocusedTarget(some(source))
+    check state.startKeyboardDrag(tree, source, {dgoCopy}).isSome
+    tree.addState(source, esDisabled)
+    let disabledSource = state.advanceKeyboardDrag(tree)
+    check disabledSource.anyIt(it.event.kind == iekDragEnd)
+    check not state.keyboardDragging
+
+  test "drop target negotiates a source offered operation":
+    var tree = initTree()
+    let root = tree.addBox(id = "root")
+    let source = tree.addBox(parent = some(root), id = "source")
+    let target = tree.addBox(parent = some(root), id = "target")
+    let regions = @[
+      HitRegion(node: root, rect: rect(0, 0, 140, 40), zIndex: 0),
+      HitRegion(node: source, rect: rect(10, 8, 40, 20), zIndex: 1),
+      HitRegion(node: target, rect: rect(70, 8, 40, 20), zIndex: 1)
+    ]
+    var state = initInteractionState()
+    var builder = initFormDataBuilder()
+    builder.addText("text/plain", "card-7")
+    let data = builder.finish()
+    var registry = initEventRegistry()
+    var overSeen = false
+    var dropSeen = false
+    registry.onDragOver(target, proc(event: DispatchResult): EventOutcome =
+      overSeen = true
+      check event.dragOperations == some({dgoCopy, dgoMove})
+      check event.dragData.isSome
+      check not state.acceptDropOperation(target, dgoLink)
+      check not state.acceptDropOperation(source, dgoMove)
+      check state.acceptDropOperation(target, dgoMove)
+      handledEvent()
+    )
+    registry.onDrop(target, proc(event: DispatchResult): EventOutcome =
+      dropSeen = true
+      check event.dropOperation == some(dgoMove)
+      handledEvent()
+    )
+
+    check not state.setDragOperations(source, {dgoCopy})
+    discard state.processInput(tree, regions, pointerDownEvent(vec2(12, 10)))
+    check state.setDragOperations(source, {dgoCopy, dgoMove})
+    check state.setDragData(source, data)
+    check not state.acceptDropOperation(target, dgoMove)
+    let moved = state.processInput(tree, regions, pointerMoveEvent(vec2(75, 10)))
+    check moved.anyIt(it.event.kind == iekDragStart and
+      it.dragOperations == some({dgoCopy, dgoMove}))
+    check not state.setDragOperations(source, {dgoLink})
+    discard registry.handle(moved)
+    check overSeen
+    check state.dropOperation == some(dgoMove)
+
+    let released = state.processInput(tree, regions, pointerUpEvent(vec2(75, 10)))
+    check released.anyIt(it.event.kind == iekDrop and
+      it.target == some(target) and it.dropOperation == some(dgoMove) and
+      it.dragData.isSome)
+    check released.anyIt(it.event.kind == iekDragEnd and
+      it.target == some(source) and it.dropOperation == some(dgoMove))
+    discard registry.handle(released)
+    check dropSeen
+    check state.dragOperations.isNone
+    check state.dropOperation.isNone
+
+  test "negotiated drops require current target acceptance":
+    var tree = initTree()
+    let root = tree.addBox(id = "root")
+    let source = tree.addBox(parent = some(root), id = "source")
+    let oldTarget = tree.addBox(parent = some(root), id = "old")
+    let newTarget = tree.addBox(parent = some(root), id = "new")
+    let regions = @[
+      HitRegion(node: root, rect: rect(0, 0, 160, 40), zIndex: 0),
+      HitRegion(node: source, rect: rect(10, 8, 30, 20), zIndex: 1),
+      HitRegion(node: oldTarget, rect: rect(60, 8, 30, 20), zIndex: 1),
+      HitRegion(node: newTarget, rect: rect(110, 8, 30, 20), zIndex: 1)
+    ]
+    var state = initInteractionState()
+    discard state.processInput(tree, regions, pointerDownEvent(vec2(12, 10)))
+    check state.setDragOperations(source, {dgoCopy})
+    discard state.processInput(tree, regions, pointerMoveEvent(vec2(65, 10)))
+    check state.acceptDropOperation(oldTarget, dgoCopy)
+    check state.declineDropOperation(oldTarget)
+    check state.dropOperation.isNone
+    check state.acceptDropOperation(oldTarget, dgoCopy)
+    let releasedElsewhere = state.processInput(tree, regions,
+      pointerUpEvent(vec2(115, 10)))
+    check releasedElsewhere.anyIt(it.event.kind == iekDragEnter and
+      it.target == some(newTarget))
+    check releasedElsewhere.allIt(it.event.kind != iekDrop)
+    check releasedElsewhere.anyIt(it.event.kind == iekDragEnd and
+      it.dropOperation.isNone)
+
+    discard state.processInput(tree, regions, pointerDownEvent(vec2(12, 10)))
+    check state.setDragOperations(source, {})
+    discard state.processInput(tree, regions, pointerMoveEvent(vec2(65, 10)))
+    check not state.acceptDropOperation(oldTarget, dgoCopy)
+    let emptyOffer = state.processInput(tree, regions,
+      pointerUpEvent(vec2(65, 10)))
+    check emptyOffer.allIt(it.event.kind != iekDrop)
+
+    discard state.processInput(tree, regions, pointerDownEvent(vec2(12, 10)))
+    check state.setDragOperations(source, {dgoCopy})
+    discard state.processInput(tree, regions, pointerMoveEvent(vec2(65, 10)))
+    check state.acceptDropOperation(oldTarget, dgoCopy)
+    discard state.processInput(tree, regions, pointerMoveEvent(vec2(66, 10)))
+    check state.dropOperation.isNone
+    let notRenewed = state.processInput(tree, regions,
+      pointerUpEvent(vec2(66, 10)))
+    check notRenewed.allIt(it.event.kind != iekDrop)
+
+    var builder = initFormDataBuilder()
+    builder.addText("text/plain", "card-7")
+    let data = builder.finish()
+    discard state.processInput(tree, regions, pointerDownEvent(vec2(12, 10)))
+    check state.setDragData(source, data)
+    check state.setDragOperations(source, {dgoCopy})
+    check state.clearDragOperations(source)
+    discard state.processInput(tree, regions, pointerMoveEvent(vec2(65, 10)))
+    let legacy = state.processInput(tree, regions, pointerUpEvent(vec2(65, 10)))
+    check legacy.anyIt(it.event.kind == iekDrop and
+      it.dropOperation.isNone and it.dragData.isSome)
+
+    discard state.processInput(tree, regions, pointerDownEvent(vec2(12, 10)))
+    check state.setDragData(source, data)
+    check state.setDragOperations(source, {dgoCopy})
+    state.clearDragData()
+    check state.dragData.isNone
+    check state.dragOperations == some({dgoCopy})
+    discard state.processInput(tree, regions, pointerMoveEvent(vec2(65, 10)))
+    check state.acceptDropOperation(oldTarget, dgoCopy)
+    let withoutData = state.processInput(tree, regions,
+      pointerUpEvent(vec2(65, 10)))
+    check withoutData.anyIt(it.event.kind == iekDrop and
+      it.dropOperation == some(dgoCopy) and it.dragData.isNone)
+
+  test "disabled and inert targets cannot complete a negotiated drop":
+    var tree = initTree()
+    let root = tree.addBox(id = "root")
+    let source = tree.addBox(parent = some(root), id = "source")
+    let target = tree.addBox(parent = some(root), id = "target")
+    let regions = @[
+      HitRegion(node: root, rect: rect(0, 0, 140, 40), zIndex: 0),
+      HitRegion(node: source, rect: rect(10, 8, 40, 20), zIndex: 1),
+      HitRegion(node: target, rect: rect(70, 8, 40, 20), zIndex: 1)
+    ]
+    var state = initInteractionState()
+    for inert in [false, true]:
+      discard state.processInput(tree, regions, pointerDownEvent(vec2(12, 10)))
+      check state.setDragOperations(source, {dgoMove})
+      discard state.processInput(tree, regions, pointerMoveEvent(vec2(75, 10)))
+      check state.acceptDropOperation(target, dgoMove)
+      if inert:
+        tree.setInert(target)
+      else:
+        tree.setState(target, esDisabled, true)
+      let released = state.processInput(tree, regions,
+        pointerUpEvent(vec2(75, 10)))
+      check released.allIt(it.event.kind != iekDrop)
+      check released.anyIt(it.event.kind == iekDragEnd and
+        it.dropOperation.isNone)
+      tree.setInert(target, false)
+      tree.setState(target, esDisabled, false)
 
   test "small pointer jitter keeps a click and does not start dragging":
     var tree = initTree()
@@ -896,8 +1347,103 @@ suite "input events":
     let move = state.processInput(tree, regions, pointerMoveEvent(vec2(14, 11)))
     let up = state.processInput(tree, regions, pointerUpEvent(vec2(14, 11)))
 
-    check move.allIt(it.event.kind notin {iekDragStart, iekDrag})
+    check move.allIt(it.event.kind notin {
+      iekDragStart, iekDrag, iekDragEnter, iekDragOver,
+      iekDragLeave, iekDragExit
+    })
+    check state.dragOverTarget.isNone
     check up.anyIt(it.event.kind == iekClick)
+
+  test "drag threshold can be tuned per interaction state":
+    var tree = initTree()
+    let source = tree.addBox(id = "source")
+    let regions = @[HitRegion(
+      node: source, rect: rect(0, 0, 100, 40), zIndex: 0
+    )]
+    var state = initInteractionState()
+    check state.dragStartDistance == dragStartThreshold
+    expect ValueError:
+      state.setDragStartDistance(0)
+    expect ValueError:
+      state.setDragStartDistance(-1)
+    expect ValueError:
+      state.setDragStartDistance(Inf.float32)
+    expect ValueError:
+      state.setDragStartDistance(NaN.float32)
+    check state.dragStartDistance == dragStartThreshold
+
+    state.setDragStartDistance(8)
+    discard state.processInput(tree, regions, pointerDownEvent(vec2(10, 10)))
+    let below = state.processInput(tree, regions, pointerMoveEvent(vec2(14, 13)))
+    check below.allIt(it.event.kind != iekDragStart)
+    let boundary = state.processInput(tree, regions, pointerMoveEvent(vec2(14, 14)))
+    check boundary.anyIt(it.event.kind == iekDragStart and it.target == some(source))
+    let released = state.processInput(tree, regions, pointerUpEvent(vec2(14, 14)))
+    check released.anyIt(it.event.kind == iekDragEnd)
+
+    state.setDragStartDistance(2)
+    discard state.processInput(tree, regions, pointerDownEvent(vec2(10, 10)))
+    let shorter = state.processInput(tree, regions, pointerMoveEvent(vec2(11, 11)))
+    check shorter.anyIt(it.event.kind == iekDragStart)
+
+  test "secondary button movement does not start a drag":
+    var tree = initTree()
+    let source = tree.addBox(id = "source")
+    let regions = @[HitRegion(
+      node: source, rect: rect(0, 0, 100, 40), zIndex: 0
+    )]
+    var state = initInteractionState()
+    discard state.processInput(tree, regions, pointerDownEvent(vec2(10, 10), 3))
+    let moved = state.processInput(tree, regions, pointerMoveEvent(vec2(30, 10)))
+    let released = state.processInput(tree, regions, pointerUpEvent(vec2(30, 10), 3))
+    check moved.allIt(it.event.kind notin {iekDragStart, iekDrag, iekDragOver})
+    check released.allIt(it.event.kind notin {iekDrop, iekDragEnd})
+    check state.dragTarget.isNone
+
+    discard state.processInput(tree, regions, pointerDownEvent(vec2(10, 10), 1))
+    let primary = state.processInput(tree, regions, pointerMoveEvent(vec2(30, 10)))
+    check primary.anyIt(it.event.kind == iekDragStart)
+
+  test "release uses the current physical drop target and clears the old one":
+    var tree = initTree()
+    let root = tree.addBox(id = "root")
+    let source = tree.addBox(parent = some(root), id = "source")
+    let oldTarget = tree.addBox(parent = some(root), id = "old")
+    let newTarget = tree.addBox(parent = some(root), id = "new")
+    let regions = @[
+      HitRegion(node: root, rect: rect(0, 0, 160, 40), zIndex: 0),
+      HitRegion(node: source, rect: rect(10, 8, 30, 20), zIndex: 1),
+      HitRegion(node: oldTarget, rect: rect(60, 8, 30, 20), zIndex: 1),
+      HitRegion(node: newTarget, rect: rect(110, 8, 30, 20), zIndex: 1)
+    ]
+    var state = initInteractionState()
+    discard state.processInput(tree, regions, pointerDownEvent(vec2(12, 10)))
+    discard state.capturePointer(source)
+    discard state.processInput(tree, regions, pointerMoveEvent(vec2(65, 10)))
+    check state.dragOverTarget == some(oldTarget)
+    let released = state.processInput(tree, regions,
+      pointerUpEvent(vec2(115, 10)))
+    check released.anyIt(it.event.kind == iekDragLeave and
+      it.target == some(oldTarget))
+    check released.anyIt(it.event.kind == iekDragEnter and
+      it.target == some(newTarget))
+    check released.anyIt(it.event.kind == iekDrop and
+      it.target == some(newTarget) and it.local == some(vec2(5, 2)))
+    check released.allIt(it.event.kind != iekDrop or
+      it.target != some(oldTarget))
+    check released.anyIt(it.event.kind == iekDragEnd and
+      it.target == some(source))
+    check state.dragOverTarget.isNone
+
+    discard state.processInput(tree, regions, pointerDownEvent(vec2(12, 10)))
+    discard state.processInput(tree, regions, pointerMoveEvent(vec2(65, 10)))
+    let outside = state.processInput(tree, regions,
+      pointerUpEvent(vec2(180, 10)))
+    check outside.anyIt(it.event.kind == iekDragLeave and
+      it.target == some(oldTarget))
+    check outside.allIt(it.event.kind != iekDrop)
+    check outside.anyIt(it.event.kind == iekDragEnd and
+      it.target == some(source))
 
   test "pointer cancel releases pressed drag and capture state":
     var tree = initTree()
@@ -918,6 +1464,13 @@ suite "input events":
     check state.dragTarget.isNone
     check state.dragOverTarget.isNone
     check state.pointerCaptureTarget.isNone
+    check cancelled.anyIt(it.event.kind == iekDragLeave and
+      it.target == some(source))
+    check cancelled.anyIt(it.event.kind == iekDragExit and
+      it.target == some(source))
+    check cancelled.anyIt(it.event.kind == iekDragEnd and
+      it.target == some(source))
+    check cancelled.allIt(it.event.kind != iekDrop)
     check cancelled.anyIt(it.event.kind == iekLostPointerCapture)
 
   test "pointer capture routes pointer events to captured target":

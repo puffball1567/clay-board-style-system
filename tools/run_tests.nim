@@ -4,6 +4,7 @@ const excludedTests = [
   "tests/backends/test_bgfx_adapter_compile.nim",
   "tests/backends/test_bgfx_direct_pixels.nim",
   "tests/backends/test_bgfx_host_noop.nim",
+  "tests/backends/test_bgfx_sdl_gl_sharing.nim",
   "tests/backends/test_shaderc_integration.nim",
   "tests/integration/atspi_linux_fixture.nim",
   "tests/integration/test_sdl3_large_paste.nim",
@@ -23,8 +24,10 @@ const portableExcludedTests = [
   "tests/backends/test_sdl3_pen_input.nim",
   "tests/backends/test_sdl3_stream_wake.nim",
   "tests/backends/test_sdl3_text_event_guard.nim",
+  "tests/backends/test_sdl3_wheel_coalescing.nim",
   "tests/integration/test_demo_layout.nim",
   "tests/integration/test_luxury_hotel_responsive.nim",
+  "tests/integration/test_sdl3_form_window.nim",
   "tests/integration/test_sdl3_navigation.nim",
   "tests/integration/test_sdl3_transform_render.nim",
   "tests/testing/test_sdl3_wayland_driver.nim"

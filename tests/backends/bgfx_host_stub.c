@@ -13,10 +13,14 @@ static uint32_t cbss_last_instance_count;
 static bool cbss_initialized;
 static uint32_t cbss_shutdown_count;
 static uint32_t cbss_frame_count;
+static uint8_t cbss_last_frame_flags;
+static uint32_t cbss_touch_count;
 static uint32_t cbss_reset_count;
 static uint32_t cbss_submit_count;
 static uint32_t cbss_dispatch_count;
 static uint32_t cbss_view_rect_count;
+static uint32_t cbss_sequential_view_count;
+static uint32_t cbss_reset_view_count;
 static uint32_t cbss_view_scissor_count;
 static uint32_t cbss_view_clear_count;
 static uint32_t cbss_view_frame_buffer_count;
@@ -161,8 +165,14 @@ const bgfx_caps_t* bgfx_get_caps(void)
 
 uint32_t bgfx_frame(uint8_t flags)
 {
-    (void)flags;
+    cbss_last_frame_flags = flags;
     return ++cbss_frame_count;
+}
+
+void bgfx_touch(bgfx_view_id_t id)
+{
+    (void)id;
+    ++cbss_touch_count;
 }
 
 void bgfx_reset(uint32_t flags, const bgfx_swap_chain_t* swap_chain)
@@ -511,6 +521,20 @@ bgfx_frame_buffer_handle_t bgfx_create_frame_buffer(
     return handle;
 }
 
+bgfx_frame_buffer_handle_t bgfx_create_frame_buffer_from_handles(
+    uint8_t num, const bgfx_texture_handle_t* handles, bool destroy_texture)
+{
+    (void)destroy_texture;
+    bgfx_frame_buffer_handle_t handle = { UINT16_MAX };
+    if (cbss_initialized && num == 1 && handles != NULL &&
+        handles[0].idx != UINT16_MAX)
+    {
+        ++cbss_frame_buffer_create_count;
+        handle.idx = (uint16_t)(180 + cbss_frame_buffer_create_count);
+    }
+    return handle;
+}
+
 void bgfx_set_frame_buffer_name(bgfx_frame_buffer_handle_t handle,
                                 const char* name, int32_t len)
 {
@@ -693,6 +717,21 @@ void bgfx_set_view_rect(bgfx_view_id_t id, int16_t x, int16_t y,
     (void)height;
     cbss_last_view_id = id;
     ++cbss_view_rect_count;
+}
+
+void bgfx_set_view_mode(bgfx_view_id_t id, bgfx_view_mode_t mode)
+{
+    (void)id;
+    if (BGFX_VIEW_MODE_SEQUENTIAL == mode)
+    {
+        ++cbss_sequential_view_count;
+    }
+}
+
+void bgfx_reset_view(bgfx_view_id_t id)
+{
+    (void)id;
+    ++cbss_reset_view_count;
 }
 
 void bgfx_set_view_scissor(bgfx_view_id_t id, uint16_t x, uint16_t y,
@@ -908,11 +947,15 @@ void cbss_bgfx_stub_reset_counters(void)
     cbss_last_instance_count = 0;
     cbss_shutdown_count = 0;
     cbss_frame_count = 0;
+    cbss_last_frame_flags = 0;
+    cbss_touch_count = 0;
     cbss_reset_count = 0;
     cbss_init_capabilities = 0;
     cbss_submit_count = 0;
     cbss_dispatch_count = 0;
     cbss_view_rect_count = 0;
+    cbss_sequential_view_count = 0;
+    cbss_reset_view_count = 0;
     cbss_view_scissor_count = 0;
     cbss_view_clear_count = 0;
     cbss_view_frame_buffer_count = 0;
@@ -996,12 +1039,20 @@ void cbss_bgfx_stub_reset_counters(void)
 
 uint32_t cbss_bgfx_stub_shutdown_count(void) { return cbss_shutdown_count; }
 uint32_t cbss_bgfx_stub_frame_count(void) { return cbss_frame_count; }
+void cbss_bgfx_stub_set_frame_count(uint32_t count) { cbss_frame_count = count; }
+uint8_t cbss_bgfx_stub_last_frame_flags(void) { return cbss_last_frame_flags; }
+uint32_t cbss_bgfx_stub_touch_count(void) { return cbss_touch_count; }
 uint32_t cbss_bgfx_stub_reset_count(void) { return cbss_reset_count; }
 uint32_t cbss_bgfx_stub_width(void) { return cbss_width; }
 uint32_t cbss_bgfx_stub_height(void) { return cbss_height; }
 uint32_t cbss_bgfx_stub_submit_count(void) { return cbss_submit_count; }
 uint32_t cbss_bgfx_stub_dispatch_count(void) { return cbss_dispatch_count; }
 uint32_t cbss_bgfx_stub_view_rect_count(void) { return cbss_view_rect_count; }
+uint32_t cbss_bgfx_stub_sequential_view_count(void)
+{
+    return cbss_sequential_view_count;
+}
+uint32_t cbss_bgfx_stub_reset_view_count(void) { return cbss_reset_view_count; }
 uint32_t cbss_bgfx_stub_view_scissor_count(void)
 {
     return cbss_view_scissor_count;

@@ -37,7 +37,7 @@ type
   GpuDirectSurfaceSlot = object
     state: GpuDirectSurfaceSlotState
     resource: GpuResourceHandle
-    completion: GpuFrameToken
+    submission: GpuFrameSubmission
     revision: uint64
     leaseCount: uint32
 
@@ -161,25 +161,22 @@ proc isStale*(surface: GpuDirectSurface): bool =
   surface.isNil or surface.closedValue or not surface.host.isReady() or
     surface.generation != surface.host.generation()
 
-proc pendingFrameCount*(surface: GpuDirectSurface): int =
-  if surface.isNil:
-    return 0
+proc isGpuResourcePresentationRetainedOutside*(
+    host: GpuHost;
+    resource: GpuResourceHandle;
+    surface: GpuDirectSurface
+): bool =
+  ## Check whether any presentation retention would outlive this surface.
+  let count = host.gpuResourcePresentationRetainCount(resource)
+  if count == 0:
+    return false
+  if count > 1 or surface.isStale() or surface.host != host:
+    return true
+  # A direct surface retains a resource once, independently of its lease count.
   for slot in surface.slots:
-    if slot.state in {gdssPending, gdssCancelled}:
-      inc result
-
-proc retainedFrameCount*(surface: GpuDirectSurface): int =
-  if surface.isNil:
-    return 0
-  for slot in surface.slots:
-    if slot.state != gdssFree:
-      inc result
-
-proc presentedRevision*(surface: GpuDirectSurface): uint64 =
-  if surface.isNil or surface.currentSlot < 0:
-    0'u64
-  else:
-    surface.slots[surface.currentSlot].revision
+    if slot.state != gdssFree and slot.resource == resource:
+      return false
+  true
 
 proc releaseSlot(surface: GpuDirectSurface; index: int) =
   if index < 0 or index >= surface.slots.len or
@@ -189,6 +186,33 @@ proc releaseSlot(surface: GpuDirectSurface; index: int) =
   if surface.host.isGpuResourceLive(resource):
     discard surface.host.releaseGpuResourceFromPresentation(resource)
   surface.slots[index] = GpuDirectSurfaceSlot()
+
+proc releaseRejectedFrames(surface: GpuDirectSurface) =
+  for index, slot in surface.slots:
+    if slot.submission.submissionState == gfssRejected:
+      surface.releaseSlot(index)
+
+proc pendingFrameCount*(surface: GpuDirectSurface): int =
+  if surface.isNil:
+    return 0
+  surface.releaseRejectedFrames()
+  for slot in surface.slots:
+    if slot.state in {gdssPending, gdssCancelled}:
+      inc result
+
+proc retainedFrameCount*(surface: GpuDirectSurface): int =
+  if surface.isNil:
+    return 0
+  surface.releaseRejectedFrames()
+  for slot in surface.slots:
+    if slot.state != gdssFree:
+      inc result
+
+proc presentedRevision*(surface: GpuDirectSurface): uint64 =
+  if surface.isNil or surface.currentSlot < 0:
+    0'u64
+  else:
+    surface.slots[surface.currentSlot].revision
 
 proc invalidateIfStale(surface: GpuDirectSurface): bool =
   if surface.isNil or surface.closedValue:
@@ -243,8 +267,12 @@ proc queueGpuDirectSurfaceFrame*(
     completion: GpuFrameToken
 ): bool {.discardable.} =
   surface.validateResource(resource)
-  if not surface.host.isGpuFrameKnown(completion):
+  let submission = surface.host.gpuFrameSubmission(completion)
+  if submission.isNil:
     raise newException(GpuHostError, "GPU direct surface completion token is invalid")
+  if submission.submissionState == gfssRejected:
+    raise newException(GpuHostError, "GPU direct surface frame was rejected")
+  surface.releaseRejectedFrames()
   for slot in surface.slots:
     if slot.state != gdssFree and slot.resource == resource:
       raise newException(GpuHostError, "GPU resource is already queued for presentation")
@@ -262,7 +290,7 @@ proc queueGpuDirectSurfaceFrame*(
   surface.slots[freeSlot] = GpuDirectSurfaceSlot(
     state: gdssPending,
     resource: resource,
-    completion: completion,
+    submission: submission,
     revision: surface.nextRevision
   )
   true
@@ -276,7 +304,7 @@ proc cancelGpuDirectSurfaceFrame*(
   for index in 0 ..< surface.slots.len:
     let slot = surface.slots[index]
     if slot.state == gdssPending and slot.resource == resource:
-      if surface.host.isGpuFrameComplete(slot.completion):
+      if slot.submission.submissionState != gfssPending:
         surface.releaseSlot(index)
       else:
         surface.slots[index].state = gdssCancelled
@@ -286,14 +314,15 @@ proc cancelGpuDirectSurfaceFrame*(
 proc collectGpuDirectSurfaceFrame*(surface: GpuDirectSurface): bool {.discardable.} =
   if surface.invalidateIfStale():
     return false
+  surface.releaseRejectedFrames()
   var newest = -1
   for index, slot in surface.slots:
     if slot.state == gdssCancelled:
-      if surface.host.isGpuFrameComplete(slot.completion):
+      if slot.submission.submissionState == gfssAccepted:
         surface.releaseSlot(index)
       continue
     if slot.state == gdssPending and
-        surface.host.isGpuFrameComplete(slot.completion):
+        slot.submission.submissionState == gfssAccepted:
       if newest < 0 or slot.revision > surface.slots[newest].revision:
         newest = index
   if newest < 0:
@@ -304,7 +333,7 @@ proc collectGpuDirectSurfaceFrame*(surface: GpuDirectSurface): bool {.discardabl
       continue
     case surface.slots[index].state
     of gdssPending:
-      if surface.host.isGpuFrameComplete(surface.slots[index].completion):
+      if surface.slots[index].submission.submissionState == gfssAccepted:
         surface.releaseSlot(index)
     of gdssPresented:
       surface.slots[index].state = gdssRetired
@@ -368,11 +397,12 @@ proc closeGpuDirectSurface*(surface: GpuDirectSurface): bool {.discardable.} =
   if surface.isNil or surface.closedValue:
     return false
   discard surface.invalidateIfStale()
+  surface.releaseRejectedFrames()
   for slot in surface.slots:
     if slot.leaseCount != 0:
       return false
     if slot.state in {gdssPending, gdssCancelled} and
-        not surface.host.isGpuFrameComplete(slot.completion):
+        slot.submission.submissionState == gfssPending:
       return false
   for index in 0 ..< surface.slots.len:
     surface.releaseSlot(index)

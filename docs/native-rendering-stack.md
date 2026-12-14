@@ -63,7 +63,7 @@ model.
 
 ## Optional bgfx GPU Capability
 
-bgfx is the planned standard GPU adapter. Its low-level Nim C99 binding,
+bgfx is the standard optional GPU adapter. Its low-level Nim C99 binding,
 [bgfxim](https://github.com/puffball1567/bgfxim), is an independent package so
 games and visualization libraries may use it without CBSS. CBSS depends on
 that package only when the bgfx capability is selected. `bgfxim` is already
@@ -71,9 +71,13 @@ available. The first CBSS adapter and ownership layer are implemented behind
 `-d:cbssGpuBgfx`; portable GPU Canvas composition through `RasterSurface` is
 implemented. A GPU Canvas can now be mounted as a visual-only underlay or
 overlay of an ordinary CBSS component while that component retains layout,
-input, focus, and accessibility ownership. Shared-texture composition,
-native-window presentation qualification, and visible real-GPU release gates
-remain Version 0.7 work rather than part of the current standard profile.
+input, focus, and accessibility ownership. Same-host direct composition into
+bgfx RenderTargets and the bgfx-owned window pass has OpenGL fixture coverage,
+with a recorded physical AMD OpenGL run. The opt-in Linux X11/EGL/OpenGL
+path also shares SDL-owned intermediate textures without CPU readback.
+Mesa software OpenGL and AMD Renoir cover mixed layers. Other window
+systems and drivers still need qualification. See the
+[GPU surface test matrix](gpu-surface-test-matrix.md).
 
 The public `GpuHost` contract is renderer-neutral. It records an explicit
 `owned` or `borrowed` runtime, rejects incompatible adapter versions, allows
@@ -89,9 +93,9 @@ buffers, and return only a bounded final range to CPU memory. `GpuCanvasSurface`
 asynchronous readback ring and publishes the newest ordered GPU frame through
 the existing `RasterSurface`. `GpuDisplaySurface` additionally negotiates a
 backend-neutral direct Texture/RenderTarget path with the same asynchronous
-readback implementation as its deterministic fallback. The current bgfx
-adapter keeps direct capability disabled until its same-device compositor is
-qualified.
+readback implementation as its deterministic fallback. The default bgfx
+options leave direct presentation disabled. An explicitly qualified profile
+can opt in when paired with a compatible same-device compositor.
 
 The bgfx adapter uses `bgfxim` directly. Owned mode initializes and shuts down
 the bgfx runtime, retains its current host configuration, and recreates the
@@ -114,6 +118,12 @@ or compute work, and composition metadata. SDL3 supplies the native window and
 input lifecycle. One component owns acquisition and presentation for each
 window; SDL's high-level renderer and bgfx must not independently present to
 the same swapchain.
+
+When the application owns presentation, bgfx adapters can opt into
+`BgfxHostOptions.flushWithoutPresent` with `GpuHostConfig.presentation = false`.
+The host submits offscreen frames with the bgfx flush flag. This mode leaves
+context selection, thread ordering, and presentation to the application. The
+Linux EGL sharing fixture exercises it with an SDL-owned context.
 
 The build includes only renderers appropriate to its target. A typical policy
 is D3D12 with an optional D3D11 fallback on Windows, Metal on Apple targets,

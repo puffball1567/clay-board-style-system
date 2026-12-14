@@ -325,80 +325,63 @@ proc computedFontFeatures(style: ComputedTextStyle): string =
     features.add style.fontFeatureSettings.get
   features.join(",")
 
+type CosmicTextRequest = object
+  # Keep generated strings alive through the synchronous bridge call. The
+  # text itself is borrowed from the caller's input or a static metrics probe.
+  families, features, variations: string
+  raw: CosmicTextMeasureInput
+
+proc toCosmicRequest(
+    input: TextMeasureInput | TextCaretInput | TextHitInput | TextFontMetricsInput
+): CosmicTextRequest =
+  result.families = effectiveFontFamilies(input.style, input.fonts).join(",")
+  result.features = input.style.computedFontFeatures()
+  result.variations =
+    if input.style.fontVariationSettings.isSome: input.style.fontVariationSettings.get
+    else: ""
+  let fontSize =
+    if input.style.fontSize.isSome: input.style.fontSize.get
+    else: 16.0'f32
+  let adjustedFontSize =
+    if input.style.fontSizeAdjust.isSome: fontSize * max(0.1'f32, input.style.fontSizeAdjust.get)
+    else: fontSize
+  let lineHeight =
+    if input.style.lineHeight.isSome: input.style.lineHeight.get
+    else: adjustedFontSize * 1.2'f32
+  when input is TextFontMetricsInput:
+    let text = "0".cstring
+    let maxWidth = none(float32)
+  else:
+    let text = input.text.cstring
+    let maxWidth = input.maxWidth
+  result.raw = CosmicTextMeasureInput(
+    text: text,
+    familyCsv: result.families.cstring,
+    fontFeatures: result.features.cstring,
+    fontVariations: result.variations.cstring,
+    fontSize: cfloat(adjustedFontSize),
+    lineHeight: cfloat(lineHeight),
+    maxWidth: if maxWidth.isSome: cfloat(maxWidth.get) else: cfloat(0),
+    hasMaxWidth: if maxWidth.isSome: 1'u8 else: 0'u8,
+    fontWeight: cfloat(if input.style.fontWeight.isSome: input.style.fontWeight.get else: 400.0'f32),
+    fontStyle: input.style.fontStyle.fontStyleCode,
+    fontStretch: cfloat(if input.style.fontStretch.isSome: input.style.fontStretch.get else: 100.0'f32),
+    letterSpacing: cfloat(if input.style.letterSpacing.isSome: input.style.letterSpacing.get else: 0.0'f32),
+    wordSpacing: cfloat(if input.style.wordSpacing.isSome: input.style.wordSpacing.get else: 0.0'f32),
+    wrap: input.style.wrapCode,
+    textIndent: cfloat(input.style.textIndent.get(0.0'f32)),
+    textAlign: input.style.textAlignCode
+  )
+
 proc measureCosmicText*(engine: CosmicTextEngine; input: TextMeasureInput): Size =
   if engine.handle.isNil:
     return debugMeasureText(input)
 
-  let families = effectiveFontFamilies(input.style, input.fonts).join(",")
-  let features = input.style.computedFontFeatures()
-  let variations =
-    if input.style.fontVariationSettings.isSome: input.style.fontVariationSettings.get
-    else: ""
-  let fontSize =
-    if input.style.fontSize.isSome: input.style.fontSize.get
-    else: 16.0'f32
-  let adjustedFontSize =
-    if input.style.fontSizeAdjust.isSome: fontSize * max(0.1'f32, input.style.fontSizeAdjust.get)
-    else: fontSize
-  let lineHeight =
-    if input.style.lineHeight.isSome: input.style.lineHeight.get
-    else: adjustedFontSize * 1.2'f32
-  var request = CosmicTextMeasureInput(
-    text: input.text.cstring,
-    familyCsv: families.cstring,
-    fontFeatures: features.cstring,
-    fontVariations: variations.cstring,
-    fontSize: cfloat(adjustedFontSize),
-    lineHeight: cfloat(lineHeight),
-    maxWidth: if input.maxWidth.isSome: cfloat(input.maxWidth.get) else: cfloat(0),
-    hasMaxWidth: if input.maxWidth.isSome: 1'u8 else: 0'u8,
-    fontWeight: cfloat(if input.style.fontWeight.isSome: input.style.fontWeight.get else: 400.0'f32),
-    fontStyle: input.style.fontStyle.fontStyleCode,
-    fontStretch: cfloat(if input.style.fontStretch.isSome: input.style.fontStretch.get else: 100.0'f32),
-    letterSpacing: cfloat(if input.style.letterSpacing.isSome: input.style.letterSpacing.get else: 0.0'f32),
-    wordSpacing: cfloat(if input.style.wordSpacing.isSome: input.style.wordSpacing.get else: 0.0'f32),
-    wrap: input.style.wrapCode,
-    textIndent: cfloat(input.style.textIndent.get(0.0'f32)),
-    textAlign: input.style.textAlignCode
-  )
+  var request = input.toCosmicRequest()
   var output: CosmicTextMeasureResult
-  if cbss_cosmic_text_measure(engine.handle, addr request, addr output) == 0 or output.ok == 0:
+  if cbss_cosmic_text_measure(engine.handle, addr request.raw, addr output) == 0 or output.ok == 0:
     return debugMeasureText(input)
   size(output.width.float32, output.height.float32)
-
-proc toCosmicRequest(input: TextMeasureInput): CosmicTextMeasureInput =
-  let families = effectiveFontFamilies(input.style, input.fonts).join(",")
-  let features = input.style.computedFontFeatures()
-  let variations =
-    if input.style.fontVariationSettings.isSome: input.style.fontVariationSettings.get
-    else: ""
-  let fontSize =
-    if input.style.fontSize.isSome: input.style.fontSize.get
-    else: 16.0'f32
-  let adjustedFontSize =
-    if input.style.fontSizeAdjust.isSome: fontSize * max(0.1'f32, input.style.fontSizeAdjust.get)
-    else: fontSize
-  let lineHeight =
-    if input.style.lineHeight.isSome: input.style.lineHeight.get
-    else: adjustedFontSize * 1.2'f32
-  CosmicTextMeasureInput(
-    text: input.text.cstring,
-    familyCsv: families.cstring,
-    fontFeatures: features.cstring,
-    fontVariations: variations.cstring,
-    fontSize: cfloat(adjustedFontSize),
-    lineHeight: cfloat(lineHeight),
-    maxWidth: if input.maxWidth.isSome: cfloat(input.maxWidth.get) else: cfloat(0),
-    hasMaxWidth: if input.maxWidth.isSome: 1'u8 else: 0'u8,
-    fontWeight: cfloat(if input.style.fontWeight.isSome: input.style.fontWeight.get else: 400.0'f32),
-    fontStyle: input.style.fontStyle.fontStyleCode,
-    fontStretch: cfloat(if input.style.fontStretch.isSome: input.style.fontStretch.get else: 100.0'f32),
-    letterSpacing: cfloat(if input.style.letterSpacing.isSome: input.style.letterSpacing.get else: 0.0'f32),
-    wordSpacing: cfloat(if input.style.wordSpacing.isSome: input.style.wordSpacing.get else: 0.0'f32),
-    wrap: input.style.wrapCode,
-    textIndent: cfloat(input.style.textIndent.get(0.0'f32)),
-    textAlign: input.style.textAlignCode
-  )
 
 proc measureCosmicFontUnits*(
     engine: CosmicTextEngine;
@@ -408,15 +391,10 @@ proc measureCosmicFontUnits*(
   result = fallbackFontUnitMetrics(fontSize)
   if engine.handle.isNil:
     return
-  var request = TextMeasureInput(
-    text: "0",
-    style: input.style,
-    maxWidth: none(float32),
-    fonts: input.fonts
-  ).toCosmicRequest()
+  var request = input.toCosmicRequest()
   var output: CosmicTextFontMetricsResult
   if cbss_cosmic_text_font_unit_metrics(
-      engine.handle, addr request, addr output
+      engine.handle, addr request.raw, addr output
   ) == 0 or output.ok == 0:
     return
   result = FontUnitMetrics(
@@ -432,15 +410,10 @@ proc measureCosmicBaselineMetrics*(
   result = fallbackTextBaselineMetrics(input.style)
   if engine.handle.isNil:
     return
-  var request = TextMeasureInput(
-    text: "0",
-    style: input.style,
-    maxWidth: none(float32),
-    fonts: input.fonts
-  ).toCosmicRequest()
+  var request = input.toCosmicRequest()
   var output: CosmicTextBaselineMetricsResult
   if cbss_cosmic_text_baseline_metrics(
-      engine.handle, addr request, addr output
+      engine.handle, addr request.raw, addr output
   ) == 0 or output.ok == 0:
     return
   result = TextBaselineMetrics(
@@ -521,7 +494,7 @@ proc renderCosmicTextBitmap*(engine: CosmicTextEngine; input: TextMeasureInput):
     return none(CosmicTextBitmap)
   var request = input.toCosmicRequest()
   var output: CosmicTextBitmapResult
-  if cbss_cosmic_text_render_bitmap(engine.handle, addr request, addr output) == 0:
+  if cbss_cosmic_text_render_bitmap(engine.handle, addr request.raw, addr output) == 0:
     return none(CosmicTextBitmap)
   output.takeCosmicBitmap()
 
@@ -536,7 +509,7 @@ proc renderCosmicTextBitmapRegion*(
   var output: CosmicTextBitmapResult
   if cbss_cosmic_text_render_bitmap_region(
       engine.handle,
-      addr request,
+      addr request.raw,
       cfloat(regionTop),
       cfloat(regionHeight),
       addr output
@@ -547,15 +520,10 @@ proc renderCosmicTextBitmapRegion*(
 proc caretCosmicText*(engine: CosmicTextEngine; input: TextCaretInput): TextCaretResult =
   if engine.handle.isNil:
     return debugCaretPosition(input)
-  var request = TextMeasureInput(
-    text: input.text,
-    style: input.style,
-    maxWidth: input.maxWidth,
-    fonts: input.fonts
-  ).toCosmicRequest()
+  var request = input.toCosmicRequest()
   var query = CosmicTextCaretQuery(byteIndex: csize_t(max(0, input.byteIndex)))
   var output: CosmicTextCaretResult
-  if cbss_cosmic_text_caret_position(engine.handle, addr request, addr query, addr output) == 0 or output.ok == 0:
+  if cbss_cosmic_text_caret_position(engine.handle, addr request.raw, addr query, addr output) == 0 or output.ok == 0:
     return debugCaretPosition(input)
   TextCaretResult(
     position: vec2(output.x.float32, output.y.float32),
@@ -566,15 +534,10 @@ proc caretCosmicText*(engine: CosmicTextEngine; input: TextCaretInput): TextCare
 proc hitCosmicText*(engine: CosmicTextEngine; input: TextHitInput): TextCaretResult =
   if engine.handle.isNil:
     return debugHitText(input)
-  var request = TextMeasureInput(
-    text: input.text,
-    style: input.style,
-    maxWidth: input.maxWidth,
-    fonts: input.fonts
-  ).toCosmicRequest()
+  var request = input.toCosmicRequest()
   var query = CosmicTextPointQuery(x: cfloat(input.point.x), y: cfloat(input.point.y))
   var output: CosmicTextCaretResult
-  if cbss_cosmic_text_hit_test(engine.handle, addr request, addr query, addr output) == 0 or output.ok == 0:
+  if cbss_cosmic_text_hit_test(engine.handle, addr request.raw, addr query, addr output) == 0 or output.ok == 0:
     return debugHitText(input)
   TextCaretResult(
     position: vec2(output.x.float32, output.y.float32),
@@ -587,7 +550,7 @@ proc caretLayoutCosmicText*(engine: CosmicTextEngine; input: TextMeasureInput): 
     return debugTextEngine().carets(input)
   var request = input.toCosmicRequest()
   var output: CosmicTextCaretLayoutResult
-  if cbss_cosmic_text_caret_layout(engine.handle, addr request, addr output) == 0 or output.ok == 0:
+  if cbss_cosmic_text_caret_layout(engine.handle, addr request.raw, addr output) == 0 or output.ok == 0:
     return debugTextEngine().carets(input)
   if output.len > 0 and not output.samples.isNil:
     for index in 0 ..< int(output.len):

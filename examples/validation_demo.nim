@@ -1,18 +1,9 @@
-import std/[options, os, strutils, times]
+import std/[options, os]
 
 import clay_board_style_system
-import clay_board_style_system/backends/sdl3/renderer
-import clay_board_style_system/backends/sdl3/text_event_guard
-import clay_board_style_system/generated/default_properties
-import clay_board_style_system/runtime/text_focus
+import clay_board_style_system/backends/sdl3/[form_window, renderer]
 
 type
-  DemoFrame = object
-    styles: ResolvedTree
-    layout: LayoutResult
-    commands: seq[PaintCommand]
-    regions: seq[HitRegion]
-
   ValidationDemo = object
     ui: UiRoot
     form: FormHandle
@@ -32,41 +23,6 @@ const
   viewportWidth = 1040
   viewportHeight = 760
 
-proc buildFrame(ui: UiRoot; viewport: Size): DemoFrame =
-  var diagnostics: Diagnostics
-  result.styles = resolveTreeStyles(
-    ui.tree,
-    ui.styleSheets(),
-    defaultProperties(),
-    diagnostics,
-    viewportSize = some(viewport)
-  )
-  if diagnostics.hasErrors:
-    for item in diagnostics.items:
-      echo item.property, ": ", item.message
-    raise newException(ValueError, "validation demo style resolution failed")
-  result.layout = computeLayout(
-    ui.tree,
-    result.styles,
-    viewport,
-    ui.textEngine,
-    ui.fonts
-  )
-  ui.scroll.syncScrollState(ui.tree, result.styles, result.layout)
-  result.commands = buildPaintCommands(
-    ui.tree,
-    result.styles,
-    result.layout,
-    ui.scroll,
-    ui.canvasPaintProvider()
-  )
-  result.regions = buildHitRegions(
-    ui.tree,
-    result.layout,
-    result.styles,
-    ui.scroll
-  )
-
 proc saveCapturedFrame(frame: Sdl3CapturedFrame; path: string) =
   var output = "P6\n" & $frame.width & " " & $frame.height & "\n255\n"
   let offset = output.len
@@ -75,10 +31,10 @@ proc saveCapturedFrame(frame: Sdl3CapturedFrame; path: string) =
     output[offset + index] = char(value)
   writeFile(path, output)
 
-proc traceLayout(ui: UiRoot; frame: DemoFrame) =
+proc traceLayout(ui: UiRoot; layout: LayoutResult) =
   if getEnv("CBSS_VALIDATION_DEMO_TRACE_LAYOUT") != "1":
     return
-  for box in frame.layout.boxes:
+  for box in layout.boxes:
     let node = ui.tree.nodes[box.node.nodeIndex]
     if node.id.len > 0 or node.kind == nkText:
       echo "[validation-layout] id=", node.id,
@@ -524,7 +480,7 @@ proc buildValidationDemo(): ValidationDemo =
     status.setText("Submission blocked. Focus moved to the first invalid field.")
     handledEvent()
 
-proc syncMessages(demo: var ValidationDemo): bool =
+proc syncMessages(demo: ValidationDemo) =
   let messages = [
     (demo.usernameMessage, demo.username.validationMessage),
     (demo.emailMessage, demo.email.validationMessage),
@@ -535,293 +491,30 @@ proc syncMessages(demo: var ValidationDemo): bool =
   for item in messages:
     if item[0].text != item[1]:
       item[0].setText(item[1])
-      result = true
-
-proc focusedEvent(
-    demo: ValidationDemo;
-    interaction: InteractionState;
-    event: InputEvent
-): bool =
-  if interaction.focusedTarget.isNone:
-    return false
-  demo.ui.events.emit(demo.ui.tree, interaction.focusedTarget.get, event)
-
-proc syncTextInputArea(
-    renderer: var Sdl3Renderer;
-    demo: ValidationDemo;
-    frame: DemoFrame;
-    interaction: InteractionState
-) =
-  if interaction.focusedTarget.isNone or
-      not demo.ui.isTextInputTarget(interaction.focusedTarget.get):
-    discard renderer.setTextInputArea(none(Rect))
-    return
-  for box in frame.layout.boxes:
-    if box.node == interaction.focusedTarget.get:
-      discard renderer.setTextInputArea(some(box.rect), 0)
-      return
-  discard renderer.setTextInputArea(none(Rect))
 
 proc main() =
-  var demo = buildValidationDemo()
-  demo.ui.configureClipboardTextProvider(proc(): string = clipboardText(1_048_576))
-  demo.ui.configureClipboardTextWriter(proc(text: string) =
-    discard setClipboardText(text)
-  )
-
-  var fonts = initFontRegistry()
-  fonts.addFallbackFamily("Noto Sans")
-  fonts.addFallbackFamily("Noto Sans CJK JP")
-  var cosmic = initCosmicTextEngine(fonts)
-  defer:
-    cosmic.close()
-  demo.ui.configureTextLayout(cosmic.textEngine(), fonts)
-
-  var renderer = initSdl3Renderer(
-    "Clay Board Style System - Reactive Validation",
-    viewportWidth,
-    viewportHeight,
-    resizable = true
-  )
-  defer:
-    renderer.close()
-
-  var viewport = renderer.windowSize()
-  var frame = demo.ui.buildFrame(viewport)
-  demo.ui.traceLayout(frame)
-  var interaction = initInteractionState()
-  var scheduler = initFrameScheduler({ddStyle, ddLayout, ddPaint, ddHit})
-  var running = true
-  var queued = none(Sdl3Event)
-  var compositionTarget = none(NodeId)
+  let demo = buildValidationDemo()
   let capturePath = getEnv("CBSS_VALIDATION_DEMO_CAPTURE")
   let captureOnly = getEnv("CBSS_VALIDATION_DEMO_CAPTURE_ONLY") == "1"
-  var capturePending = capturePath.len > 0
   let traceEvents = getEnv("CBSS_VALIDATION_DEMO_TRACE_EVENTS") == "1"
 
-  proc markInteractiveDirty() =
-    scheduler.markDirty({ddStyle, ddLayout, ddPaint, ddHit})
-
-  proc resetCompositionForFocusChange() =
-    compositionTarget = none(NodeId)
-    discard renderer.clearTextComposition()
-    renderer.discardPendingTextInputEvents()
-
-  proc handleEvent(event: Sdl3Event) =
+  proc update(event: Sdl3Event) =
     if traceEvents:
       echo "[validation-event] ", event.kind
-    case event.kind
-    of sekQuit:
-      running = false
-    of sekExpose:
-      scheduler.markDirty(ddPaint)
-    of sekResize:
-      viewport = size(event.width.float32, event.height.float32)
-      scheduler.markDirty({ddStyle, ddLayout, ddPaint, ddHit})
-    of sekFocus:
-      demo.ui.invalidateClipboardText()
-      markInteractiveDirty()
-    of sekBlur:
-      discard demo.focusedEvent(interaction, InputEvent(kind: iekBlur))
-      resetCompositionForFocusChange()
-      markInteractiveDirty()
-    of sekPointerMove:
-      let point = vec2(event.x, event.y)
-      renderer.setCursor(cursorAt(frame.regions, point))
-      var dispatches = interaction.processInput(
-        demo.ui.tree,
-        frame.regions,
-        pointerMoveEvent(point, event.pointer, event.timestamp),
-        demo.ui.scroll
-      )
-      demo.ui.normalizeTextControlDispatches(frame.regions, dispatches)
-      discard demo.ui.handleEvents(dispatches)
-      markInteractiveDirty()
-    of sekPointerDown:
-      let point = vec2(event.buttonX, event.buttonY)
-      let previousFocus = interaction.focusedTarget
-      let hit = hitTest(frame.regions, point)
-      let target = if hit.isSome: some(hit.get.node) else: none(NodeId)
-      if demo.ui.closeOpenPopups(target):
-        markInteractiveDirty()
-        return
-      var dispatches = interaction.processInput(
-        demo.ui.tree,
-        frame.regions,
-        pointerDownEvent(point, event.button, event.pointer, event.timestamp),
-        demo.ui.scroll
-      )
-      demo.ui.normalizeTextControlDispatches(frame.regions, dispatches)
-      discard demo.ui.handleEvents(dispatches)
-      let textHit = demo.ui.textControlHitAtPoint(frame.regions, point)
-      let focusTarget = if textHit.isSome: some(textHit.get.node) else: target
-      demo.ui.normalizeTextControlFocus(interaction, focusTarget)
-      discard demo.ui.reconcileFocus(interaction)
-      if previousFocus != interaction.focusedTarget:
-        resetCompositionForFocusChange()
-      markInteractiveDirty()
-    of sekPointerUp:
-      let point = vec2(event.buttonX, event.buttonY)
-      var dispatches = interaction.processInput(
-        demo.ui.tree,
-        frame.regions,
-        pointerUpEvent(point, event.button, event.pointer, event.timestamp),
-        demo.ui.scroll
-      )
-      demo.ui.normalizeTextControlDispatches(frame.regions, dispatches)
-      discard demo.ui.handleEvents(dispatches)
-      discard demo.ui.reconcileFocus(interaction)
-      markInteractiveDirty()
-    of sekPointerCancel:
-      let input = event.pointerInputEvent()
-      if input.isSome:
-        var dispatches = interaction.processInput(
-          demo.ui.tree, frame.regions, input.get, demo.ui.scroll
-        )
-        demo.ui.normalizeTextControlDispatches(frame.regions, dispatches)
-        discard demo.ui.handleEvents(dispatches)
-      markInteractiveDirty()
-    of sekKeyDown:
-      if event.key == "Tab" and not event.ctrl and not event.alt and not event.meta:
-        let previousFocus = interaction.focusedTarget
-        discard demo.ui.moveTextControlFocus(
-          interaction,
-          if event.shift: -1 else: 1
-        )
-        if previousFocus != interaction.focusedTarget:
-          resetCompositionForFocusChange()
-      elif interaction.focusedTarget.isSome:
-        let focused = interaction.focusedTarget.get
-        let textFocused = demo.ui.isTextInputTarget(focused)
-        if textFocused and (event.ctrl or event.meta):
-          let changed =
-            case event.key.toLowerAscii()
-            of "c": demo.ui.events.emit(demo.ui.tree, focused, copyEvent())
-            of "x": demo.ui.events.emit(demo.ui.tree, focused, cutEvent())
-            of "v": demo.ui.events.emit(
-              demo.ui.tree,
-              focused,
-              pasteEvent(demo.ui.clipboardText())
-            )
-            else: demo.ui.events.emit(
-              demo.ui.tree,
-              focused,
-              keyDownEvent(
-                event.key,
-                ctrlKey = event.ctrl,
-                altKey = event.alt,
-                shiftKey = event.shift,
-                metaKey = event.meta
-              )
-            )
-          if changed:
-            discard
-        elif not textFocused or not event.isPrintableTextKey:
-          discard demo.ui.events.emit(
-            demo.ui.tree,
-            focused,
-            keyDownEvent(
-              event.key,
-              ctrlKey = event.ctrl,
-              altKey = event.alt,
-              shiftKey = event.shift,
-              metaKey = event.meta
-            )
-          )
-      discard demo.ui.reconcileFocus(interaction)
-      markInteractiveDirty()
-    of sekKeyUp:
-      discard demo.focusedEvent(interaction, keyUpEvent(
-        event.key,
-        ctrlKey = event.ctrl,
-        altKey = event.alt,
-        shiftKey = event.shift,
-        metaKey = event.meta
-      ))
-    of sekTextInput:
-      if interaction.focusedTarget.isSome and
-          demo.ui.isValidTextInputTarget(interaction.focusedTarget.get) and
-          (compositionTarget.isNone or
-            compositionTarget == interaction.focusedTarget):
-        discard demo.ui.events.emit(
-          demo.ui.tree,
-          interaction.focusedTarget.get,
-          textInputEvent(event.text)
-        )
-        compositionTarget = none(NodeId)
-        markInteractiveDirty()
-    of sekCompositionStart:
-      if interaction.focusedTarget.isSome and
-          demo.ui.isValidTextInputTarget(interaction.focusedTarget.get):
-        compositionTarget = interaction.focusedTarget
-        discard demo.focusedEvent(interaction, compositionStartEvent(event.text))
-      markInteractiveDirty()
-    of sekCompositionUpdate:
-      if compositionTarget.isSome and
-          compositionTarget == interaction.focusedTarget:
-        discard demo.focusedEvent(interaction, compositionUpdateEvent(event.text))
-      markInteractiveDirty()
-    of sekCompositionEnd:
-      if compositionTarget.isSome and
-          compositionTarget == interaction.focusedTarget:
-        discard demo.focusedEvent(interaction, compositionEndEvent(event.text))
-      compositionTarget = none(NodeId)
-      markInteractiveDirty()
-    of sekWheel:
-      let point = vec2(event.wheelMouseX, event.wheelMouseY)
-      let dispatches = interaction.processInput(
-        demo.ui.tree,
-        frame.regions,
-        wheelEvent(point, event.scrollDelta()),
-        demo.ui.scroll
-      )
-      discard demo.ui.handleEvents(dispatches)
-      markInteractiveDirty()
-    else:
-      discard
-    discard demo.ui.reconcilePointerCapture(interaction)
-    discard demo.ui.reconcileFocus(interaction)
-    if demo.syncMessages():
-      markInteractiveDirty()
+    demo.syncMessages()
 
-  while running:
-    var event: Sdl3Event
-    if queued.isSome:
-      handleEvent(queued.get)
-      queued = none(Sdl3Event)
-    while running and renderer.pollEvent(event):
-      handleEvent(event)
-    if not running:
-      break
+  proc capture(layout: LayoutResult; frame: Sdl3CapturedFrame): bool =
+    demo.ui.traceLayout(layout)
+    if capturePath.len > 0:
+      saveCapturedFrame(frame, capturePath)
+      return captureOnly
 
-    scheduler.markDirty(demo.ui.consumeInvalidation().domains)
-    let dirty = scheduler.consumeDirty()
-    if dirty != {}:
-      frame = demo.ui.buildFrame(viewport)
-      if capturePending:
-        renderer.requestFrameCapture()
-      renderer.render(
-        frame.commands,
-        cosmic,
-        fonts,
-        oklch(0.20, 0.025, 258).resolveColor()
-      )
-      renderer.syncTextInputArea(demo, frame, interaction)
-      if capturePending and renderer.capturedFrame().isSome:
-        saveCapturedFrame(renderer.capturedFrame().get, capturePath)
-        capturePending = false
-        if captureOnly:
-          running = false
-
-    if not running:
-      break
-
-    let timeout = scheduler.waitTimeoutMs(epochTime())
-    let received =
-      if timeout < 0: renderer.waitEvent(event)
-      else: renderer.waitEventTimeout(event, timeout)
-    if received:
-      queued = some(event)
+  let inspect = capturePath.len > 0 or getEnv("CBSS_VALIDATION_DEMO_TRACE_LAYOUT") == "1"
+  demo.ui.runFormWindow(
+    "Clay Board Style System - Reactive Validation", viewportWidth, viewportHeight,
+    clearColor = oklch(0.20, 0.025, 258).resolveColor(), afterEvent = update,
+    captureFirstFrame = if inspect: capture else: nil
+  )
 
 when isMainModule:
   main()

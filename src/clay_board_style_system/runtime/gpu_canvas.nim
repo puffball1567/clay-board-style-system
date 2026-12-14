@@ -1,5 +1,6 @@
 import clay_board_style_system/core/raster_surface
 import clay_board_style_system/runtime/gpu_host
+import clay_board_style_system/runtime/gpu_filter_chain
 
 const
   DefaultGpuCanvasReadbackSlots* = 3
@@ -11,16 +12,19 @@ type
     width*, height*: uint32
     format*: GpuTextureFormat
     alphaMode*: GpuCanvasAlphaMode
+    sampledTarget*: bool
     readbackSlots*: int
     label*: string
     maxRasterBytes*: int
 
   GpuCanvasReadbackSlot = object
     texture: GpuResourceHandle
+    alphaMode: GpuCanvasAlphaMode
     pending: bool
     cancelled: bool
     frameNumber: uint64
     readback: GpuReadbackHandle
+    submission: GpuFrameSubmission
 
   GpuCanvasSurface* = ref object
     host: GpuHost
@@ -61,6 +65,9 @@ proc normalized(config: GpuCanvasConfig): GpuCanvasConfig =
       ValueError,
       "GPU canvas readback supports only 8-bit raster formats"
     )
+  if result.sampledTarget and result.format == gtfR8:
+    raise newException(ValueError,
+      "sampled GPU canvas targets require RGBA8 or BGRA8")
   if uint64(result.width) > uint64(high(int)) or
       uint64(result.height) > uint64(high(int)):
     raise newException(ValueError, "GPU canvas dimensions exceed addressable memory")
@@ -106,13 +113,16 @@ proc newGpuCanvasSurface*(
     int(resolved.height),
     maxBytes = resolved.maxRasterBytes
   )
+  var targetUsage = {gtuRenderTarget, gtuBlitSource}
+  if resolved.sampledTarget:
+    targetUsage.incl gtuSampled
   var target = host.createGpuRenderTarget(
     namespace,
     GpuRenderTargetDescriptor(
       width: resolved.width,
       height: resolved.height,
       format: resolved.format,
-      usage: {gtuRenderTarget, gtuBlitSource},
+      usage: targetUsage,
       label: resolved.label & "-target"
     )
   )
@@ -199,7 +209,8 @@ proc isClosed*(canvas: GpuCanvasSurface): bool =
 
 proc queueGpuCanvasFrameFrom*(
     canvas: GpuCanvasSurface;
-    source: GpuResourceHandle
+    source: GpuResourceHandle;
+    sourceAlphaMode: GpuCanvasAlphaMode
 ): bool {.discardable.} =
   canvas.requireOpen()
   if canvas.queuedFrameNumber == high(uint64):
@@ -212,10 +223,21 @@ proc queueGpuCanvasFrameFrom*(
   if slotIndex < 0:
     return false
 
+  if canvas.host.pendingGpuReadbackCount(canvas.namespace) >=
+      maxGpuPendingReadbacksPerNamespace:
+    raise newException(GpuHostError, "GPU pending readback count exceeded")
+  let readbackBytes = uint64(canvas.configValue.width) *
+    uint64(canvas.configValue.height) *
+    gpuTextureBytesPerPixel(canvas.configValue.format)
+  canvas.host.validateGpuFrameWork(canvas.namespace,
+    readbackBytes = readbackBytes, workUnits = 2)
+  canvas.host.validateGpuViewCapacity(1)
   let texture = canvas.slots[slotIndex].texture
   canvas.host.copyGpuTexture(canvas.namespace, source, texture)
   let readback = canvas.host.requestGpuReadback(canvas.namespace, texture)
   canvas.slots[slotIndex].readback = readback
+  canvas.slots[slotIndex].submission = canvas.host.trackGpuFrameSubmission()
+  canvas.slots[slotIndex].alphaMode = sourceAlphaMode
   canvas.slots[slotIndex].pending = true
   canvas.slots[slotIndex].cancelled = false
   canvas.slots[slotIndex].frameNumber = canvas.queuedFrameNumber + 1'u64
@@ -223,8 +245,60 @@ proc queueGpuCanvasFrameFrom*(
   inc canvas.queuedFrameNumber
   true
 
+proc queueGpuCanvasFrameFrom*(
+    canvas: GpuCanvasSurface; source: GpuResourceHandle
+): bool {.discardable.} =
+  canvas.requireOpen()
+  canvas.queueGpuCanvasFrameFrom(source, canvas.configValue.alphaMode)
+
 proc queueGpuCanvasFrame*(canvas: GpuCanvasSurface): bool {.discardable.} =
   canvas.queueGpuCanvasFrameFrom(canvas.target)
+
+proc queueFilteredGpuCanvasFrame*(
+    canvas: GpuCanvasSurface; chain: GpuFilterChain;
+    destination: GpuResourceHandle;
+    scratch: array[3, GpuResourceHandle]
+): bool {.discardable.} =
+  ## Filter the canvas target and queue its premultiplied output for UI paint.
+  ## All render targets and filter materials remain caller-owned.
+  canvas.requireOpen()
+  if canvas.configValue.format != gtfRgba8:
+    raise newException(ValueError,
+      "GPU canvas filtering requires an RGBA8 canvas")
+  if not canvas.configValue.sampledTarget:
+    raise newException(ValueError,
+      "GPU canvas filtering requires a sampled target")
+  if not chain.belongsTo(canvas.host, canvas.namespace):
+    raise newException(ValueError,
+      "GPU canvas filter chain belongs to another host namespace")
+  if not canvas.host.hasActiveGpuFrame():
+    raise newException(GpuHostError,
+      "GPU canvas filtering requires an active frame")
+  let outputInfo = canvas.host.gpuPresentableResourceInfo(destination)
+  if outputInfo.kind != grkRenderTarget or
+      gtuBlitSource notin outputInfo.usage:
+    raise newException(ValueError,
+      "GPU canvas filter output must support texture copies")
+  var hasSlot = false
+  for slot in canvas.slots:
+    if not slot.pending:
+      hasSlot = true
+      break
+  if not hasSlot:
+    return false
+  if canvas.host.pendingGpuReadbackCount(canvas.namespace) >=
+      maxGpuPendingReadbacksPerNamespace:
+    raise newException(GpuHostError, "GPU pending readback count exceeded")
+  let readbackBytes = uint64(canvas.configValue.width) *
+    uint64(canvas.configValue.height) *
+    gpuTextureBytesPerPixel(canvas.configValue.format)
+  let filterWork = chain.requiredWorkUnits()
+  canvas.host.validateGpuFrameWork(canvas.namespace,
+    readbackBytes = readbackBytes, workUnits = filterWork + 2)
+  canvas.host.validateGpuViewCapacity(int(filterWork) + 1)
+  discard chain.submit(canvas.target, destination, scratch,
+    canvas.configValue.alphaMode)
+  canvas.queueGpuCanvasFrameFrom(destination, gcamPremultiplied)
 
 proc cancelGpuCanvasFrame*(
     canvas: GpuCanvasSurface;
@@ -298,38 +372,50 @@ proc collectGpuCanvasFrame*(canvas: GpuCanvasSurface): bool {.discardable.} =
   if canvas.completedFrameNumber >
       high(uint64) - uint64(canvas.pendingOrder.len):
     raise newException(ValueError, "GPU canvas frame number space exhausted")
-  var latest: GpuReadbackData
-  var completed = 0
-  var publishable = false
-  while canvas.pendingOrder.len > 0:
-    let slotIndex = canvas.pendingOrder[0]
-    let state = canvas.host.gpuReadbackState(canvas.slots[slotIndex].readback)
-    case state
+  # Poll the ready prefix before taking any pixels. A later poll can fail
+  # while the earlier ready readbacks are still available for the next call.
+  var readyCount = 0
+  var latestSlot = -1
+  for slotIndex in canvas.pendingOrder:
+    let submissionState = canvas.slots[slotIndex].submission.submissionState
+    if submissionState == gfssPending:
+      break
+    case canvas.host.gpuReadbackState(canvas.slots[slotIndex].readback)
     of grsPending:
       break
     of grsInvalid:
       for index in canvas.pendingOrder:
         canvas.slots[index].pending = false
+        canvas.slots[index].submission = nil
       canvas.pendingOrder.setLen(0)
       raise newException(
         GpuHostError,
         "GPU canvas readback became invalid and the canvas must be recreated"
       )
     of grsReady:
-      var data: GpuReadbackData
-      if not canvas.host.tryTakeGpuReadback(
-          canvas.slots[slotIndex].readback, data
-      ):
-        break
-      canvas.slots[slotIndex].pending = false
-      canvas.pendingOrder.delete(0)
-      if not canvas.slots[slotIndex].cancelled:
-        latest = move(data)
-        publishable = true
-      inc completed
+      inc readyCount
+      if submissionState == gfssAccepted and not canvas.slots[slotIndex].cancelled:
+        latestSlot = slotIndex
 
-  if completed == 0:
-    return false
+  var latest: GpuReadbackData
+  var latestAlphaMode = gcamStraight
+  var completed = 0
+  var publishable = false
+  while completed < readyCount:
+    let slotIndex = canvas.pendingOrder[0]
+    let readback = canvas.slots[slotIndex].readback
+    if slotIndex == latestSlot:
+      if not canvas.host.tryTakeGpuReadback(readback, latest):
+        break
+      latestAlphaMode = canvas.slots[slotIndex].alphaMode
+      publishable = true
+    elif not canvas.host.discardReadyGpuReadback(readback):
+      break
+    canvas.slots[slotIndex].pending = false
+    canvas.pendingOrder.delete(0)
+    canvas.slots[slotIndex].submission = nil
+    inc completed
+
   if not publishable:
     canvas.completedFrameNumber += uint64(completed)
     return false
@@ -338,27 +424,36 @@ proc collectGpuCanvasFrame*(canvas: GpuCanvasSurface): bool {.discardable.} =
       latest.format != canvas.configValue.format:
     raise newException(GpuHostError, "GPU canvas readback does not match its surface")
   if latest.format == gtfRgba8 and
-      canvas.configValue.alphaMode == gcamStraight:
-    canvas.surface.replacePixels(latest.pixels, int(latest.rowStride))
+      latestAlphaMode == gcamStraight:
+    if uint64(latest.rowStride) == uint64(latest.width) * RasterBytesPerPixel:
+      canvas.surface.replaceOwnedPixels(latest.pixels)
+    else:
+      canvas.surface.replacePixels(latest.pixels, int(latest.rowStride))
   else:
-    let rgba = convertReadback(latest, canvas.configValue.alphaMode)
-    canvas.surface.replacePixels(rgba)
+    var rgba = convertReadback(latest, latestAlphaMode)
+    canvas.surface.replaceOwnedPixels(rgba)
   canvas.completedFrameNumber += uint64(completed)
   true
 
-proc closeGpuCanvasSurface*(canvas: GpuCanvasSurface): bool {.discardable.} =
+proc hasCurrentResources(canvas: GpuCanvasSurface): bool =
+  canvas.host.isReady() and canvas.generation == canvas.host.generation()
+
+proc canCloseGpuCanvasSurface*(canvas: GpuCanvasSurface): bool =
+  ## Return whether the Canvas can close immediately.
   if canvas.isNil or canvas.closedValue:
     return false
+  not canvas.hasCurrentResources() or
+    (not canvas.host.hasActiveGpuFrame() and canvas.pendingOrder.len == 0 and
+      not canvas.host.isGpuResourcePresentationRetained(canvas.target))
 
-  let resourcesAreCurrent =
-    canvas.host.isReady() and canvas.generation == canvas.host.generation()
-  if canvas.pendingOrder.len != 0 and resourcesAreCurrent:
+proc closeGpuCanvasSurface*(canvas: GpuCanvasSurface): bool {.discardable.} =
+  if not canvas.canCloseGpuCanvasSurface():
     return false
 
-  if resourcesAreCurrent:
+  if canvas.hasCurrentResources():
+    discard canvas.host.releaseGpuResource(canvas.target)
     for index in countdown(canvas.slots.high, 0):
       discard canvas.host.releaseGpuResource(canvas.slots[index].texture)
-    discard canvas.host.releaseGpuResource(canvas.target)
   canvas.pendingOrder.setLen(0)
   canvas.slots.setLen(0)
   canvas.closedValue = true

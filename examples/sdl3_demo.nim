@@ -71,6 +71,7 @@ type
 
 const
   maxDemoClipboardBytes = maxPasteEventBytes
+  maxHoverMovesPerFrame = 64
   maxWheelEventsPerFrame = 8
   scrollIndicatorIdleDelaySeconds = 0.10
 
@@ -2643,7 +2644,20 @@ proc moveTextControlFocus(
 proc normalizeTextControlFocus(ui: UiRoot; inputState: var InteractionState; hitTarget: Option[NodeId]) =
   discard ui.normalizeFocus(inputState, hitTarget)
 
-proc cursorForPoint(ui: UiRoot; regions: openArray[HitRegion]; point: Vec2): CursorKind =
+proc cursorForPoint(
+    ui: UiRoot;
+    inputState: InteractionState;
+    regions: openArray[HitRegion];
+    point: Vec2
+): CursorKind =
+  if not inputState.keyboardDragging:
+    case inputState.dragFeedback
+    of dgfNoDrop:
+      return ckNotAllowed
+    of dgfCopy, dgfMove, dgfLink:
+      return ckMove
+    of dgfNone:
+      discard
   let hit = hitTest(regions, point)
   let hitTarget =
     if hit.isSome: some(hit.get.node)
@@ -2897,13 +2911,15 @@ proc coalescePointerMove(
     app: var Sdl3Renderer;
     queuedEvents: var seq[Sdl3Event];
     event: var Sdl3Event;
-    processedEvents: var int
+    processedEvents: var int;
+    inputState: InteractionState
 ) =
-  if event.kind != sekPointerMove:
+  if not event.canCoalesceHoverMotion(inputState):
     return
   var next: Sdl3Event
-  while app.pollDemoEvent(queuedEvents, next):
-    if next.kind == sekPointerMove:
+  while processedEvents < maxHoverMovesPerFrame and
+      app.pollDemoEvent(queuedEvents, next):
+    if next.canCoalesceHoverMotion(inputState):
       event = next
       inc processedEvents
     else:
@@ -2921,12 +2937,7 @@ proc coalesceWheel(
   var next: Sdl3Event
   while processedEvents < maxWheelEventsPerFrame and
       app.pollDemoEvent(queuedEvents, next):
-    if next.kind == sekWheel:
-      event.wheelX += next.wheelX
-      event.wheelY += next.wheelY
-      event.wheelMouseX = next.wheelMouseX
-      event.wheelMouseY = next.wheelMouseY
-      event.timestamp = next.timestamp
+    if event.mergeWheelEvent(next):
       inc processedEvents
     else:
       queuedEvents.insert(next, 0)
@@ -3112,7 +3123,7 @@ proc main() =
     pendingFrame = false
     while app.pollDemoEvent(queuedEvents, event):
       inc processedEvents
-      app.coalescePointerMove(queuedEvents, event, processedEvents)
+      app.coalescePointerMove(queuedEvents, event, processedEvents, inputState)
       app.coalesceWheel(queuedEvents, event, processedEvents)
       app.coalesceTextEditKeyRepeat(queuedEvents, event, processedEvents)
       if event.isStaleTextControlEvent(textFocusChangedAt):
@@ -3134,6 +3145,8 @@ proc main() =
           if ui.tree.root.isSome:
             discard ui.events.emit(ui.tree, ui.tree.root.get, InputEvent(kind: iekResize))
           needsFrame = true
+        else:
+          frameDirty = true
       of sekFocus:
         staticLayerDirty = true
         if ui.tree.root.isSome:
@@ -3156,7 +3169,6 @@ proc main() =
         paintOnlyDirty = true
       of sekPointerMove:
         let point = vec2(event.x, event.y)
-        app.setCursor(ui.cursorForPoint(frame.regions, point))
         let previousHover = inputState.hoveredTarget
         let dragging = inputState.pressedTarget.isSome
         let scrollbarPointer = inputState.scrollbarPointerTarget.isSome
@@ -3166,7 +3178,8 @@ proc main() =
           pointerMoveEvent(point, event.pointer, event.timestamp), ui.scroll
         )
         ui.normalizeTextControlDispatches(frame.regions, dispatches)
-        discard ui.handleEvents(dispatches)
+        discard ui.handleEvents(inputState, dispatches)
+        app.setCursor(ui.cursorForPoint(inputState, frame.regions, point))
         if ui.scroll.revision != scrollRevision:
           retainedScrollPaintPending = true
           frameDirty = true
@@ -3223,7 +3236,7 @@ proc main() =
               point, event.button, event.pointer, event.timestamp
             ), ui.scroll
           )
-          discard ui.handleEvents(dispatches)
+          discard ui.handleEvents(inputState, dispatches)
           if ui.scroll.revision != scrollRevision:
             retainedScrollPaintPending = true
             frameDirty = true
@@ -3247,7 +3260,7 @@ proc main() =
           ), ui.scroll
         )
         ui.normalizeTextControlDispatches(frame.regions, dispatches)
-        discard ui.handleEvents(dispatches)
+        discard ui.handleEvents(inputState, dispatches)
         ui.normalizeTextControlFocus(inputState, normalizedHitTarget)
         dirtyStyleRoots.addDirtyRoot(inputState.focusedTarget)
         if textHit.isSome:
@@ -3342,7 +3355,8 @@ proc main() =
           ), ui.scroll
         )
         ui.normalizeTextControlDispatches(frame.regions, dispatches)
-        discard ui.handleEvents(dispatches)
+        discard ui.handleEvents(inputState, dispatches)
+        app.setCursor(ui.cursorForPoint(inputState, frame.regions, point))
         if scrollbarPointer:
           continue
         staticLayerDirty = true
@@ -3361,7 +3375,10 @@ proc main() =
             ui.tree, frame.regions, input.get, ui.scroll
           )
           ui.normalizeTextControlDispatches(frame.regions, dispatches)
-          discard ui.handleEvents(dispatches)
+          discard ui.handleEvents(inputState, dispatches)
+          app.setCursor(ui.cursorForPoint(
+            inputState, frame.regions, vec2(event.x, event.y)
+          ))
         dirtyStyleRoots.addDirtyRoot(previousPressedTarget)
         dirtyStyleRoots.addDirtyRoot(previousCaptureTarget)
         textFocusDiscardMode = tfdNone
@@ -3817,7 +3834,7 @@ proc main() =
             inputState.processInput(ui.tree, frame.regions, wheel)
           else:
             inputState.processInput(ui.tree, frame.regions, wheel, ui.scroll)
-        let handled = ui.handleEvents(dispatches)
+        let handled = ui.handleEvents(inputState, dispatches)
         if ui.scroll.revision != scrollRevision:
           retainedScrollPaintPending = true
           frameDirty = true
@@ -3833,7 +3850,7 @@ proc main() =
         let input = event.pointerInputEvent()
         if input.isSome:
           let dispatches = inputState.processInput(ui.tree, frame.regions, input.get)
-          discard ui.handleEvents(dispatches)
+          discard ui.handleEvents(inputState, dispatches)
         paintOnlyDirty = true
       of sekTouchMove:
         staticLayerDirty = true
@@ -3842,21 +3859,21 @@ proc main() =
           let dispatches = inputState.processInput(
             ui.tree, frame.regions, input.get
           )
-          discard ui.handleEvents(dispatches)
+          discard ui.handleEvents(inputState, dispatches)
         paintOnlyDirty = true
       of sekTouchEnd:
         staticLayerDirty = true
         let input = event.pointerInputEvent()
         if input.isSome:
           let dispatches = inputState.processInput(ui.tree, frame.regions, input.get)
-          discard ui.handleEvents(dispatches)
+          discard ui.handleEvents(inputState, dispatches)
         paintOnlyDirty = true
       of sekTouchCancel:
         staticLayerDirty = true
         let input = event.pointerInputEvent()
         if input.isSome:
           let dispatches = inputState.processInput(ui.tree, frame.regions, input.get)
-          discard ui.handleEvents(dispatches)
+          discard ui.handleEvents(inputState, dispatches)
         paintOnlyDirty = true
       of sekPenProximityIn, sekPenProximityOut,
          sekPenButtonDown, sekPenButtonUp:
@@ -3865,7 +3882,7 @@ proc main() =
           let dispatches = inputState.processInput(
             ui.tree, frame.regions, input.get, ui.scroll
           )
-          discard ui.handleEvents(dispatches)
+          discard ui.handleEvents(inputState, dispatches)
         paintOnlyDirty = true
       of sekStreamWake:
         # The full demo does not own a stream binding. Applications route this
@@ -3900,7 +3917,7 @@ proc main() =
       let scrollRevision = ui.scroll.revision
       let scrollEndDispatches = inputState.finishScroll(ui.scroll)
       if scrollEndDispatches.len > 0:
-        discard ui.handleEvents(scrollEndDispatches)
+        discard ui.handleEvents(inputState, scrollEndDispatches)
       if ui.scroll.revision != scrollRevision:
         finishScrollFrame(ui, frame)
         staticLayerDirty = true

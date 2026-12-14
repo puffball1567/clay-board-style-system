@@ -1,5 +1,5 @@
 import std/[math, options, sets, tables]
-import ../core/[dirty_domain, geometry, node]
+import ../core/[computed_style, dirty_domain, geometry, node]
 import ../data/form_data
 import ../hit/hit_test
 import ../layout/scroll_state
@@ -155,7 +155,28 @@ type
     epfPointer,
     epfFocusOwnership,
     epfFormData,
-    epfMotion
+    epfMotion,
+    epfDragData,
+    epfDragOperations,
+    epfDropOperation,
+    epfDropDataEntry,
+    epfDragInputMethod
+
+  DragOperation* = enum
+    dgoCopy,
+    dgoMove,
+    dgoLink
+
+  DragFeedback* = enum
+    dgfNone,
+    dgfNoDrop,
+    dgfCopy,
+    dgfMove,
+    dgfLink
+
+  DragInputMethod* = enum
+    dimPointer,
+    dimKeyboard
 
   EventDefinition* = object
     producer*: EventDispatchMode
@@ -213,6 +234,12 @@ type
     ## Uncommon managed payloads stay behind one pointer so pointer, keyboard,
     ## and animation events remain compact on the dispatch hot path.
     formData: FormData
+    dragData: FormData
+    hasDragData: bool
+    dragOperations: Option[set[DragOperation]]
+    dropOperation: Option[DragOperation]
+    dropDataEntry: Option[FormDataEntry]
+    dragInputMethod: DragInputMethod
     motionName: string
     motionElapsedSeconds: float64
     motionIteration: uint64
@@ -248,6 +275,15 @@ type
   InteractionState* = object
     pressedTarget*: Option[NodeId]
     pointerDownPosition*: Option[Vec2]
+    pressedButton*: Option[int]
+    dragThreshold: float32
+    dragAutoScrollMargin: float32
+    dragAutoScrollStep: float32
+    dragAutoScrollTarget*: Option[NodeId]
+    keyboardDragActive: bool
+    dragPayload: InputEventPayload
+    acceptedDropOperation: Option[DragOperation]
+    acceptedDropDataEntry: Option[FormDataEntry]
     focusedTarget*: Option[NodeId]
     focusSerial*: int
     hoveredTarget*: Option[NodeId]
@@ -294,6 +330,8 @@ type
 
 const maxPasteEventBytes* = 8_192
 const dragStartThreshold* = 4.0'f32
+const dragAutoScrollMargin* = 24.0'f32
+const dragAutoScrollStep* = 12.0'f32
 
 proc ignoredEvent*(): EventOutcome =
   EventOutcome()
@@ -557,6 +595,16 @@ func buildEventDefinitions(): array[InputEventKind, EventDefinition] =
   }:
     result[kind].payload = {epfText, epfFocusOwnership}
   result[iekSubmit].payload = {epfFormData}
+  for kind in {
+    iekDrag, iekDragEnd, iekDragEnter, iekDragExit, iekDragLeave,
+    iekDragOver, iekDragStart, iekDrop
+  }:
+    result[kind].payload.incl epfDragData
+    result[kind].payload.incl epfDragOperations
+    result[kind].payload.incl epfDragInputMethod
+  for kind in {iekDrop, iekDragEnd}:
+    result[kind].payload.incl epfDropOperation
+    result[kind].payload.incl epfDropDataEntry
 
   template aliases(kind: InputEventKind; first, second: InputEventKind) =
     result[kind].aliases = [first, second]
@@ -625,7 +673,7 @@ proc formData*(event: InputEvent): Option[FormData] =
   ## Returns `some` even for an intentionally empty submitted form. Synthetic
   ## submit events built only from `iekSubmit` retain their legacy no-payload
   ## behavior and return `none`.
-  if event.payload.isNil:
+  if event.kind != iekSubmit or event.payload.isNil:
     none(FormData)
   else:
     some(event.payload.formData)
@@ -633,6 +681,62 @@ proc formData*(event: InputEvent): Option[FormData] =
 proc formData*(dispatch: DispatchResult): Option[FormData] {.inline.} =
   ## Convenience access for `onSubmit` and additive submit listeners.
   dispatch.event.formData()
+
+proc dragData*(event: InputEvent): Option[FormData] =
+  ## Text and Blob entries supplied by the pressed drag source. An empty
+  ## FormData is still a present payload; ordinary drags return `none`.
+  if event.kind notin {
+      iekDrag, iekDragEnd, iekDragEnter, iekDragExit, iekDragLeave,
+      iekDragOver, iekDragStart, iekDrop
+  } or event.payload.isNil or not event.payload.hasDragData:
+    return none(FormData)
+  some(event.payload.dragData)
+
+proc dragData*(dispatch: DispatchResult): Option[FormData] {.inline.} =
+  dispatch.event.dragData()
+
+proc dragOperations*(event: InputEvent): Option[set[DragOperation]] =
+  ## `none` means the legacy unconditional drop lifecycle. `some({})`
+  ## explicitly offers no acceptable operation.
+  if event.kind notin {
+      iekDrag, iekDragEnd, iekDragEnter, iekDragExit, iekDragLeave,
+      iekDragOver, iekDragStart, iekDrop
+  } or event.payload.isNil:
+    return none(set[DragOperation])
+  event.payload.dragOperations
+
+proc dragOperations*(dispatch: DispatchResult): Option[set[DragOperation]] {.inline.} =
+  dispatch.event.dragOperations()
+
+proc dragInputMethod*(event: InputEvent): Option[DragInputMethod] =
+  if event.kind notin {
+      iekDrag, iekDragEnd, iekDragEnter, iekDragExit, iekDragLeave,
+      iekDragOver, iekDragStart, iekDrop
+  }:
+    return none(DragInputMethod)
+  some(if event.payload.isNil: dimPointer else: event.payload.dragInputMethod)
+
+proc dragInputMethod*(dispatch: DispatchResult): Option[DragInputMethod] {.inline.} =
+  dispatch.event.dragInputMethod()
+
+proc dropOperation*(event: InputEvent): Option[DragOperation] =
+  ## The negotiated operation of a completed drop. A canceled or rejected
+  ## drag end, and a legacy drop without negotiation, return `none`.
+  if event.kind notin {iekDrop, iekDragEnd} or event.payload.isNil:
+    return none(DragOperation)
+  event.payload.dropOperation
+
+proc dropOperation*(dispatch: DispatchResult): Option[DragOperation] {.inline.} =
+  dispatch.event.dropOperation()
+
+proc dropDataEntry*(event: InputEvent): Option[FormDataEntry] =
+  ## The entry selected by a data-aware drop target, if one completed the drop.
+  if event.kind notin {iekDrop, iekDragEnd} or event.payload.isNil:
+    return none(FormDataEntry)
+  event.payload.dropDataEntry
+
+proc dropDataEntry*(dispatch: DispatchResult): Option[FormDataEntry] {.inline.} =
+  dispatch.event.dropDataEntry()
 
 proc motionEvent*(
     kind: InputEventKind;
@@ -930,6 +1034,15 @@ proc lostPointerCaptureEvent*(target: NodeId): DispatchResult =
 proc initInteractionState*(): InteractionState =
   InteractionState(
     pressedTarget: none(NodeId),
+    pressedButton: none(int),
+    dragThreshold: dragStartThreshold,
+    dragAutoScrollMargin: dragAutoScrollMargin,
+    dragAutoScrollStep: dragAutoScrollStep,
+    dragAutoScrollTarget: none(NodeId),
+    keyboardDragActive: false,
+    dragPayload: nil,
+    acceptedDropOperation: none(DragOperation),
+    acceptedDropDataEntry: none(FormDataEntry),
     focusedTarget: none(NodeId),
     focusSerial: 0,
     hoveredTarget: none(NodeId),
@@ -944,6 +1057,174 @@ proc initInteractionState*(): InteractionState =
     lastClickButton: 0,
     clickCount: 0
   )
+
+proc dragStartDistance*(state: InteractionState): float32 {.inline.} =
+  ## The minimum Manhattan pointer movement before a drag starts.
+  state.dragThreshold
+
+proc setDragStartDistance*(state: var InteractionState; distance: float32) =
+  ## Configure the gesture threshold in layout pixels. Existing active drags
+  ## continue, while a pending press uses the new distance on its next move.
+  if not (distance > 0 and distance < Inf.float32):
+    raise newException(ValueError, "drag start distance must be finite and positive")
+  state.dragThreshold = distance
+
+proc setDragAutoScroll*(
+    state: var InteractionState; margin, step: float32
+) =
+  ## Set the edge band and scroll distance per drag pointer sample in layout
+  ## pixels. Zero for either value disables automatic scrolling.
+  if not (margin >= 0 and margin < Inf.float32 and
+      step >= 0 and step < Inf.float32):
+    raise newException(ValueError, "drag auto-scroll values must be finite and nonnegative")
+  state.dragAutoScrollMargin = margin
+  state.dragAutoScrollStep = step
+
+proc setDragData*(
+    state: var InteractionState; source: NodeId; data: FormData
+): bool {.discardable.} =
+  ## Arm an immutable text/Blob payload after pointer down and before the
+  ## gesture crosses the drag threshold. Only the pressed source may arm it.
+  if state.pressedTarget != some(source) or state.dragTarget.isSome:
+    return false
+  let operations =
+    if state.dragPayload.isNil: none(set[DragOperation])
+    else: state.dragPayload.dragOperations
+  state.dragPayload = InputEventPayload(
+    dragData: data,
+    hasDragData: true,
+    dragOperations: operations
+  )
+  true
+
+proc clearDragData*(state: var InteractionState) =
+  ## Revoke data for subsequent events. Already synthesized events retain it.
+  if state.dragPayload.isNil:
+    return
+  let operations = state.dragPayload.dragOperations
+  state.dragPayload =
+    if operations.isSome: InputEventPayload(
+      dragOperations: operations,
+      dragInputMethod: state.dragPayload.dragInputMethod
+    )
+    else: nil
+  state.acceptedDropOperation = none(DragOperation)
+  state.acceptedDropDataEntry = none(FormDataEntry)
+
+proc dragData*(state: InteractionState): Option[FormData] =
+  if state.dragPayload.isNil or not state.dragPayload.hasDragData:
+    none(FormData)
+  else:
+    some(state.dragPayload.dragData)
+
+proc setDragOperations*(
+    state: var InteractionState;
+    source: NodeId;
+    operations: set[DragOperation]
+): bool {.discardable.} =
+  ## Opt into negotiated drops. Call after pointer down and before drag start.
+  ## An empty offer deliberately prevents any negotiated drop.
+  if state.pressedTarget != some(source) or state.dragTarget.isSome:
+    return false
+  let data = state.dragData()
+  state.dragPayload = InputEventPayload(
+    dragData: if data.isSome: data.get else: FormData(),
+    hasDragData: data.isSome,
+    dragOperations: some(operations)
+  )
+  true
+
+proc clearDragOperations*(
+    state: var InteractionState; source: NodeId
+): bool {.discardable.} =
+  ## Return a pending drag to the legacy drop lifecycle.
+  if state.pressedTarget != some(source) or state.dragTarget.isSome:
+    return false
+  let data = state.dragData()
+  state.dragPayload =
+    if data.isSome: InputEventPayload(
+      dragData: data.get, hasDragData: true
+    )
+    else: nil
+  true
+
+proc dragOperations*(state: InteractionState): Option[set[DragOperation]] =
+  if state.dragPayload.isNil:
+    none(set[DragOperation])
+  else:
+    state.dragPayload.dragOperations
+
+proc acceptDropOperation*(
+    state: var InteractionState;
+    target: NodeId;
+    operation: DragOperation
+): bool {.discardable.} =
+  ## Called by the current drop target after handling `onDragOver`.
+  let offered = state.dragOperations()
+  if state.dragTarget.isNone or state.dragOverTarget != some(target) or
+      offered.isNone or operation notin offered.get:
+    return false
+  state.acceptedDropOperation = some(operation)
+  state.acceptedDropDataEntry = none(FormDataEntry)
+  true
+
+proc acceptDropDataEntry*(
+    state: var InteractionState;
+    target: NodeId;
+    operation: DragOperation;
+    name: string;
+    kind: FormDataValueKind
+): bool {.discardable.} =
+  ## Accept an offered operation only when the transfer contains a matching
+  ## field. The first matching entry is retained as the selected drop value.
+  let offered = state.dragOperations()
+  let data = state.dragData()
+  if state.dragTarget.isNone or state.dragOverTarget != some(target) or
+      offered.isNone or operation notin offered.get or data.isNone:
+    return false
+  for entry in data.get.items:
+    if entry.name == name and entry.kind == kind:
+      state.acceptedDropOperation = some(operation)
+      state.acceptedDropDataEntry = some(entry)
+      return true
+  false
+
+proc declineDropOperation*(
+    state: var InteractionState; target: NodeId
+): bool {.discardable.} =
+  if state.dragTarget.isNone or state.dragOverTarget != some(target) or
+      state.dragOperations().isNone:
+    return false
+  state.acceptedDropOperation = none(DragOperation)
+  state.acceptedDropDataEntry = none(FormDataEntry)
+  true
+
+proc dropOperation*(state: InteractionState): Option[DragOperation] {.inline.} =
+  state.acceptedDropOperation
+
+proc dragFeedback*(state: InteractionState): DragFeedback =
+  ## Read after dispatching drag-over handlers. Legacy drags have no
+  ## negotiated operation and leave cursor policy to the host.
+  if state.dragTarget.isNone or state.dragOperations().isNone:
+    return dgfNone
+  if state.dragOverTarget.isNone or state.acceptedDropOperation.isNone:
+    return dgfNoDrop
+  case state.acceptedDropOperation.get
+  of dgoCopy: dgfCopy
+  of dgoMove: dgfMove
+  of dgoLink: dgfLink
+
+proc dropDataEntry*(state: InteractionState): Option[FormDataEntry] {.inline.} =
+  state.acceptedDropDataEntry
+
+proc keyboardDragging*(state: InteractionState): bool {.inline.} =
+  state.keyboardDragActive
+
+proc clearDragTransfer*(state: var InteractionState) =
+  ## Release data, offered operations, and the current target's acceptance.
+  state.dragPayload = nil
+  state.acceptedDropOperation = none(DragOperation)
+  state.acceptedDropDataEntry = none(FormDataEntry)
 
 proc setFocusedTarget*(state: var InteractionState; target: Option[NodeId]): bool =
   if state.focusedTarget == target:
@@ -1491,6 +1772,61 @@ proc localForTarget(
       return some(vec2(point.x - origin.x, point.y - origin.y))
   none(Vec2)
 
+proc dragEvent(
+    kind: InputEventKind;
+    position: Option[Vec2];
+    payload: InputEventPayload;
+    operation = none(DragOperation);
+    entry = none(FormDataEntry)
+): InputEvent =
+  var eventPayload = payload
+  if operation.isSome:
+    eventPayload = InputEventPayload(
+      dragData: if payload.isNil: FormData() else: payload.dragData,
+      hasDragData: not payload.isNil and payload.hasDragData,
+      dragOperations:
+        if payload.isNil: none(set[DragOperation])
+        else: payload.dragOperations,
+      dropOperation: operation,
+      dropDataEntry: entry,
+      dragInputMethod:
+        if payload.isNil: dimPointer else: payload.dragInputMethod
+    )
+  InputEvent(kind: kind, position: position, payload: eventPayload)
+
+proc updateDragOver(
+    state: var InteractionState;
+    target: Option[NodeId];
+    targetLocal: Option[Vec2];
+    position: Option[Vec2];
+    events: var seq[DispatchResult]
+) =
+  # A target must renew its acceptance for each drag-over sample. A release
+  # without a new sample keeps the latest accepted operation.
+  state.acceptedDropOperation = none(DragOperation)
+  state.acceptedDropDataEntry = none(FormDataEntry)
+  if target != state.dragOverTarget:
+    if state.dragOverTarget.isSome:
+      for kind in [iekDragLeave, iekDragExit]:
+        events.add DispatchResult(
+          target: state.dragOverTarget,
+          local: none(Vec2),
+          event: dragEvent(kind, position, state.dragPayload)
+        )
+    if target.isSome:
+      events.add DispatchResult(
+        target: target,
+        local: targetLocal,
+        event: dragEvent(iekDragEnter, position, state.dragPayload)
+      )
+    state.dragOverTarget = target
+  if target.isSome:
+    events.add DispatchResult(
+      target: target,
+      local: targetLocal,
+      event: dragEvent(iekDragOver, position, state.dragPayload)
+    )
+
 proc disabledTarget(tree: Tree; target: Option[NodeId]): bool =
   var current = target
   while current.isSome:
@@ -1502,12 +1838,124 @@ proc disabledTarget(tree: Tree; target: Option[NodeId]): bool =
     current = tree.nodes[id.nodeIndex].parent
   false
 
-proc exceededDragThreshold(start, current: Option[Vec2]): bool =
+proc cancelKeyboardDrag*(state: var InteractionState): seq[DispatchResult] =
+  ## Cancel an active keyboard drag and retain its immutable payload on the
+  ## returned events, even after the interaction releases it.
+  if not state.keyboardDragActive:
+    return
+  let source = state.dragTarget
+  let payload = state.dragPayload
+  state.updateDragOver(none(NodeId), none(Vec2), none(Vec2), result)
+  state.keyboardDragActive = false
+  state.dragTarget = none(NodeId)
+  state.dragOverTarget = none(NodeId)
+  state.clearDragTransfer()
+  if source.isSome:
+    result.add DispatchResult(
+      target: source,
+      local: none(Vec2),
+      event: dragEvent(iekDragEnd, none(Vec2), payload)
+    )
+
+proc startKeyboardDrag*(
+    state: var InteractionState;
+    tree: Tree;
+    source: NodeId;
+    operations: set[DragOperation];
+    data = none(FormData)
+): Option[DispatchResult] =
+  ## Begin a drag from the focused source. The host maps its chosen keyboard
+  ## command to this API, then dispatches the returned DragStart event.
+  if state.keyboardDragActive or state.dragTarget.isSome or
+      state.pressedTarget.isSome or state.focusedTarget != some(source) or
+      not tree.isValid(source) or not tree.isWithinFocusScope(source) or
+      tree.isInert(source) or tree.disabledTarget(some(source)):
+    return none(DispatchResult)
+  state.dragPayload = InputEventPayload(
+    dragData: if data.isSome: data.get else: FormData(),
+    hasDragData: data.isSome,
+    dragOperations: some(operations),
+    dragInputMethod: dimKeyboard
+  )
+  state.keyboardDragActive = true
+  state.dragTarget = some(source)
+  state.dragOverTarget = none(NodeId)
+  some(DispatchResult(
+    target: some(source),
+    local: none(Vec2),
+    event: dragEvent(iekDragStart, none(Vec2), state.dragPayload)
+  ))
+
+proc advanceKeyboardDrag*(
+    state: var InteractionState; tree: Tree
+): seq[DispatchResult] =
+  ## Re-evaluate the focused target after keyboard focus navigation. The
+  ## target accepts an operation while handling the returned DragOver event.
+  if not state.keyboardDragActive:
+    return
+  let source = state.dragTarget
+  if source.isNone or not tree.isValid(source.get) or
+      not tree.isWithinFocusScope(source.get) or tree.isInert(source.get) or
+      tree.disabledTarget(source):
+    return state.cancelKeyboardDrag()
+  var target = state.focusedTarget
+  if target.isSome and (not tree.isValid(target.get) or
+      not tree.isWithinFocusScope(target.get) or tree.isInert(target.get) or
+      tree.disabledTarget(target)):
+    target = none(NodeId)
+  result.add DispatchResult(
+    target: source,
+    local: none(Vec2),
+    event: dragEvent(iekDrag, none(Vec2), state.dragPayload)
+  )
+  state.updateDragOver(target, none(Vec2), none(Vec2), result)
+
+proc finishKeyboardDrag*(
+    state: var InteractionState; tree: Tree
+): seq[DispatchResult] =
+  ## Complete only when the current focused target accepted an offered
+  ## operation on its latest DragOver event.
+  if not state.keyboardDragActive:
+    return
+  let source = state.dragTarget
+  if source.isNone or not tree.isValid(source.get) or
+      not tree.isWithinFocusScope(source.get) or tree.isInert(source.get) or
+      tree.disabledTarget(source):
+    return state.cancelKeyboardDrag()
+  let target = state.dragOverTarget
+  let operation = state.acceptedDropOperation
+  let selectedEntry = state.acceptedDropDataEntry
+  let payload = state.dragPayload
+  let canDrop = target.isSome and target == state.focusedTarget and
+    tree.isValid(target.get) and tree.isWithinFocusScope(target.get) and
+    not tree.isInert(target.get) and not tree.disabledTarget(target) and
+    operation.isSome
+  state.keyboardDragActive = false
+  state.dragTarget = none(NodeId)
+  state.dragOverTarget = none(NodeId)
+  state.clearDragTransfer()
+  if canDrop:
+    result.add DispatchResult(
+      target: target,
+      local: none(Vec2),
+      event: dragEvent(iekDrop, none(Vec2), payload, operation, selectedEntry)
+    )
+  result.add DispatchResult(
+    target: source,
+    local: none(Vec2),
+    event: dragEvent(iekDragEnd, none(Vec2), payload,
+      if canDrop: operation else: none(DragOperation),
+      if canDrop: selectedEntry else: none(FormDataEntry))
+  )
+
+proc exceededDragThreshold(
+    start, current: Option[Vec2]; threshold: float32
+): bool =
   if start.isNone or current.isNone:
     return false
   let dx = abs(current.get.x - start.get.x)
   let dy = abs(current.get.y - start.get.y)
-  dx + dy >= dragStartThreshold
+  dx + dy >= threshold
 
 proc finishScroll*(state: var InteractionState): seq[DispatchResult] =
   if state.scrollTarget.isSome:
@@ -1536,6 +1984,92 @@ proc scrollDispatch(target: NodeId): DispatchResult =
     local: none(Vec2),
     event: InputEvent(kind: iekScroll)
   )
+
+proc finishDragAutoScroll*(
+    state: var InteractionState; scroll: var ScrollState
+): seq[DispatchResult] =
+  ## End a drag's scroll session, including when its source is disposed.
+  if state.dragAutoScrollTarget.isSome:
+    let target = state.dragAutoScrollTarget.get
+    state.dragAutoScrollTarget = none(NodeId)
+    if scroll.metricsFor(target).isSome:
+      discard scroll.setScrolling(target, false)
+      result.add DispatchResult(
+        target: some(target),
+        local: none(Vec2),
+        event: InputEvent(kind: iekScrollEnd)
+      )
+
+proc dragEdgeDelta(
+    point: Vec2; viewport: Rect; margin, step: float32
+): Vec2 =
+  if margin <= 0 or step <= 0 or viewport.w <= 0 or viewport.h <= 0 or
+      point.x < viewport.x or point.x >= viewport.x + viewport.w or
+      point.y < viewport.y or point.y >= viewport.y + viewport.h:
+    return vec2(0, 0)
+  let edgeX = min(margin, viewport.w * 0.5'f32)
+  let edgeY = min(margin, viewport.h * 0.5'f32)
+  if point.x < viewport.x + edgeX:
+    result.x = -step
+  elif point.x > viewport.x + viewport.w - edgeX:
+    result.x = step
+  if point.y < viewport.y + edgeY:
+    result.y = -step
+  elif point.y > viewport.y + viewport.h - edgeY:
+    result.y = step
+
+proc updateDragAutoScroll(
+    state: var InteractionState;
+    tree: Tree;
+    regions: openArray[HitRegion];
+    target: Option[NodeId];
+    position: Option[Vec2];
+    scroll: var ScrollState;
+    output: var seq[DispatchResult]
+) =
+  if state.dragTarget.isSome and target.isSome and position.isSome and
+      state.dragAutoScrollMargin > 0 and state.dragAutoScrollStep > 0 and
+      tree.isValid(target.get) and not tree.isInert(target.get) and
+      not tree.disabledTarget(target):
+    var current = target
+    while current.isSome:
+      let id = current.get
+      if not tree.isValid(id):
+        break
+      let metrics = scroll.metricsFor(id)
+      if metrics.isSome:
+        for region in regions:
+          if region.node != id or region.kind != hrContent:
+            continue
+          var edgePoint = position.get
+          var viewport = region.rect
+          if region.shape.isSome and
+              not region.shape.get.transform.isIdentity and
+              region.shape.get.inverseTransform.isSome:
+            edgePoint = region.shape.get.inverseTransform.get.transformPoint(
+              edgePoint
+            )
+            viewport = region.shape.get.source
+          let delta = dragEdgeDelta(edgePoint, viewport,
+            state.dragAutoScrollMargin, state.dragAutoScrollStep)
+          if delta.x == 0 and delta.y == 0:
+            break
+          if scroll.scrollBy(id, delta):
+            if state.dragAutoScrollTarget != some(id):
+              output.add state.finishDragAutoScroll(scroll)
+            state.dragAutoScrollTarget = some(id)
+            output.add scrollDispatch(id)
+            return
+          let item = metrics.get
+          if (delta.x != 0 and item.enabledX and
+              item.overscrollX != obAuto) or
+              (delta.y != 0 and item.enabledY and
+              item.overscrollY != obAuto):
+            output.add state.finishDragAutoScroll(scroll)
+            return
+          break
+      current = tree.nodes[id.nodeIndex].parent
+  output.add state.finishDragAutoScroll(scroll)
 
 proc updateScrollbarDrag(
     state: InteractionState;
@@ -1669,6 +2203,8 @@ proc restrictToFocusScope(state: var InteractionState; tree: var Tree) =
     tree.updateHoverState(none(NodeId))
   if hadOutsidePress:
     state.pointerDownPosition = none(Vec2)
+    state.pressedButton = none(int)
+    state.clearDragTransfer()
     tree.updateActiveState(none(NodeId))
 
 proc processInputImpl(
@@ -1688,7 +2224,18 @@ proc processInputImpl(
   else:
     discard
 
+  if state.keyboardDragActive and
+      (event.kind in {iekPointerDown, iekPointerUp, iekPointerCancel} or
+      state.dragTarget.isNone or not tree.isValid(state.dragTarget.get) or
+      not tree.isWithinFocusScope(state.dragTarget.get) or
+      tree.isInert(state.dragTarget.get) or
+      tree.disabledTarget(state.dragTarget)):
+    result.add state.cancelKeyboardDrag()
+
   state.restrictToFocusScope(tree)
+  if scroll != nil and (state.dragTarget.isNone or
+      event.kind in {iekPointerDown, iekPointerUp, iekPointerCancel}):
+    result.add state.finishDragAutoScroll(scroll[])
 
   var hit =
     if event.position.isSome: hitTest(regions, event.position.get)
@@ -1703,6 +2250,9 @@ proc processInputImpl(
   let physicalTarget =
     if hit.isSome: some(hit.get.node)
     else: none(NodeId)
+  let physicalLocal =
+    if hit.isSome: some(hit.get.local)
+    else: none(Vec2)
   var dispatch = dispatchInput(hit, event)
   case event.kind
   of iekPointerMove, iekPointerDown, iekPointerUp, iekPointerCancel:
@@ -1746,46 +2296,31 @@ proc processInputImpl(
       state.hoveredTarget = dispatch.target
     tree.updateHoverState(dispatch.target)
     if state.pressedTarget.isSome:
-      if state.dragTarget.isNone and state.pointerDownPosition.exceededDragThreshold(event.position):
+      if state.dragTarget.isNone and state.pressedButton.isSome and
+          state.pressedButton.get in {0, 1} and
+          state.pointerDownPosition.exceededDragThreshold(
+            event.position, state.dragThreshold
+          ):
         state.dragTarget = state.pressedTarget
         result.add DispatchResult(
           target: state.dragTarget,
           local: localForTarget(regions, state.dragTarget, event.position),
-          event: InputEvent(kind: iekDragStart, position: event.position)
+          event: dragEvent(iekDragStart, event.position, state.dragPayload)
         )
       if state.dragTarget.isSome:
         result.add DispatchResult(
           target: state.dragTarget,
           local: localForTarget(regions, state.dragTarget, event.position),
-          event: InputEvent(kind: iekDrag, position: event.position)
+          event: dragEvent(iekDrag, event.position, state.dragPayload)
         )
-      if dispatch.target != state.dragOverTarget:
-        if state.dragOverTarget.isSome:
-          result.add DispatchResult(
-            target: state.dragOverTarget,
-            local: none(Vec2),
-            event: InputEvent(kind: iekDragLeave, position: event.position)
-          )
-          result.add DispatchResult(
-            target: state.dragOverTarget,
-            local: none(Vec2),
-            event: InputEvent(kind: iekDragExit, position: event.position)
-          )
-        if dispatch.target.isSome:
-          result.add DispatchResult(
-            target: dispatch.target,
-            local: dispatch.local,
-            event: InputEvent(kind: iekDragEnter, position: event.position)
-          )
-        state.dragOverTarget = dispatch.target
-      if state.dragOverTarget.isSome:
-        result.add DispatchResult(
-          target: state.dragOverTarget,
-          local: dispatch.local,
-          event: InputEvent(kind: iekDragOver, position: event.position)
-        )
+        state.updateDragOver(physicalTarget, physicalLocal,
+          event.position, result)
+        if scroll != nil:
+          state.updateDragAutoScroll(tree, regions, physicalTarget,
+            event.position, scroll[], result)
     result.add dispatch
   of iekPointerDown:
+    state.clearDragTransfer()
     let targetDisabled = tree.disabledTarget(dispatch.target)
     let focusTarget =
       if blockedByFocusScope: state.focusedTarget
@@ -1797,6 +2332,9 @@ proc processInputImpl(
     state.pointerDownPosition =
       if targetDisabled: none(Vec2)
       else: event.position
+    state.pressedButton =
+      if targetDisabled: none(int)
+      else: some(if event.button.isSome: event.button.get else: 0)
     state.dragTarget = none(NodeId)
     state.dragOverTarget = none(NodeId)
     tree.updateActiveState(if targetDisabled: none(NodeId) else: dispatch.target)
@@ -1812,23 +2350,40 @@ proc processInputImpl(
     result.add dispatch
     let pressed = state.pressedTarget
     let dragTarget = state.dragTarget
+    if dragTarget.isSome and physicalTarget != state.dragOverTarget:
+      state.updateDragOver(physicalTarget, physicalLocal,
+        event.position, result)
     let dragOverTarget = state.dragOverTarget
+    let payload = state.dragPayload
+    let offered = state.dragOperations()
+    let selected = state.acceptedDropOperation
+    let selectedEntry = state.acceptedDropDataEntry
+    let canDrop = dragOverTarget.isSome and
+      tree.isValid(dragOverTarget.get) and
+      not tree.disabledTarget(dragOverTarget) and
+      not tree.isInert(dragOverTarget.get) and
+      (offered.isNone or selected.isSome)
     state.pressedTarget = none(NodeId)
     state.pointerDownPosition = none(Vec2)
+    state.pressedButton = none(int)
     state.dragTarget = none(NodeId)
     state.dragOverTarget = none(NodeId)
+    state.clearDragTransfer()
     tree.updateActiveState(none(NodeId))
     if dragTarget.isSome:
-      if dragOverTarget.isSome:
+      if canDrop:
         result.add DispatchResult(
           target: dragOverTarget,
-          local: dispatch.local,
-          event: InputEvent(kind: iekDrop, position: event.position)
+          local: physicalLocal,
+          event: dragEvent(iekDrop, event.position, payload, selected,
+            selectedEntry)
         )
       result.add DispatchResult(
         target: dragTarget,
         local: localForTarget(regions, dragTarget, event.position),
-        event: InputEvent(kind: iekDragEnd, position: event.position)
+        event: dragEvent(iekDragEnd, event.position, payload,
+          if canDrop: selected else: none(DragOperation),
+          if canDrop: selectedEntry else: none(FormDataEntry))
       )
     if dragTarget.isNone and pressed.isSome and physicalTarget == pressed and
         event.position.isSome:
@@ -1868,17 +2423,22 @@ proc processInputImpl(
       result.add released.get
   of iekPointerCancel:
     let dragTarget = state.dragTarget
+    let payload = state.dragPayload
+    if dragTarget.isSome:
+      state.updateDragOver(none(NodeId), none(Vec2), event.position, result)
     state.pressedTarget = none(NodeId)
     state.pointerDownPosition = none(Vec2)
+    state.pressedButton = none(int)
     state.dragTarget = none(NodeId)
     state.dragOverTarget = none(NodeId)
+    state.clearDragTransfer()
     tree.updateActiveState(none(NodeId))
     result.add dispatch
     if dragTarget.isSome:
       result.add DispatchResult(
         target: dragTarget,
         local: localForTarget(regions, dragTarget, event.position),
-        event: InputEvent(kind: iekDragEnd, position: event.position)
+        event: dragEvent(iekDragEnd, event.position, payload)
       )
     let released = state.releasePointer()
     if released.isSome:

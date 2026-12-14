@@ -1,6 +1,8 @@
 when not defined(cbssGpuBgfx):
   {.error: "the bgfx adapter requires -d:cbssGpuBgfx and the optional bgfxim package".}
 
+import std/options
+
 import bgfx
 
 import ../../core/geometry
@@ -19,6 +21,10 @@ type
     maxBuffers: uint8
     maxWidth, maxHeight: uint32
 
+  BgfxBorrowedResizeProc* = proc(
+    width, height, resetFlags: uint32
+  ): GpuBackendStatus {.closure, raises: [].}
+
   BgfxHostOptions* = object
     rendererType*: bgfx_renderer_type_t
     vendorId*, deviceId*: uint16
@@ -29,6 +35,11 @@ type
     depthStencilFormat*: bgfx_texture_format_t
     numBackBuffers*, maxFrameLatency*, debugTextScale*: uint8
     directPresentation*: BgfxDirectPresentationProfile
+    flushWithoutPresent*: bool
+      ## Submit offscreen frames without swapping. Requires a GpuHost
+      ## configuration with presentation disabled.
+    resizeBorrowed*: BgfxBorrowedResizeProc
+      ## The runtime owner applies and reports a borrowed window resize.
 
   BgfxAdapterContext = ref object of GpuBackendContext
     options: BgfxHostOptions
@@ -37,7 +48,11 @@ type
     initialized: bool
     config: GpuHostConfig
     swapChain: bgfx_swap_chain_t
-    completedFrame: uint32
+    completedFrame: Option[uint32]
+
+  BgfxOpenGlRenderTargetSource = ref object of GpuBackendRenderTargetSource
+    context: pointer
+    texture: uint32
 
   BgfxDirectCompositeSubmission* = object
     ## Backend-authoring view valid only while BgfxDirectSubmitProc is running.
@@ -164,6 +179,7 @@ proc releaseContext(value: BgfxAdapterContext) =
   value.attached = false
   value.owned = false
   value.initialized = false
+  value.completedFrame = none(uint32)
 
 proc initializeOwned(
     value: BgfxAdapterContext;
@@ -203,7 +219,7 @@ proc initializeOwned(
   if not BGFX.init(addr init):
     return gbsUnavailable
   value.initialized = true
-  value.completedFrame = 0
+  value.completedFrame = none(uint32)
   if value.options.debugTextScale != 0:
     BGFX.setDebug(
       BGFX_DEBUG_NONE,
@@ -221,6 +237,8 @@ proc openOwned(
     info: var GpuBackendInfo
 ): GpuBackendStatus {.raises: [].} =
   let value = rawContext.context
+  if value.options.flushWithoutPresent and config.presentation:
+    return gbsUnsupported
   if value.claimContext(true) != gbsOk:
     return gbsFailed
   value.config = config
@@ -233,8 +251,9 @@ proc attachBorrowed(
     config: GpuHostConfig;
     info: var GpuBackendInfo
 ): GpuBackendStatus {.raises: [].} =
-  discard config
   let value = rawContext.context
+  if value.options.flushWithoutPresent and config.presentation:
+    return gbsUnsupported
   if value.claimContext(false) != gbsOk:
     return gbsFailed
   result = fillBackendInfo(value, info)
@@ -255,9 +274,13 @@ proc endFrame(
     frameNumber: uint64
 ): GpuBackendStatus {.raises: [].} =
   discard frameNumber
-  if not rawContext.context.attached:
+  let value = rawContext.context
+  if not value.attached:
     return gbsFailed
-  rawContext.context.completedFrame = BGFX.frame(BGFX_FRAME_NONE)
+  let flags =
+    if value.options.flushWithoutPresent: BGFX_FRAME_FLUSH
+    else: BGFX_FRAME_NONE
+  value.completedFrame = some(BGFX.frame(flags))
   gbsOk
 
 proc resize(
@@ -265,16 +288,20 @@ proc resize(
     width, height: uint32;
     resetFlags: uint32
 ): GpuBackendStatus {.raises: [].} =
-  if not rawContext.context.attached:
-    return gbsFailed
   let value = rawContext.context
+  if not value.attached:
+    return gbsFailed
+  if not value.owned:
+    if value.options.resizeBorrowed.isNil:
+      return gbsUnsupported
+    return value.options.resizeBorrowed(width, height, resetFlags)
+
   value.swapChain.width = width
   value.swapChain.height = height
   BGFX.reset(resetFlags, addr value.swapChain)
-  if rawContext.context.owned:
-    rawContext.context.config.width = width
-    rawContext.context.config.height = height
-    rawContext.context.config.resetFlags = resetFlags
+  value.config.width = width
+  value.config.height = height
+  value.config.resetFlags = resetFlags
   gbsOk
 
 proc restore(
@@ -635,22 +662,12 @@ proc updateTexture(
   if uint64(rowStride) < tightStride or uint64(data.len) != sourceBytes:
     return gbsInvalidConfiguration
 
-  # bgfx's pitch sentinel and pixel-based row lengths cannot encode every byte stride.
-  let packRows = region.height > 1 and
-    (rowStride >= uint32(high(uint16)) and uint64(rowStride) != tightStride or
-      uint64(rowStride) mod bytesPerPixel != 0)
-  let uploadBytes = if packRows:
-      tightStride * uint64(region.height)
-    else:
-      sourceBytes
+  # Borrowed dirty rectangles can span wide source rows. Only copy the pixels
+  # in the update into bgfx-owned memory.
+  let packRows = region.height > 1 and uint64(rowStride) != tightStride
+  let uploadBytes = tightStride * uint64(region.height)
   if uploadBytes > uint64(high(uint32)):
     return gbsInvalidConfiguration
-  var pitch: uint16
-  if packRows or uint64(rowStride) == tightStride or
-      rowStride >= uint32(high(uint16)):
-    pitch = high(uint16)
-  else:
-    pitch = uint16(rowStride)
 
   let memory = if packRows:
       BGFX.alloc(uint32(uploadBytes))
@@ -674,7 +691,7 @@ proc updateTexture(
     uint16(region.width),
     uint16(region.height),
     memory,
-    pitch
+    high(uint16)
   )
   gbsOk
 
@@ -880,6 +897,56 @@ proc createRenderTarget(
     )
   resource = packBackendResource(brtFrameBuffer, handle.idx)
   gbsOk
+
+proc importRenderTarget(
+    rawContext: GpuBackendContext;
+    descriptor: GpuRenderTargetDescriptor;
+    source: GpuBackendRenderTargetSource;
+    resource: var GpuBackendResourceId
+): GpuBackendStatus {.raises: [].} =
+  let value = rawContext.context
+  if not value.attached or not value.owned or not value.options.flushWithoutPresent or
+      BGFX.getRendererType() != BGFX_RENDERER_TYPE_OPENGL or
+      not (source of BgfxOpenGlRenderTargetSource):
+    return gbsUnsupported
+  let image = BgfxOpenGlRenderTargetSource(source)
+  if image.context.isNil or image.context != value.options.platformData.platform.context or
+      image.texture == 0 or descriptor.format != gtfRgba8 or
+      descriptor.usage notin [{gtuRenderTarget}, {gtuRenderTarget, gtuSampled}] or
+      descriptor.width == 0 or descriptor.height == 0 or
+      descriptor.width > uint32(high(uint16)) or descriptor.height > uint32(high(uint16)):
+    return gbsInvalidConfiguration
+
+  var texture = BGFX.createTexture2d(
+    descriptor.width.uint16, descriptor.height.uint16, false, 1,
+    BGFX_TEXTURE_FORMAT_RGBA8, BGFX_TEXTURE_RT, nil, image.texture.uint64
+  )
+  if not BGFX_HANDLE_IS_VALID(texture):
+    return gbsFailed
+  # The framebuffer owns the bgfx attachment. The OpenGL import leaves the
+  # external texture name owned by the provider of the storage.
+  let framebuffer = BGFX.createFrameBufferFromHandles(1, addr texture, true)
+  if not BGFX_HANDLE_IS_VALID(framebuffer):
+    BGFX.destroyTexture(texture)
+    return gbsFailed
+  if descriptor.label.len > 0:
+    BGFX.setFrameBufferName(framebuffer, descriptor.label.cstring,
+      int32(descriptor.label.len))
+  resource = packBackendResource(brtFrameBuffer, framebuffer.idx)
+  gbsOk
+
+proc importBgfxOpenGlRenderTarget*(
+    host: GpuHost;
+    namespace: GpuNamespaceId;
+    descriptor: GpuRenderTargetDescriptor;
+    currentContext: pointer;
+    nativeTexture: uint32;
+    rowsTopDown = false
+): GpuResourceHandle =
+  ## Backend integration entry point. The owner supplies a live RGBA8
+  ## GL_TEXTURE_2D in the current context of the offscreen bgfx host.
+  host.importGpuRenderTarget(namespace, descriptor, BgfxOpenGlRenderTargetSource(
+    context: currentContext, texture: nativeTexture, rowsTopDown: rowsTopDown))
 
 proc createShader(
     rawContext: GpuBackendContext;
@@ -1198,6 +1265,8 @@ proc beginGraphicsPass(
     uint16(pass.viewport.width),
     uint16(pass.viewport.height)
   )
+  # Batches can mix pipelines with transparency. Preserve their paint order.
+  BGFX.setViewMode(viewId, BGFX_VIEW_MODE_SEQUENTIAL)
   if pass.scissorEnabled:
     BGFX.setViewScissor(
       viewId,
@@ -1218,6 +1287,15 @@ proc beginGraphicsPass(
     )
   else:
     BGFX.setViewClear(viewId, BGFX_CLEAR_NONE, 0, 1'f32, 0)
+  gbsOk
+
+proc touchGraphicsPass(
+    rawContext: GpuBackendContext;
+    viewId: uint16
+): GpuBackendStatus {.raises: [].} =
+  if not rawContext.context.attached:
+    return gbsInvalidConfiguration
+  BGFX.touch(viewId)
   gbsOk
 
 proc submitDraw(
@@ -1247,7 +1325,9 @@ proc submitDraw(
     return gbsInvalidConfiguration
   let instances = bindings.instances.buffer.unpackBackendResource()
   if bindings.instances.instanceCount > 0 and
-      (not instances.valid or instances.tag notin {brtStaticVertexBuffer, brtDynamicVertexBuffer}):
+      (not instances.valid or
+       (instances.tag != brtStaticVertexBuffer and
+        instances.tag != brtDynamicVertexBuffer)):
     return gbsInvalidConfiguration
   let bindingStatus = bindings.applyBindings()
   if bindingStatus != gbsOk:
@@ -1326,6 +1406,9 @@ proc dispatch(
   let bindingStatus = bindings.applyBindings()
   if bindingStatus != gbsOk:
     return bindingStatus
+  # bgfx keeps view state across frames and can clear a previous framebuffer
+  # before a compute dispatch. This view has no graphics state.
+  BGFX.resetView(viewId)
   BGFX.dispatch(
     viewId,
     bgfx_program_handle_t(idx: program.handleIndex),
@@ -1502,7 +1585,8 @@ proc pollReadback(
   let value = rawContext.context
   if not value.attached or completionToken > uint64(high(uint32)):
     return gbsInvalidConfiguration
-  ready = cast[int32](value.completedFrame - uint32(completionToken)) >= 0
+  ready = value.completedFrame.isSome and
+    cast[int32](value.completedFrame.get - uint32(completionToken)) >= 0
   gbsOk
 
 proc destroyResource(
@@ -1574,12 +1658,14 @@ proc newBgfxBackend*(
     createBuffer: createBuffer,
     updateBuffer: updateBuffer,
     createRenderTarget: createRenderTarget,
+    importRenderTarget: importRenderTarget,
     createShader: createShader,
     createUniform: createUniform,
     createSampler: createSampler,
     createGraphicsPipeline: createGraphicsPipeline,
     createComputePipeline: createComputePipeline,
     beginGraphicsPass: beginGraphicsPass,
+    touchGraphicsPass: touchGraphicsPass,
     submitDraw: submitDraw,
     dispatch: dispatch,
     copyTexture: copyTexture,

@@ -7,6 +7,330 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-14
+
+### Changed
+
+- SDL3 skips shared OpenGL context handoffs and bgfx frame submissions for
+  direct draws fully outside the output-pixel clip.
+
+- bgfx partial texture updates copy only the changed pixels into transfer
+  memory, including narrow rectangles backed by wide raster rows.
+
+- GPU Canvas hands completed, tightly packed RGBA8 buffers directly to
+  RasterSurface publication, reducing CPU image copies during readback.
+
+- GPU Canvas skips CPU pixel processing for completed readbacks that will
+  never be displayed. Texture and buffer callers can also discard completed
+  readbacks explicitly.
+
+- Updated the bundled Linux x86_64 SDL3 libraries and vendored headers to
+  stable SDL 3.4.18, and aligned the Nim bindings with its pen-event ABI and
+  exported API.
+
+### Fixed
+
+- Application-reported GPU device loss invalidates readback handles while
+  keeping in-flight destination memory alive through backend shutdown or
+  restoration.
+
+- Keep font families, OpenType features and variation settings alive while
+  cosmic-text measures, rasterizes and positions text. Empty registries now
+  return half-em font units without asking cosmic-text to shape a missing font.
+
+- GPU namespaces use distinct IDs across hosts, preventing foreign resource and
+  readback handles from matching local objects.
+
+- GPU recovery validates refreshed presentation capabilities before reopening
+  the host or rebuilding namespaces.
+
+- A GPU frame rejected by the host cannot be queued for direct display after
+  a later frame succeeds. Frame tokens are valid only on their issuing host
+  and device generation.
+
+- A second open of the same GPU backend context leaves the first host running,
+  including while it is recovering from device loss.
+
+- GPU displays preserve the last accepted output when a caller-owned frame is
+  rejected. Filtered raster displays retry its upload and filter work.
+
+- Raster textures and retained layers catch up on all recent publications,
+  preserving changes made between frames and reducing full texture uploads.
+
+- Retained GPU filter displays use readback on backends that can present
+  textures directly but cannot present their RenderTarget outputs directly.
+
+- Borrowed GPU hosts keep active frames and their resources available until
+  callers finish the frame and retry closing the host.
+
+- Filtered Motion Scene displays preserve the previous output when the GPU
+  host rejects the replacement frame, including the hybrid readback fallback.
+
+- Direct Motion Scene rendering keeps the previous frame available when its
+  replacement draw or host frame is rejected.
+
+- Motion Scene GPU Canvas preserves its pending frame if queuing a replacement
+  in an available readback slot fails.
+
+- A transient GPU readback poll error leaves completed pixels queued for retry.
+  A hybrid display advances its direct revision once collection can proceed.
+
+- Reattaching a bgfx adapter starts with fresh readback completion tracking,
+  including when the new runtime's frame counter wraps to zero.
+
+- Hybrid display checks the readback budget and blit-source usage before
+  taking a direct presentation slot.
+
+- A full hybrid display readback ring leaves the rejected source available
+  for retry in the same host frame once a readback slot is collected.
+
+- Filtered GPU displays reject mismatched output dimensions and unsupported
+  direct RenderTarget presentation before submitting filter draws.
+
+- GPU filter displays and direct Motion Scene renderers preserve their output
+  rings while another surface presents a shared frame. Direct Motion Scene
+  renderers also defer closing during an active host frame.
+
+- GPU Canvas and hybrid display shutdown preserve the readback ring while
+  another surface retains the Canvas target for presentation.
+
+- Borrowed bgfx hosts delegate window resizing to the runtime owner and update
+  the viewport only after the owner accepts the resize.
+
+- Hybrid GPU displays can close after device loss with uncollected frames
+  from the previous host generation.
+
+- Hybrid GPU displays defer closing during an active host frame so both
+  display paths remain usable until the caller can retry.
+
+- Direct bgfx drawing into SDL3 layers uses SDL3's output-pixel clip, preserving
+  the clip edge and texture sampling at fractional coordinates and scales.
+
+- SDL3 rebuilds retained layers and rounded render targets after a target reset.
+  A device reset also recreates cached textures for text, images, Canvas, and
+  shadows before displaying them again.
+
+- SDL3 borders and outlines use output-pixel coverage at fractional scales.
+  Translucent borders blend once per pixel, including around subpixel holes.
+
+- SDL3 Canvas path fills and strokes sample antialias coverage at the output
+  resolution. Rounded clips keep the same pixels in full and partial repaints.
+
+- SDL3 solid fills under rounded clips stay uniform at fractional display
+  scales. Rounded backgrounds use output-pixel coverage for their edges
+  and preserve retained repaint boundaries.
+
+- SDL3 software rendering preserves text, gradient, and shadow samples
+  under rounded clips at fractional display scales. The text width and
+  retained repaint scissors stay active.
+
+- Repeated SDL3 gradients keep their tile placement and opacity under
+  rounded clips at fractional display scales. Retained partial repaints
+  preserve surrounding pixels.
+
+- SDL3 accelerated rendering keeps the original texture samples for text,
+  non-repeating gradients, and shadows under rounded clips. Text also
+  retains its maximum-width scissor during the rounded draw.
+
+- SDL3 accelerated layers preserve their original affine sampling under
+  rounded clips at fractional display scales. Copy composition keeps
+  pixels outside the layer intact.
+
+- Rounded clips preserve filtered sampling, tint, and transparency for
+  scaled RasterSurface draws and GPU readback fallbacks. Published raster
+  updates continue to support partial uploads.
+
+- SDL software layer compositing reads and writes the same output pixels
+  under display scaling. Translucent layers preserve the background and the
+  boundaries of retained partial repaints.
+
+- Rounded file images retain the parent layer's coordinates and preserve
+  image alpha when building the cache. Their cached clips follow integer
+  and fractional display scaling.
+
+- Retained SDL layers render at the window's output pixel size. Direct GPU
+  composition follows both axes of the output size through resize and
+  fractional display scaling.
+
+- Retained SDL layers now retry direct GPU composition on the next frame
+  after a transient compositor failure. Only the affected repaint regions
+  stay dirty, and retries stop once direct composition succeeds.
+
+- Retained SDL layers now repaint when a GPU surface's readback fallback
+  publishes new pixels, when a direct frame becomes stale after device loss,
+  or when the renderer's direct compositor changes.
+
+- GPU Canvas readback now checks copy and readback budgets together before
+  copying a frame, avoiding an unused copy when readback work or view capacity
+  is exhausted.
+
+- GPU raster filter displays now check readback capacity and its frame budget
+  before uploading or drawing, so saturated readback slots and insufficient
+  copy/readback work leave the published revision ready for retry.
+
+- GPU raster filter displays now check upload and filter work together before
+  starting a frame, so a full frame budget leaves the raster revision ready
+  for retry without an unnecessary texture upload.
+
+- GPU filter chains, Gaussian blurs, and drop shadows now reject insufficient
+  frame work or view capacity before starting a multi-pass draw. Blur also
+  rejects presentation-retained write targets before its first pass.
+
+- SDL3 wheel coalescing now keeps samples at different cursor positions as
+  separate dispatches, so a move between nested scroll regions cannot send
+  earlier wheel deltas to the later target.
+
+- The SDL3 demo now preserves intermediate pen-axis and active mouse movement
+  samples during drags and pointer capture. It coalesces only idle mouse hover
+  motion, keeping stroke input and drag auto-scroll sample accurate.
+
+### Added
+
+- [CBSS Studio](docs/v08-studio.md) includes Color Lab, Pixel Studio and
+  Motion Lab in one interactive SDL3 window. Run `nimble v08Studio` to try
+  them, or use `nimble v08GpuStudio` for the optional bgfx color filter.
+
+- Added the `ew-resize` cursor (`ckEwResize`) for horizontal adjustments in
+  SDL3, including the comparison divider and sliders in CBSS Studio.
+
+- GPU hosts accept an optional shared persistent byte limit across all resource
+  namespaces and check it before sending an allocation to the backend.
+
+- Added an opt-in SDL3 `runFormWindow` helper and a `nimble firstForm` example
+  for keyboard and pointer input, IME composition, form validation and retained
+  Canvas updates. The validation demo uses the same event loop.
+
+- Added a retained GPU-input filter display that manages scratch and output
+  buffers across repeated direct, readback, and hybrid UI frames.
+
+- Added filtered GPU-owned UI display across direct, readback, and hybrid
+  paths, with combined budget checks and display backpressure before drawing.
+
+- Added filtered GPU Canvas readback: RGBA8 canvas targets can feed a GPU
+  filter chain before UI publication, with alpha handling per queued frame.
+
+- Added bounded 3×3 GPU image convolution with optional alpha filtering,
+  available as a direct pass or an ordered filter-chain stage.
+
+- Added a GPU-only 4×5 RGBA channel matrix that can transform alpha from color,
+  with direct and filter-chain passes.
+
+- Added bounded GPU dilation and erosion for premultiplied surfaces, including
+  direct passes and ordered filter chains.
+
+- Added same-host GPU displacement mapping with bounded pixel scales and
+  nearest or linear sampling, available directly and in filter chains.
+
+- Added GPU luminance masks with explicit mask alpha handling for direct passes
+  and filter chains.
+
+- Added source-pixel crops for GPU alpha masks and foreground composition,
+  including filter chains and atlas-safe linear sampling.
+
+- Added opt-in linear sampling for placed GPU alpha masks and foregrounds,
+  including direct passes and filter chains. Nearest sampling remains the
+  default.
+
+- Added GPU plus-lighter composition for direct sampled surfaces and filter
+  chains, with saturated premultiplied color and alpha for cross-fades.
+
+- Added pixel-space placement and scaling for GPU alpha masks, including
+  clipping, inversion, and filter-chain use with differently sized masks.
+
+- Added pixel-space foreground placement and scaling to GPU surface composition
+  and composite filter stages, including clipping beyond the destination.
+
+- Added inverted GPU alpha masks and normalized mask strength for direct
+  sampled-surface passes and ordered filter chains.
+
+- Added per-composition foreground opacity for direct GPU surface blending and
+  filter-chain composite stages, with the same setting across all blend modes.
+
+- Added GPU hue, saturation, color, and luminosity blending for sampled
+  surfaces, completing the sixteen W3C color blend functions in this pass.
+
+- Completed the twelve separable GPU surface blend modes with color dodge,
+  color burn, hard light, and soft light for direct and filter-chain composition.
+
+- Added GPU overlay, darken, lighten, difference, and exclusion blend modes
+  for sampled surfaces, including translucent source-over composition.
+
+- Added GPU multiply and screen blend modes for direct sampled-surface
+  composition and ordered filter chains, including translucent inputs.
+
+- Added a same-host GPU source-over pass and filter-chain stage for combining
+  two sampled surfaces with independent alpha modes and premultiplied output.
+
+- Added explicit GPU raster filter refresh requests for changing external
+  inputs such as masks, without re-uploading unchanged raster content.
+
+- Added a GPU alpha-mask pass and filter-chain stage for sampled surfaces,
+  preserving premultiplied color and transparent coverage.
+
+- Added GPU raster filter-chain replacement, so unchanged raster content can
+  receive updated effects without another upload or UI registration.
+
+- Added sepia and hue rotation color filters for CPU layers and GPU matrix
+  passes, with preserved alpha and no-op identity handling.
+
+- Added bounded brightness, contrast, saturation, grayscale, and inversion
+  color filters that share one immutable matrix across CPU layers and GPU
+  filter chains.
+
+- Added GPU opacity filtering for sampled surfaces and ordered filter chains,
+  scaling alpha and premultiplied color together without an extra shader
+  material.
+
+- Added same-size `RasterSurface` source replacement for GPU raster textures
+  and filtered displays, preserving registered UI visuals while forcing a
+  complete upload of the new image.
+
+- GPU Gaussian blur and drop shadows support radii from 0 to 16 pixels in
+  direct passes and ordered filter chains. The default radius is two pixels.
+
+- Added filtered raster alpha masks for Style through GPU readback and hybrid
+  display paths, using the completed raster inside Style's mask layer.
+
+- Added Style-owned GPU-filtered raster underlay and overlay materials. They
+  select direct or readback display paths and invalidate only their consumers.
+
+- Added a retained RasterSurface-to-GPU-filter display adapter with dirty-region
+  uploads, bounded output buffering, and the existing direct/readback UI path.
+
+- Added ordered GPU filter chains for sampled Texture and RenderTarget surfaces.
+  Matrix, blur, and drop-shadow stages reuse three scratch targets and produce
+  premultiplied output for GPU display surfaces.
+
+- Added a same-host GPU drop shadow for sampled Texture and RenderTarget
+  surfaces, with pixel offsets, tinted blurred alpha, and premultiplied
+  composition behind the original image.
+
+- Added a same-host GPU Gaussian blur for sampled Texture and RenderTarget
+  surfaces. It uses two bounded passes, clamps edge samples, and produces
+  premultiplied RGBA8 output for direct display or readback.
+
+- Added a same-host GPU RGB matrix postprocess for sampled Texture and
+  RenderTarget sources. It uses the Canvas layer color-matrix coefficients,
+  preserves alpha, and produces premultiplied output for GPU display surfaces.
+
+- Motion Scene now renders filled triangles through CPU Canvas and GPU instances,
+  with affine transforms, hit testing, and stable handling of degenerate shapes.
+
+- GPU display surfaces can opt into a hybrid direct and readback mode. SDL3
+  texture-backed layers use the completed raster copy when direct composition
+  into their offscreen target is unavailable.
+
+- Motion Scene now supports stroked line segments with butt, square, and round
+  caps in CPU rendering, hit testing, and instanced GPU rendering.
+
+- C ABI `0x0001002A` adds direct sibling insertion and one-position child
+  moves for pointer drops and keyboard reordering. Both preserve node handles,
+  report no-op moves, and reject cross-parent or stale nodes without mutation.
+
+- C ABI `0x00010029` adds atomic direct-child reordering. Foreign-language
+  drivers can commit list moves without replacing nodes, and invalid child
+  lists leave the retained tree unchanged.
+
 ## [0.7.2] - 2026-10-12
 
 ### Fixed

@@ -1,8 +1,8 @@
-import std/[algorithm, atomics, locks, math, options, sets, strutils, tables]
+import std/[atomics, locks, math, options, sets, strutils, tables]
 
 import ./core/[color, color_conversion, color_mix, color_mix_parser,
   color_parser, color_value, custom_paint, custom_paint_parameter, declaration,
-  diagnostics, geometry, node, rule, raster_surface, selector, style_resolver,
+  diagnostics, focus_order, geometry, node, rule, raster_surface, selector, style_resolver,
   style_value]
 import ./data/[blob, form_data, stream_bridge, stream_mailbox]
 import ./core/computed_style as computed_style_types
@@ -1555,38 +1555,8 @@ proc dispatchAll(
     if context.invokeRenderSurface(dispatch):
       result.outcome.handled = true
 
-type
-  FocusOrderEntry = object
-    node: NodeId
-    tabIndex: int
-
-proc compareFocusOrder(a, b: FocusOrderEntry): int {.nimcall.} =
-  let aPositive = a.tabIndex > 0
-  let bPositive = b.tabIndex > 0
-  if aPositive != bPositive:
-    return if aPositive: -1 else: 1
-  if aPositive:
-    result = cmp(a.tabIndex, b.tabIndex)
-    if result != 0:
-      return
-  result = cmp(a.node.nodeIndex, b.node.nodeIndex)
-
 proc focusTargets(context: CbssContextHandle): seq[NodeId] =
-  var entries: seq[FocusOrderEntry]
-  for index in 0 ..< context.tree.nodes.len:
-    let activeId = context.tree.nodeIdAt(index)
-    if activeId.isNone:
-      continue
-    let id = activeId.get
-    if context.tree.isFocusable(id, forTraversal = true):
-      entries.add FocusOrderEntry(
-        node: id,
-        tabIndex: context.tree.nodes[index].tabIndex
-      )
-  entries.sort(compareFocusOrder)
-  result = newSeqOfCap[NodeId](entries.len)
-  for entry in entries:
-    result.add entry.node
+  context.tree.focusTargets()
 
 proc setContextFocus(
     context: CbssContextHandle;
@@ -4834,6 +4804,104 @@ proc cbssContextRemoveSubtree(
   except CatchableError as error:
     context.setError(error.msg)
     CbssInternalError
+
+proc cbssContextReorderChildren(
+    context: CbssContextHandle;
+    parent: uint32;
+    ordered: ptr uint32;
+    orderedCount: uint32;
+    outputChanged: ptr uint8
+): int32 {.exportc: "cbss_context_reorder_children", cdecl, dynlib.} =
+  if context.isNil:
+    return CbssInvalidHandle
+  if outputChanged.isNil:
+    return CbssInvalidArgument
+  outputChanged[] = 0
+  if not context.validNode(parent):
+    context.setError("invalid child-order parent")
+    return CbssInvalidArgument
+  let childCount = context.tree.nodes[parent.nodeId.nodeIndex].children.len
+  if orderedCount != uint32(childCount) or
+      (orderedCount > 0 and ordered.isNil):
+    context.setError("child order must contain every direct child exactly once")
+    return CbssInvalidArgument
+
+  var ids = newSeq[NodeId](childCount)
+  if childCount > 0:
+    let supplied = cast[ptr UncheckedArray[uint32]](ordered)
+    for index in 0 ..< childCount:
+      ids[index] = supplied[index].nodeId
+  try:
+    let changed = context.tree.reorderChildren(parent.nodeId, ids)
+    outputChanged[] = uint8(changed)
+    if changed:
+      context.invalidate()
+    else:
+      context.lastError = ""
+    CbssOk
+  except ValueError as error:
+    context.setError(error.msg)
+    CbssInvalidArgument
+
+proc cbssContextMoveChildRelative(
+    context: CbssContextHandle;
+    parent, source, target, side: uint32;
+    outputChanged: ptr uint8
+): int32 {.exportc: "cbss_context_move_child_relative", cdecl, dynlib.} =
+  if context.isNil:
+    return CbssInvalidHandle
+  if outputChanged.isNil:
+    return CbssInvalidArgument
+  outputChanged[] = 0
+  if side > 1 or not context.validNode(parent) or
+      not context.validNode(source) or not context.validNode(target) or
+      context.tree.nodes[source.nodeId.nodeIndex].parent != some(parent.nodeId) or
+      context.tree.nodes[target.nodeId.nodeIndex].parent != some(parent.nodeId):
+    context.setError("child move requires direct siblings and a valid side")
+    return CbssInvalidArgument
+  try:
+    let changed = context.tree.moveChildRelative(
+      parent.nodeId, source.nodeId, target.nodeId, side == 1
+    )
+    outputChanged[] = uint8(changed)
+    if changed:
+      context.invalidate()
+    else:
+      context.lastError = ""
+    CbssOk
+  except ValueError as error:
+    context.setError(error.msg)
+    CbssInvalidArgument
+
+proc cbssContextMoveChildByStep(
+    context: CbssContextHandle;
+    parent, source: uint32;
+    direction: int32;
+    outputChanged: ptr uint8
+): int32 {.exportc: "cbss_context_move_child_by_step", cdecl, dynlib.} =
+  if context.isNil:
+    return CbssInvalidHandle
+  if outputChanged.isNil:
+    return CbssInvalidArgument
+  outputChanged[] = 0
+  if direction notin [-1'i32, 1'i32] or
+      not context.validNode(parent) or not context.validNode(source) or
+      context.tree.nodes[source.nodeId.nodeIndex].parent != some(parent.nodeId):
+    context.setError("child step requires a direct child and direction -1 or 1")
+    return CbssInvalidArgument
+  try:
+    let changed = context.tree.moveChildByStep(
+      parent.nodeId, source.nodeId, int(direction)
+    )
+    outputChanged[] = uint8(changed)
+    if changed:
+      context.invalidate()
+    else:
+      context.lastError = ""
+    CbssOk
+  except ValueError as error:
+    context.setError(error.msg)
+    CbssInvalidArgument
 
 proc cbssContextAddBox(
     context: CbssContextHandle;

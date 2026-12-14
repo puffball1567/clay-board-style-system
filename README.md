@@ -126,10 +126,24 @@ validation.
 ```sh
 git clone https://github.com/puffball1567/clay-board-style-system.git
 cd clay-board-style-system
+nimble install --depsOnly -y
 nimble setupBundled
-nimble test
-nimble sdl3Demo
+nimble firstForm
 ```
+
+[First form](examples/first_form.nim) opens a name badge editor. Select
+**Update badge** with an empty field to see validation return focus to the
+input. Enter a name, press Tab, then Enter. The retained Canvas redraws the
+badge. To try Japanese, enable a desktop IME and install a Japanese font
+such as Noto Sans CJK JP. Commit the conversion before pressing Tab.
+
+Import `clay_board_style_system/backends/sdl3/form_window` and call
+`ui.runFormWindow("My form", 424, 398)` on the main thread to run your own
+`UiRoot`. This single-window helper owns SDL, configures text and clipboard
+access, and waits for input between updates. It requires no bgfx setup.
+For a custom event loop with animations, see
+[the full SDL3 demo](examples/sdl3_demo.nim) or run `nimble sdl3Demo`.
+Run `nimble test` separately for the development test suite.
 
 The focused demos isolate component authoring, Canvas/color behavior, and an
 event-driven loading animation. The declarative and Cue motion demos run
@@ -150,6 +164,7 @@ nimble popInfographicDemo
 nimble kawaiiCompanionDemo
 nimble luxuryHotelDemo
 nimble v07DesignShowcase
+nimble v08Studio
 ```
 
 `cueMotionGraphicsDemo` demonstrates kinetic typography and sequenced visual
@@ -177,6 +192,12 @@ commands rather than a 3D asset.
 CBSS Image fitting and clipping, layered Style content, serif/sans typography,
 reservation details, and concierge panels. Asset provenance is recorded in
 `examples/assets/README.md`.
+
+[CBSS Studio](docs/v08-studio.md) lets you drag a color comparison across a
+mountain lake, paint a pixel cat and twist animated light trails. Run
+`nimble v08Studio` and press **1**, **2** or **3** to switch tools. The
+optional `nimble v08GpuStudio` task applies the color filter through bgfx
+on Linux X11 with EGL and OpenGL.
 
 `v07DesignShowcase` presents five original native design directions in one
 switchable application: an infinite heart parade, candy radio, sticker
@@ -218,7 +239,15 @@ cbss_configure system
 The selection is written to the application's ignored `.cbss/` directory.
 CBSS does not ship native runtime binaries inside its Nimble package.
 
-## What Version 0.7.2 Contains
+## What Version 0.8.0 Contains
+
+- [CBSS Studio](docs/v08-studio.md) with interactive color comparison, pixel
+  editing and motion demos. The color comparison can also run through bgfx.
+- Ordered GPU filters for blur, shadows, color transforms, masks, displacement
+  and blending. Retained displays support direct presentation, readback and
+  hybrid composition.
+- An SDL3 form window helper for pointer and keyboard input, IME composition,
+  validation and retained Canvas updates.
 
 - Language-neutral Craft Style and Craft Pack contracts with atomic loading,
   replacement, bounded validation, public Style Slots, and versioned C ABI
@@ -312,7 +341,7 @@ Accepting a value as metadata does not mean that layout or paint consumes it.
 
 ## Current Boundaries
 
-Version 0.7.2 is a developer preview. Public APIs may change before 1.0.
+Version 0.8.0 is a developer preview. Public APIs may change before 1.0.
 
 - Linux x86_64 with SDL3 is the only Tier 1 runtime target.
 - Windows and macOS native runtime validation is incomplete.
@@ -440,6 +469,7 @@ Rust-native ownership and error handling.
 | Direct GPU display and readback fallback | [GPU Display Surfaces](docs/gpu-direct-surfaces.md) |
 | Typed GPU shaders and build-only packaging | [GPU Shaders](docs/gpu-shaders.md) |
 | Version 0.7 design and GPU examples | [Version 0.7 Showcases](docs/v07-showcases.md) |
+| Interactive color, pixel and motion examples | [CBSS Studio](docs/v08-studio.md) |
 | SDL3, CPU vector, bgfx, and color management | [Native Rendering Stack](docs/native-rendering-stack.md) |
 | Optional platform primitive candidates | [Platform Primitives](docs/platform-primitives.md) |
 | Navigation and Link | [Navigation](docs/navigation.md) |

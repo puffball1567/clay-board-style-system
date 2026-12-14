@@ -582,7 +582,7 @@ proc handleDispatches(driver: CbssTestDriver; dispatches: var seq[DispatchResult
         driver.refresh()
         return true
       discard driver.ui.normalizeFocus(driver.input, dispatch.target)
-  result = driver.ui.handleEvents(dispatches)
+  result = driver.ui.handleEvents(driver.input, dispatches)
   discard driver.ui.reconcilePointerCapture(driver.input)
   discard driver.ui.reconcileFocus(driver.input)
   driver.refresh()
@@ -1016,6 +1016,10 @@ proc paintSnapshot*(driver: CbssTestDriver): string =
         " composite=" & $command.layerCompositeMode
       if not command.layerColorFilter.isNil:
         lines[^1].add " color-matrix=" & $command.layerColorFilter.colorMatrixCoefficients()
+      if command.layerBlurRadius != 0:
+        lines[^1].add " blur-radius=" & $command.layerBlurRadius
+      if command.layerShaderFilter.material.len != 0:
+        lines[^1].add " shader=" & command.layerShaderFilter.material
     of pcPopLayer:
       lines.add "pop-layer"
     of pcPushClip:
@@ -1166,6 +1170,10 @@ proc structuredSnapshotJson*(driver: CbssTestDriver): JsonNode =
       entry["compositeMode"] = %($command.layerCompositeMode)
       if not command.layerColorFilter.isNil:
         entry["colorMatrix"] = %command.layerColorFilter.colorMatrixCoefficients()
+      if command.layerBlurRadius != 0:
+        entry["blurRadius"] = %command.layerBlurRadius.int
+      if command.layerShaderFilter.material.len != 0:
+        entry["shader"] = %command.layerShaderFilter.material
     of pcPopLayer:
       discard
     of pcPushClip:

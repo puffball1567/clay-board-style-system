@@ -151,6 +151,76 @@ suite "retained CPU canvas raster":
     check changed.regions == @[rect(32, 0, 16, 16)]
     check cache.image.rgbAt(34, 2)[0] > 0
 
+  test "source regions sample an atlas and ignore unrelated dirty pixels":
+    let surface = newRasterSurface(4, 1)
+    surface.updateRegion(rasterRegion(0, 0, 4, 1), @[
+      255'u8, 0, 0, 255,
+      0, 255, 0, 255,
+      0, 0, 255, 255,
+      255, 255, 0, 255])
+    check surface.publish()
+    let cache = newRetainedRasterCanvas(32, 16, tileSize = 16)
+    let command = drawRasterSurface(NodeId(1), surface, rect(0, 0, 32, 16),
+      sourceRegion = rasterRegion(1, 0, 2, 1))
+    discard cache.update(@[command])
+    check cache.image.rgbAt(4, 8) == [0'u8, 255, 0]
+    check cache.image.rgbAt(20, 8) == [0'u8, 0, 255]
+    surface.updateRegion(rasterRegion(0, 0, 1, 1),
+      @[0'u8, 0, 0, 255])
+    check surface.publish()
+    check cache.update(@[command]).dirtyTiles == 0
+    surface.updateRegion(rasterRegion(1, 0, 1, 1),
+      @[255'u8, 255, 255, 255])
+    check surface.publish()
+    let changed = cache.update(@[command])
+    check changed.dirtyTiles == 1
+    check cache.image.rgbAt(4, 8) == [255'u8, 255, 255]
+    check cache.image.rgbAt(20, 8) == [0'u8, 0, 255]
+
+  test "retained raster painting catches up across publications":
+    let surface = newRasterSurface(6, 1, [0'u8, 0, 0, 255])
+    let cache = newRetainedRasterCanvas(128, 32, tileSize = 16)
+    let commands = @[drawRasterSurface(NodeId(1), surface, rect(16, 0, 96, 16))]
+    discard cache.update(commands)
+    surface.updateRegion(rasterRegion(0, 0, 1, 1), [255'u8, 0, 0, 255])
+    check surface.publish()
+    surface.updateRegion(rasterRegion(5, 0, 1, 1), [0'u8, 0, 255, 255])
+    check surface.publish()
+    let recent = cache.update(commands)
+    check not recent.fullRepaint
+    check recent.dirtyTiles == 2
+    check cache.image.rgbAt(20, 8) == [255'u8, 0, 0]
+    check cache.image.rgbAt(100, 8) == [0'u8, 0, 255]
+
+    surface.updateRegion(rasterRegion(2, 0, 1, 1), [0'u8, 255, 0, 255])
+    check surface.publish()
+    for _ in 1 .. MaxRasterDirtyRevisions:
+      surface.updateRegion(rasterRegion(5, 0, 1, 1), [0'u8, 0, 255, 255])
+      check surface.publish()
+    let expired = cache.update(commands)
+    check not expired.fullRepaint
+    check expired.dirtyTiles == 6
+    check cache.image.rgbAt(52, 8) == [0'u8, 255, 0]
+
+  test "raster tint changes repaint the affected retained tiles":
+    let surface = newRasterSurface(1, 1)
+    surface.updateRegion(rasterRegion(0, 0, 1, 1),
+      @[255'u8, 255, 255, 255])
+    check surface.publish()
+    let cache = newRetainedRasterCanvas(32, 16, tileSize = 16)
+    let bounds = rect(1, 1, 8, 8)
+    let original = drawRasterSurface(NodeId(1), surface, bounds)
+    discard cache.update(@[original])
+    let tinted = drawRasterSurface(NodeId(1), surface, bounds,
+      tint = rgb(1, 0, 0))
+    let changed = cache.update(@[tinted])
+    check changed.dirtyTiles == 1
+    check cache.image.rgbAt(2, 2) == [255'u8, 0, 0]
+    check cache.update(@[tinted]).dirtyTiles == 0
+    expect ValueError:
+      discard drawRasterSurface(NodeId(1), surface, bounds,
+        tint = rgb(-0.1, 0, 0))
+
   test "raster dirty regions honor retained transform and clip scopes":
     let surface = newRasterSurface(4, 4)
     let cache = newRetainedRasterCanvas(128, 64, tileSize = 16)

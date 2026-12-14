@@ -83,10 +83,13 @@ type
     of cckDrawRasterSurface:
       rasterSurface*: RasterSurface
       rasterRect*: Rect
+      rasterSourceRegion*: RasterRegion
       rasterOpacity*: float32
+      rasterTint*: Color
       rasterFillContent*: bool
     of cckDrawGpuDirectSurface:
       gpuDirectSurface*: GpuDirectSurface
+      gpuFallbackSurface*: RasterSurface
       gpuSurfaceRect*: Rect
       gpuSurfaceOpacity*: float32
       gpuSurfaceFillContent*: bool
@@ -522,7 +525,9 @@ proc drawRasterSurface*(
     canvas: Canvas2D;
     surface: RasterSurface;
     bounds: Rect;
-    opacity = 1.0'f32
+    opacity = 1.0'f32;
+    sourceRegion = RasterRegion();
+    tint = rgb(1, 1, 1)
 ) =
   if canvas.isNil:
     raise newException(ValueError, "canvas cannot be nil")
@@ -530,11 +535,17 @@ proc drawRasterSurface*(
     raise newException(ValueError, "raster surface cannot be nil")
   if not bounds.finite or bounds.isEmpty:
     raise newException(ValueError, "raster surface bounds must be finite and positive")
+  for channel in [tint.r, tint.g, tint.b, tint.a]:
+    if channel.classify in {fcNan, fcInf, fcNegInf} or
+        channel < 0 or channel > 1:
+      raise newException(ValueError, "raster tint must be in the unit interval")
   canvas.commands.add CanvasCommand(
     kind: cckDrawRasterSurface,
     rasterSurface: surface,
     rasterRect: bounds,
+    rasterSourceRegion: surface.resolvedRasterSourceRegion(sourceRegion),
     rasterOpacity: clamp(opacity, 0.0'f32, 1.0'f32),
+    rasterTint: tint,
     rasterFillContent: false
   )
   canvas.touch()
@@ -542,17 +553,25 @@ proc drawRasterSurface*(
 proc drawRasterSurfaceToContent*(
     canvas: Canvas2D;
     surface: RasterSurface;
-    opacity = 1.0'f32
+    opacity = 1.0'f32;
+    sourceRegion = RasterRegion();
+    tint = rgb(1, 1, 1)
 ) =
   if canvas.isNil:
     raise newException(ValueError, "canvas cannot be nil")
   if surface.isNil:
     raise newException(ValueError, "raster surface cannot be nil")
+  for channel in [tint.r, tint.g, tint.b, tint.a]:
+    if channel.classify in {fcNan, fcInf, fcNegInf} or
+        channel < 0 or channel > 1:
+      raise newException(ValueError, "raster tint must be in the unit interval")
   canvas.commands.add CanvasCommand(
     kind: cckDrawRasterSurface,
     rasterSurface: surface,
     rasterRect: rect(0, 0, 0, 0),
+    rasterSourceRegion: surface.resolvedRasterSourceRegion(sourceRegion),
     rasterOpacity: clamp(opacity, 0.0'f32, 1.0'f32),
+    rasterTint: tint,
     rasterFillContent: true
   )
   canvas.touch()
@@ -561,7 +580,8 @@ proc drawGpuDirectSurface*(
     canvas: Canvas2D;
     surface: GpuDirectSurface;
     bounds: Rect;
-    opacity = 1.0'f32
+    opacity = 1.0'f32;
+    fallback: RasterSurface = nil
 ) =
   if canvas.isNil:
     raise newException(ValueError, "canvas cannot be nil")
@@ -572,6 +592,7 @@ proc drawGpuDirectSurface*(
   canvas.commands.add CanvasCommand(
     kind: cckDrawGpuDirectSurface,
     gpuDirectSurface: surface,
+    gpuFallbackSurface: fallback,
     gpuSurfaceRect: bounds,
     gpuSurfaceOpacity: clamp(opacity, 0.0'f32, 1.0'f32),
     gpuSurfaceFillContent: false
@@ -581,7 +602,8 @@ proc drawGpuDirectSurface*(
 proc drawGpuDirectSurfaceToContent*(
     canvas: Canvas2D;
     surface: GpuDirectSurface;
-    opacity = 1.0'f32
+    opacity = 1.0'f32;
+    fallback: RasterSurface = nil
 ) =
   if canvas.isNil:
     raise newException(ValueError, "canvas cannot be nil")
@@ -590,6 +612,7 @@ proc drawGpuDirectSurfaceToContent*(
   canvas.commands.add CanvasCommand(
     kind: cckDrawGpuDirectSurface,
     gpuDirectSurface: surface,
+    gpuFallbackSurface: fallback,
     gpuSurfaceRect: rect(0, 0, 0, 0),
     gpuSurfaceOpacity: clamp(opacity, 0.0'f32, 1.0'f32),
     gpuSurfaceFillContent: true
@@ -752,7 +775,9 @@ proc paintCommands*(
         owner,
         command.rasterSurface,
         destination,
-        command.rasterOpacity * opacity
+        command.rasterOpacity * opacity,
+        command.rasterSourceRegion,
+        command.rasterTint
       )
     of cckDrawGpuDirectSurface:
       let destination =
@@ -764,7 +789,8 @@ proc paintCommands*(
         owner,
         command.gpuDirectSurface,
         destination,
-        command.gpuSurfaceOpacity * opacity
+        command.gpuSurfaceOpacity * opacity,
+        command.gpuFallbackSurface
       )
   while scopes.len > 0:
     case scopes.pop()

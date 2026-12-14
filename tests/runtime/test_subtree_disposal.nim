@@ -96,11 +96,21 @@ suite "dynamic subtree disposal":
     )
     interaction.pressedTarget = some(action.container.id)
     interaction.pointerDownPosition = some(vec2(4, 5))
+    interaction.pressedButton = some(1)
+    var dragBuilder = initFormDataBuilder()
+    dragBuilder.addText("text/plain", "stale")
+    check interaction.setDragData(action.container.id, dragBuilder.finish())
+    check interaction.setDragOperations(action.container.id, {dgoMove})
     interaction.hoveredTarget = some(action.container.id)
     interaction.pointerCaptureTarget = some(action.container.id)
     interaction.lastClickTarget = some(action.container.id)
     interaction.dragTarget = some(action.container.id)
     interaction.dragOverTarget = some(action.container.id)
+    interaction.dragAutoScrollTarget = some(action.container.id)
+    check interaction.acceptDropDataEntry(
+      action.container.id, dgoMove, "text/plain", fdvText
+    )
+    check interaction.dropDataEntry.isSome
     interaction.scrollTarget = some(action.container.id)
     interaction.scrollbarPointerTarget = some(action.container.id)
     interaction.scrollbarDragging = true
@@ -120,11 +130,17 @@ suite "dynamic subtree disposal":
     check interaction.focusedTarget.isNone
     check interaction.pressedTarget.isNone
     check interaction.pointerDownPosition.isNone
+    check interaction.pressedButton.isNone
+    check interaction.dragData.isNone
+    check interaction.dragOperations.isNone
+    check interaction.dropOperation.isNone
+    check interaction.dropDataEntry.isNone
     check interaction.hoveredTarget.isNone
     check interaction.pointerCaptureTarget.isNone
     check interaction.lastClickTarget.isNone
     check interaction.dragTarget.isNone
     check interaction.dragOverTarget.isNone
+    check interaction.dragAutoScrollTarget.isNone
     check interaction.scrollTarget.isNone
     check interaction.scrollbarPointerTarget.isNone
     check not interaction.scrollbarDragging
@@ -162,6 +178,87 @@ suite "dynamic subtree disposal":
     let styles = ui.resolvedStyles()
     check styles.styles[replacement.id.nodeIndex].layout.width.isNone
     check styles.styles[replacement.id.nodeIndex].layout.height == some(44.0'f32)
+
+  test "disposing a keyboard drag source leaves its surviving target":
+    let ui = initUiRoot()
+    let app = ui.box()
+    let source = ui.box(parent = some(app))
+    let target = ui.box(parent = some(app))
+    source.setFocusable()
+    target.setFocusable()
+    var interaction = initInteractionState()
+    var leaves = 0
+    var exits = 0
+    target.onDragLeave = proc(event: DispatchResult): EventOutcome =
+      check event.dragInputMethod == some(dimKeyboard)
+      inc leaves
+      handledEvent()
+    target.onDragExit = proc(event: DispatchResult): EventOutcome =
+      inc exits
+      handledEvent()
+
+    check ui.setFocus(interaction, some(source.id))
+    check interaction.startKeyboardDrag(ui.tree, source.id, {dgoMove}).isSome
+    check ui.setFocus(interaction, some(target.id))
+    discard interaction.advanceKeyboardDrag(ui.tree)
+    check interaction.acceptDropOperation(target.id, dgoMove)
+
+    discard ui.handleEvent(DispatchResult(
+      target: some(source.id), event: InputEvent(kind: iekDragStart)
+    ))
+    discard ui.handleEvent(DispatchResult(
+      target: some(target.id), event: InputEvent(kind: iekDragEnter)
+    ))
+    ui.syncDropAcceptance(interaction)
+    check esDragging in ui.tree.nodes[source.id.nodeIndex].states
+    check esDragOver in ui.tree.nodes[target.id.nodeIndex].states
+    check esDropAccepted in ui.tree.nodes[target.id.nodeIndex].states
+
+    check ui.disposeSubtree(source, interaction)
+    check leaves == 1
+    check exits == 1
+    check not interaction.keyboardDragging
+    check interaction.dragData.isNone
+    check interaction.dragOperations.isNone
+    check interaction.dropOperation.isNone
+    check interaction.dragOverTarget.isNone
+    check esDragOver notin ui.tree.nodes[target.id.nodeIndex].states
+    check esDropAccepted notin ui.tree.nodes[target.id.nodeIndex].states
+    check interaction.finishKeyboardDrag(ui.tree).len == 0
+
+  test "disposing a keyboard drop target clears its acceptance":
+    let ui = initUiRoot()
+    let app = ui.box()
+    let source = ui.box(parent = some(app))
+    let target = ui.box(parent = some(app))
+    source.setFocusable()
+    target.setFocusable()
+    var interaction = initInteractionState()
+
+    check ui.setFocus(interaction, some(source.id))
+    check interaction.startKeyboardDrag(ui.tree, source.id, {dgoCopy}).isSome
+    check ui.setFocus(interaction, some(target.id))
+    discard interaction.advanceKeyboardDrag(ui.tree)
+    check interaction.acceptDropOperation(target.id, dgoCopy)
+
+    discard ui.handleEvent(DispatchResult(
+      target: some(source.id), event: InputEvent(kind: iekDragStart)
+    ))
+    discard ui.handleEvent(DispatchResult(
+      target: some(target.id), event: InputEvent(kind: iekDragEnter)
+    ))
+    check esDragOver in ui.tree.nodes[target.id.nodeIndex].states
+
+    check ui.disposeSubtree(target, interaction)
+    check interaction.keyboardDragging
+    check interaction.dragOverTarget.isNone
+    check interaction.dropOperation.isNone
+    check esDragging in ui.tree.nodes[source.id.nodeIndex].states
+    let completed = interaction.finishKeyboardDrag(ui.tree)
+    check completed.len == 1
+    check completed[0].event.kind == iekDragEnd
+    discard ui.handleEvents(completed)
+    check esDragging notin ui.tree.nodes[source.id.nodeIndex].states
 
   test "disposed declarative parents cannot capture later nodes":
     let ui = initUiRoot()

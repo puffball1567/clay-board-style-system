@@ -28,6 +28,10 @@ type
     sourceValue: RasterSurface
     textureValue: GpuResourceHandle
     uploadedRevisionValue: uint64
+    forceFullUploadValue: bool
+    uploadSubmission: GpuFrameSubmission
+    previousUploadedRevision: uint64
+    previousForceFullUpload: bool
     closedValue: bool
 
 proc defaultGpuRasterTextureConfig*(): GpuRasterTextureConfig =
@@ -130,42 +134,91 @@ proc texture*(surface: GpuRasterTexture): GpuResourceHandle =
   surface.textureValue
 
 proc uploadedRevision*(surface: GpuRasterTexture): uint64 =
-  if surface.isNil: 0'u64 else: surface.uploadedRevisionValue
+  if surface.isNil: 0'u64
+  elif surface.uploadSubmission.submissionState == gfssRejected:
+    surface.previousUploadedRevision
+  else: surface.uploadedRevisionValue
 
-proc syncGpuRasterTexture*(
-    surface: GpuRasterTexture
-): GpuRasterTextureSyncResult {.discardable.} =
+proc needsFullUpload(surface: GpuRasterTexture): bool =
+  if surface.uploadSubmission.submissionState == gfssRejected:
+    surface.previousForceFullUpload
+  else: surface.forceFullUploadValue
+
+proc replaceSource*(
+    surface: GpuRasterTexture; source: RasterSurface
+): bool {.discardable.} =
+  ## Switch to another retained image of the same size without reallocating
+  ## the texture. Its next synchronization uploads all pixels.
+  surface.requireOpen()
+  if source.isNil or source.width != surface.sourceValue.width or
+      source.height != surface.sourceValue.height:
+    raise newException(ValueError,
+      "GPU raster texture replacement source dimensions must match")
+  if source == surface.sourceValue:
+    return false
+  surface.sourceValue = source
+  surface.uploadedRevisionValue = 0
+  surface.forceFullUploadValue = true
+  surface.uploadSubmission = nil
+  true
+
+proc planGpuRasterTextureSync(
+    surface: GpuRasterTexture; regions: var seq[RasterRegion]
+): GpuRasterTextureSyncResult =
   surface.requireOpen()
   let revision = surface.sourceValue.revision
+  let uploaded = surface.uploadedRevision()
   result.revision = revision
-  if revision == surface.uploadedRevisionValue:
+  if revision == uploaded:
     return
-  if revision < surface.uploadedRevisionValue:
+  if revision < uploaded:
     raise newException(GpuHostError, "GPU raster texture revision moved backwards")
 
-  let consecutive = surface.uploadedRevisionValue < high(uint64) and
-    surface.uploadedRevisionValue + 1 == revision
-  let dirtyCount = surface.sourceValue.dirtyRegionCount
-  if consecutive and dirtyCount > 0 and
-      dirtyCount <= surface.configValue.maxPartialRegions:
-    let pixels = surface.sourceValue.pixels
+  if not surface.needsFullUpload() and
+      surface.sourceValue.collectDirtyRegionsSince(uploaded, regions) and
+      regions.len > 0 and regions.len <= surface.configValue.maxPartialRegions:
     let sourceStride = surface.sourceValue.width * RasterBytesPerPixel
     var uploadBytes = 0'u64
-    for region in surface.sourceValue.dirtyRegions:
+    for region in regions:
       let rowBytes = region.width * RasterBytesPerPixel
       let byteLength = (region.height - 1) * sourceStride + rowBytes
       if uint64(byteLength) > high(uint64) - uploadBytes:
         raise newException(GpuHostError, "GPU raster texture upload size overflows")
       uploadBytes += uint64(byteLength)
+    result.kind = grtskPartial
+    result.regionCount = regions.len
+    result.uploadedBytes = uploadBytes
+  else:
+    result.kind = grtskFull
+    result.regionCount = 1
+    result.uploadedBytes = uint64(surface.sourceValue.pixels.len)
+
+proc pendingGpuRasterTextureSync*(
+    surface: GpuRasterTexture
+): GpuRasterTextureSyncResult {.discardable.} =
+  ## Estimate the next upload without consuming frame work or changing state.
+  var regions: seq[RasterRegion]
+  surface.planGpuRasterTextureSync(regions)
+
+proc syncGpuRasterTexture*(
+    surface: GpuRasterTexture
+): GpuRasterTextureSyncResult {.discardable.} =
+  var regions: seq[RasterRegion]
+  result = surface.planGpuRasterTextureSync(regions)
+  if result.kind == grtskUnchanged:
+    return
+  if result.kind == grtskPartial:
     surface.host.validateGpuFrameWork(
       surface.namespace,
-      transientBytes = uploadBytes,
-      workUnits = uint32(dirtyCount)
+      transientBytes = result.uploadedBytes,
+      workUnits = uint32(result.regionCount)
     )
-    for region in surface.sourceValue.dirtyRegions:
-      let rowBytes = region.width * RasterBytesPerPixel
+    let pixels = surface.sourceValue.pixels
+    let sourceStride = surface.sourceValue.width * RasterBytesPerPixel
+    for region in regions:
       let byteOffset =
         (region.y * surface.sourceValue.width + region.x) * RasterBytesPerPixel
+      let rowBytes = region.width * RasterBytesPerPixel
       let byteLength = (region.height - 1) * sourceStride + rowBytes
       surface.host.updateGpuTexture(
         surface.textureValue,
@@ -178,17 +231,17 @@ proc syncGpuRasterTexture*(
         pixels.toOpenArray(byteOffset, byteOffset + byteLength - 1),
         rowStride = uint32(sourceStride)
       )
-    result.kind = grtskPartial
-    result.regionCount = dirtyCount
-    result.uploadedBytes = uploadBytes
   else:
-    let pixels = surface.sourceValue.pixels
-    surface.host.updateGpuTexture(surface.textureValue, pixels)
-    result.kind = grtskFull
-    result.regionCount = 1
-    result.uploadedBytes = uint64(pixels.len)
+    surface.host.updateGpuTexture(surface.textureValue,
+      surface.sourceValue.pixels)
 
-  surface.uploadedRevisionValue = revision
+  let submission = surface.host.trackGpuFrameSubmission()
+  if surface.uploadSubmission != submission:
+    surface.previousUploadedRevision = surface.uploadedRevision()
+    surface.previousForceFullUpload = surface.needsFullUpload()
+    surface.uploadSubmission = submission
+  surface.uploadedRevisionValue = result.revision
+  surface.forceFullUploadValue = false
 
 proc closeGpuRasterTexture*(surface: GpuRasterTexture): bool {.discardable.} =
   if surface.isNil or surface.closedValue:

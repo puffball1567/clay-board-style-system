@@ -118,7 +118,9 @@ opacity 1 and the owner's content starts at opacity 1 inside the isolated group;
 descendants still apply their own opacity. Alpha and transparent coverage are
 preserved by the RGB matrix.
 The PPM reference and SDL3 use the same retained layer filter contract described
-in [Render Surfaces](render-surfaces.md#layer-color-filters).
+in [Render Surfaces](render-surfaces.md#layer-color-filters). The SDL3 renderer
+can also run the matrix through the opt-in
+[shared OpenGL filter](gpu-direct-surfaces.md#sdl-opengl-style-color-filters).
 
 A Box with a filter declaration establishes a local paint-order boundary.
 Positive-z descendants are sorted and drawn inside that boundary, including
@@ -143,8 +145,99 @@ a drawing command callback from being mistaken for a filter.
 C ABI `0x00010028` also supports Style RGB filter registration, as described
 below. Foreign command-sink providers can author filtered layers with
 `cbss_custom_paint_sink_begin_layer_color_matrix` from ABI `0x00010027`.
-`GpuCanvasSurface` materials continue to support drawing and masks; spatial
-filters and shader post-processing remain follow-ups.
+
+### Style Gaussian Blur
+
+Register a blur from Nim and select it with the existing filter stage.
+
+```nim
+discard ui.registerCustomPaintBlur("soften-panel", radius = 4)
+let panel = ui.box(uiStyle([
+  width(240), height(160), customPaint("soften-panel", cpsFilter)
+]))
+```
+
+The radius is an integer from 0 to 16 in pixels of the isolated layer. Zero
+keeps the group's paint ordering and skips the filter. Blur runs on the complete
+group, including descendants and masks, before the group is clipped to the
+owner's rounded bounds and composited at its opacity. Color and alpha spread
+together using premultiplied pixels. Multiple effects can be nested by placing
+one filter on a parent and another on its child.
+
+Registrations share replacement, unregistration, and paint-only invalidation
+with other materials. Use `registerCustomPaintBlurTracked` for a generation-safe
+token. PPM and SDL3 have CPU implementations. Linux SDL EGL/OpenGL also
+supports an opt-in shared GPU pass with CPU fallback.
+[GPU setup](gpu-direct-surfaces.md#sdl-opengl-style-gaussian-blur)
+
+### Style Shader Filters
+
+Register a named shader filter in Nim and select it with the existing Style
+filter stage. The renderer resolves the same name to a packaged material.
+
+```nim
+discard ui.registerCustomPaintShaderFilter("layer-tint",
+  fallback = brightnessColorFilter(0.75))
+let panel = ui.box(uiStyle([
+  width(240), height(160),
+  customPaint("layer-tint", cpsFilter,
+    parameters = [customPaintFloat("u_gain", 0.75)])
+]))
+```
+
+The shader samples the completed group. By default, its output stays within
+the owner's rounded bounds. For an effect that extends past the owner, use
+`effectOutset` when registering the material.
+
+```nim
+discard ui.registerCustomPaintShaderFilter("panel-halo", effectOutset = 8)
+```
+
+The outset adds transparent padding on each side of the shader input and
+expands the output by the same amount. It accepts 0 to 256 logical pixels,
+including fractional values. The source keeps the owner's rounded clip, and
+the output respects the owner's explicit clip path and its ancestors' clips.
+Group opacity applies at final composition. An outset affects paint bounds
+only. Layout and hit testing still use the element's geometry.
+
+A change in source paint damages the entire filtered layer so offset samples
+remain correct. The same registration token and paint invalidation rules
+apply as for other Style filters.
+The renderer's material can supply up to four sampled textures, such as an
+image mask. Style continues to reference the named material and its scalar
+or vector parameters.
+
+Use a CPU RGB matrix fallback, or omit it to keep the completed layer's
+original pixels. The fallback handles unavailable materials, unsupported
+parameter values, and GPU resource limits. PPM always uses the fallback.
+[GPU setup](gpu-direct-surfaces.md#sdl-opengl-style-shader-filters)
+
+#### Animating a float uniform
+
+Start an owned animation with the node and the token returned by
+`registerCustomPaintShaderFilterTracked`. The shader material declares a
+matching float parameter, and each animation updates just that node's value.
+
+```nim
+let animation = ui.animateCustomPaintShaderFloat(panel, registration,
+  "u_gain", fromValue = 0.25, toValue = 1,
+  durationSeconds = 0.4, nowSeconds = now)
+```
+
+Use the same time source as the existing frame loop. Hosts call
+`tickOwnedAnimations` to sample tracks and `scheduleOwnedAnimations` when
+preparing to wait for events. Samples mark paint dirty so the host can
+rebuild paint commands from its current resolved styles and layout.
+The clock applies the specified timing curve with progress bounded to
+`0..1` and respects reduced motion unless `essentialMotion` is enabled.
+
+Completion retains the final value and stops requesting frames. Calling
+`cancelOwnedAnimation(animation)` keeps the last sample.
+`clearCustomPaintShaderFloat(panel, registration, "u_gain")` restores the
+Style or material default. Starting another track for the same node,
+registration, and uniform replaces its previous track. Disposing the node
+clears its track and overrides. Removing or replacing the material
+registration clears its overrides and the next clock tick cancels its tracks.
 
 ## Foreign Provider Boundary
 
@@ -238,6 +331,34 @@ The current bridge uses the bounded GPU-to-`RasterSurface` readback path, which
 also makes GPU-produced alpha masks available without exposing a GPU handle to
 Style. It is backend-neutral above `GpuCanvasSurface`; the optional bgfx
 implementation and its `bgfxim` dependency stay behind the adapter boundary.
+
+### Filtered raster material
+
+An application-owned `RasterSurface` can pass through an ordered GPU filter
+chain and register the result as a Style underlay, overlay, or alpha mask. Import
+`runtime/gpu_raster_filter_display_ui` and register its
+`GpuRasterFilterDisplay` without adding a UI node:
+
+```nim
+var accent = ui.registerGpuRasterFilterMaterial(
+  "filtered-accent", filtered, {cpsUnderlay})
+let frame = host.beginGpuFrame()
+discard accent.queueGpuFrame(frame)
+host.endGpuFrame(frame)
+discard accent.collectGpuFrame()
+```
+
+The callback emits a direct GPU surface command when the compositor supports
+it, a raster command for readback, or a direct command with an SDL layer
+fallback in hybrid mode. Collection invalidates only components that consumed
+the material. For `cpsMask`, register with `{cpsMask}` and use a readback or
+hybrid display path. Masks always draw the completed raster into Style's
+isolated destination-in layer and invalidate only after those pixels arrive.
+A direct-only display rejects mask registration. Multiple material names may
+share one filtered display; each observes a completed frame once.
+This material does not capture or filter the component's own children. The
+application retains the filtered display and chain materials until after
+unregistering the material.
 
 ## Failure And Ownership Rules
 

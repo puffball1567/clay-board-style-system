@@ -81,7 +81,7 @@ jobs:
     name: Nim ARC suite
     needs: preflight
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -122,6 +122,9 @@ jobs:
 
       - name: Check examples and link profiles
         run: nimble checkExamples -y
+
+      - name: Verify bundled SDL3 version and pen event ABI
+        run: nim c -r --mm:arc --path:src --nimcache:/tmp/cbss-sdl3-release-check --out:/tmp/cbss-sdl3-release-check-test -d:cbssSdl3LinkMode=bundled -d:cbssRuntimeRoot=vendor/sdl3 tests/backends/test_sdl3_pen_input.nim
 
       - name: Test shared and static C ABI
         run: nimble testCAbi -y
@@ -235,6 +238,11 @@ jobs:
           ref: ddbeeae05779f84f97694553eb41605a60f86f0a
           path: bimg
 
+      - name: Prepare the Windows Nim archive extractor
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash tools/ci/prepare_nim_unzip.sh
+
       - name: Install Nim
         uses: jiro4989/setup-nim-action@1dba098c77a0e800c96a7d92a0888ac2af26f19f # v2
         with:
@@ -287,7 +295,8 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y xvfb xauth libgl1-mesa-dri libglx-mesa0
+          sudo apt-get install --no-install-recommends -y xvfb xauth \
+            libegl1 libegl-mesa0 libgl1 libgl1-mesa-dri libglx-mesa0
 
       - name: Validate rendered GPU pixels under ARC and ORC
         if: runner.os == 'Linux'
@@ -305,7 +314,7 @@ jobs:
   linux-atspi:
     name: Linux AT-SPI D-Bus integration
     needs: preflight
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
 
     steps:
@@ -376,6 +385,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Prepare the Windows Nim archive extractor
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash tools/ci/prepare_nim_unzip.sh
+
       - name: Install Nim
         uses: jiro4989/setup-nim-action@1dba098c77a0e800c96a7d92a0888ac2af26f19f # v2
         with:
@@ -426,14 +440,21 @@ jobs:
           c++ -std=c++14 -Wall -Wextra -Werror -Iinclude -Idrivers/cpp/include -fsyntax-only tests/drivers/cpp_reference.cpp
           c++ -std=c++14 -Wall -Wextra -Werror -Iinclude -Idrivers/cpp/include -fsyntax-only tests/drivers/cpp_reference_application.cpp
 
-      - name: Check C and C++ public headers (MSVC-compatible)
+      - name: Check C and C++ public headers (MSVC)
         if: matrix.shard_index == 0 && runner.os == 'Windows'
-        shell: cmd
+        shell: pwsh
         run: |
-          clang-cl /nologo /W4 /WX /c /TC /Iinclude tests\c_api\header_consumer.c /Fo"${{ runner.temp }}\cbss_header_c.obj"
-          clang-cl /nologo /W4 /WX /EHsc /c /TP /std:c++14 /Iinclude /Idrivers\cpp\include tests\c_api\header_consumer.cpp /Fo"${{ runner.temp }}\cbss_header_cpp.obj"
-          clang-cl /nologo /W4 /WX /EHsc /c /TP /std:c++14 /Iinclude /Idrivers\cpp\include tests\drivers\cpp_reference.cpp /Fo"${{ runner.temp }}\cbss_cpp_driver.obj"
-          clang-cl /nologo /W4 /WX /EHsc /c /TP /std:c++14 /Iinclude /Idrivers\cpp\include tests\drivers\cpp_reference_application.cpp /Fo"${{ runner.temp }}\cbss_cpp_reference_application.obj"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $install = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $install) {
+            throw "Visual Studio C++ toolchain was not found"
+          }
+          & "$install\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -SkipAutomaticLocation
+          cl.exe /nologo /W4 /WX /utf-8 /c /TC /std:c11 /Iinclude tests\c_api\header_consumer.c "/Fo$env:RUNNER_TEMP\cbss_header_c.obj"
+          cl.exe /nologo /W4 /WX /utf-8 /EHsc /c /TP /std:c++14 /Iinclude /Idrivers\cpp\include tests\c_api\header_consumer.cpp "/Fo$env:RUNNER_TEMP\cbss_header_cpp.obj"
+          cl.exe /nologo /W4 /WX /utf-8 /EHsc /c /TP /std:c++14 /Iinclude /Idrivers\cpp\include tests\drivers\cpp_reference.cpp "/Fo$env:RUNNER_TEMP\cbss_cpp_driver.obj"
+          cl.exe /nologo /W4 /WX /utf-8 /EHsc /c /TP /std:c++14 /Iinclude /Idrivers\cpp\include tests\drivers\cpp_reference_application.cpp "/Fo$env:RUNNER_TEMP\cbss_cpp_reference_application.obj"
 
       - name: Check portable Rust Craft Driver
         if: matrix.shard_index == 0
@@ -539,6 +560,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Prepare the Windows Nim archive extractor
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash tools/ci/prepare_nim_unzip.sh
+
       - name: Install Nim
         uses: jiro4989/setup-nim-action@1dba098c77a0e800c96a7d92a0888ac2af26f19f # v2
         with:
@@ -583,7 +609,7 @@ jobs:
       matrix:
         include:
           - platform: Linux x86_64
-            os: ubuntu-latest
+            os: ubuntu-24.04
             compiler: clang-18
             memory_model: ''
             memory_label: ARC + ORC
@@ -638,11 +664,11 @@ jobs:
       matrix:
         include:
           - platform: Linux x86_64
-            os: ubuntu-latest
+            os: ubuntu-24.04
             memory_model: arc
             memory_label: ARC
           - platform: Linux x86_64
-            os: ubuntu-latest
+            os: ubuntu-24.04
             memory_model: orc
             memory_label: ORC
 
@@ -679,7 +705,7 @@ jobs:
       matrix:
         include:
           - platform: Linux x86_64
-            os: ubuntu-latest
+            os: ubuntu-24.04
             compiler: clang-18
           - platform: macOS arm64
             os: macos-latest
@@ -748,6 +774,26 @@ jobs:
 
       - name: Build locked image bridge
         run: cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml
+
+      - name: Install Nim
+        uses: jiro4989/setup-nim-action@1dba098c77a0e800c96a7d92a0888ac2af26f19f # v2
+        with:
+          nim-version: '2.2.10'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check SDL3 form and native text lifetimes under ARC and ORC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y valgrind
+          nimble install --depsOnly -y
+          export LD_LIBRARY_PATH=native/cosmic_text_bridge/target/release:native/image_bridge/target/release
+          for model in arc orc; do
+            nim c --mm:"$model" -d:useMalloc --path:src -d:cbssSdl3LinkMode=bundled \
+              -d:cbssRuntimeRoot="$PWD/vendor/sdl3" --nimcache:"$RUNNER_TEMP/form_cache_$model" \
+              --out:"$RUNNER_TEMP/form_$model" tests/integration/test_sdl3_form_window.nim
+            valgrind --vgdb=no --leak-check=full --errors-for-leak-kinds=definite,indirect \
+              --error-exitcode=99 "$RUNNER_TEMP/form_$model"
+          done
 
   release-hygiene:
     name: Release hygiene

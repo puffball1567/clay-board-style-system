@@ -3,6 +3,8 @@
 import std/[math, options, sets, tables]
 
 import ../core/computed_style
+import ../core/geometry
+import ../core/raster_surface
 import ./[animation_clock, frame_scheduler, invalidation, motion_scene]
 
 const
@@ -10,16 +12,36 @@ const
   maxMotionTrackKeyframes* = 1024
   maxMotionTimelineKeyframes* = 262_144
   maxMotionTimelineIterations* = 1_000_000
+  motionTimelineFullTurn = PI.float32 * 2.0'f32
 
 type
   MotionSceneProperty* = enum
     mspX, mspY, mspWidth, mspHeight, mspOpacity, mspRadius,
-    mspTranslateX, mspTranslateY
+    mspTranslateX, mspTranslateY,
+    mspColorR, mspColorG, mspColorB, mspColorA,
+    mspStartAngle, mspSweepAngle,
+    mspRotation, mspScaleX, mspScaleY
 
   MotionFloatTrack* = object
     target: MotionObjectId
     property: MotionSceneProperty
     frames: FloatKeyframes
+
+  MotionSpriteKeyframe* = object
+    offset*: float64
+    sourceRegion*: RasterRegion
+
+  MotionSpriteTrack* = object
+    target: MotionObjectId
+    frames: seq[MotionSpriteKeyframe]
+
+  MotionVisibilityKeyframe* = object
+    offset*: float64
+    visible*: bool
+
+  MotionVisibilityTrack* = object
+    target: MotionObjectId
+    frames: seq[MotionVisibilityKeyframe]
 
   MotionTimelineState* = enum
     mtsRunning, mtsPaused, mtsFinished, mtsCancelled
@@ -31,10 +53,24 @@ type
     index: int
     track: MotionFloatTrack
 
+  BoundSpriteTrack = object
+    index: int
+    track: MotionSpriteTrack
+
+  BoundVisibilityTrack = object
+    index: int
+    track: MotionVisibilityTrack
+
+  MotionTransformSample = object
+    active: bool
+    rotation, scaleX, scaleY: float32
+
   MotionTimeline* = ref object
     target: MotionScene
     base, expected: MotionSceneSnapshot
     tracks: seq[BoundMotionTrack]
+    spriteTracks: seq[BoundSpriteTrack]
+    visibilityTracks: seq[BoundVisibilityTrack]
     clock: AnimationClock
     animation: AnimationId
     sample: MotionTimelineSample
@@ -60,12 +96,66 @@ proc motionTrack*(
     of mspWidth, mspHeight, mspRadius:
       if keyframe.value < 0:
         raise newException(ValueError, "motion track dimensions must be non-negative")
-    of mspOpacity:
+    of mspOpacity, mspColorR, mspColorG, mspColorB, mspColorA:
       if keyframe.value < 0 or keyframe.value > 1:
-        raise newException(ValueError, "motion track opacity must be in the unit interval")
+        raise newException(ValueError,
+          "motion track opacity and color must be in the unit interval")
+    of mspSweepAngle:
+      if keyframe.value <= 0 or
+          keyframe.value > motionTimelineFullTurn.float64:
+        raise newException(ValueError,
+          "motion sector sweep track must be in (0, 2π]")
     else: discard
   MotionFloatTrack(target: target, property: property,
     frames: floatKeyframes(keyframes))
+
+proc motionSpriteTrack*(
+    target: MotionObjectId; keyframes: openArray[MotionSpriteKeyframe]
+): MotionSpriteTrack =
+  ## Source regions change at their authored offsets; the last region holds.
+  if uint64(target) == 0 or keyframes.len == 0 or
+      keyframes.len > maxMotionTrackKeyframes:
+    raise newException(ValueError,
+      "motion sprite track target or keyframe count is invalid")
+  var previous = -1.0
+  for frame in keyframes:
+    if not frame.offset.finite or frame.offset < 0 or frame.offset > 1 or
+        frame.offset <= previous or
+        frame.sourceRegion.x < 0 or frame.sourceRegion.y < 0 or
+        frame.sourceRegion.width <= 0 or frame.sourceRegion.height <= 0:
+      raise newException(ValueError,
+        "motion sprite frames must have ordered offsets and positive regions")
+    previous = frame.offset
+  if keyframes[0].offset != 0:
+    raise newException(ValueError,
+      "motion sprite frames must start at offset zero")
+  result = MotionSpriteTrack(target: target,
+    frames: newSeq[MotionSpriteKeyframe](keyframes.len))
+  for index, frame in keyframes:
+    result.frames[index] = frame
+
+proc motionVisibilityTrack*(
+    target: MotionObjectId; keyframes: openArray[MotionVisibilityKeyframe]
+): MotionVisibilityTrack =
+  ## Visibility switches at authored offsets; the last state holds.
+  if uint64(target) == 0 or keyframes.len == 0 or
+      keyframes.len > maxMotionTrackKeyframes:
+    raise newException(ValueError,
+      "motion visibility track target or keyframe count is invalid")
+  var previous = -1.0
+  for frame in keyframes:
+    if not frame.offset.finite or frame.offset < 0 or frame.offset > 1 or
+        frame.offset <= previous:
+      raise newException(ValueError,
+        "motion visibility frames must have ordered offsets")
+    previous = frame.offset
+  if keyframes[0].offset != 0:
+    raise newException(ValueError,
+      "motion visibility frames must start at offset zero")
+  result = MotionVisibilityTrack(target: target,
+    frames: newSeq[MotionVisibilityKeyframe](keyframes.len))
+  for index, frame in keyframes:
+    result.frames[index] = frame
 
 proc newMotionTimeline*(
     scene: MotionScene; tracks: openArray[MotionFloatTrack];
@@ -73,11 +163,14 @@ proc newMotionTimeline*(
     delaySeconds = 0.0; iterations = 1; direction = adNormal;
     fillMode = afForwards; timing = linearTiming();
     reducedMotion = false; essentialMotion = false;
-    targetFramesPerSecond = 60.0
+    targetFramesPerSecond = 60.0;
+    spriteTracks: openArray[MotionSpriteTrack] = [];
+    visibilityTracks: openArray[MotionVisibilityTrack] = []
 ): MotionTimeline =
   if scene.isNil:
     raise newException(ValueError, "motion timeline scene must not be nil")
-  if tracks.len == 0 or tracks.len > maxMotionTimelineTracks:
+  if tracks.len + spriteTracks.len + visibilityTracks.len == 0 or
+      tracks.len + spriteTracks.len + visibilityTracks.len > maxMotionTimelineTracks:
     raise newException(ValueError, "motion timeline track count is outside the limit")
   if iterations <= 0 or iterations > maxMotionTimelineIterations:
     raise newException(ValueError, "motion timeline iterations are outside the limit")
@@ -101,11 +194,20 @@ proc newMotionTimeline*(
     indices[uint64(base.objectAt(index).get.id)] = index
   var seen = initHashSet[tuple[id: uint64, property: MotionSceneProperty]]()
   var bound: seq[BoundMotionTrack]
+  var boundSprites: seq[BoundSpriteTrack]
+  var boundVisibility: seq[BoundVisibilityTrack]
+  var seenSprites = initHashSet[uint64]()
+  var seenVisibility = initHashSet[uint64]()
   var count = 0
   for track in tracks:
     let key = (id: uint64(track.target), property: track.property)
     if key.id notin indices or key in seen:
       raise newException(ValueError, "motion track target is missing or property is duplicated")
+    if track.property in {mspStartAngle, mspSweepAngle} and
+        base.objectAt(indices.getOrDefault(key.id)).get.shape notin
+          {msSector, msAnnularSector}:
+      raise newException(ValueError,
+        "motion angle tracks require a sector or annular sector")
     seen.incl key
     count += track.frames.values.len
     if count > maxMotionTimelineKeyframes:
@@ -113,8 +215,46 @@ proc newMotionTimeline*(
     # Revalidate default-constructed values, and own a copy of every stop.
     let copied = motionTrack(track.target, track.property, track.frames.values)
     bound.add BoundMotionTrack(index: indices.getOrDefault(key.id), track: copied)
+  for track in spriteTracks:
+    let id = uint64(track.target)
+    if id notin indices or id in seenSprites:
+      raise newException(ValueError,
+        "motion sprite target is missing or duplicated")
+    seenSprites.incl id
+    let copied = motionSpriteTrack(track.target, track.frames)
+    count += copied.frames.len
+    if count > maxMotionTimelineKeyframes:
+      raise newException(ValueError, "motion timeline keyframe budget exceeded")
+    let index = indices.getOrDefault(id)
+    let targetObject = base.objectAt(index).get
+    if targetObject.shape != msImage or targetObject.image.isNil:
+      raise newException(ValueError,
+        "motion sprite tracks require image objects")
+    for frame in copied.frames:
+      let region = frame.sourceRegion
+      if region.width > targetObject.image.width or
+          region.height > targetObject.image.height or
+          region.x > targetObject.image.width - region.width or
+          region.y > targetObject.image.height - region.height:
+        raise newException(ValueError,
+          "motion sprite frame is outside its image atlas")
+    boundSprites.add BoundSpriteTrack(index: index, track: copied)
+  for track in visibilityTracks:
+    let id = uint64(track.target)
+    if id notin indices or id in seenVisibility:
+      raise newException(ValueError,
+        "motion visibility target is missing or duplicated")
+    seenVisibility.incl id
+    let copied = motionVisibilityTrack(track.target, track.frames)
+    count += copied.frames.len
+    if count > maxMotionTimelineKeyframes:
+      raise newException(ValueError, "motion timeline keyframe budget exceeded")
+    boundVisibility.add BoundVisibilityTrack(
+      index: indices.getOrDefault(id), track: copied)
   result = MotionTimeline(target: scene, base: base, expected: base,
-    tracks: bound, clock: initAnimationClock(targetFramesPerSecond),
+    tracks: bound, spriteTracks: boundSprites,
+    visibilityTracks: boundVisibility,
+    clock: initAnimationClock(targetFramesPerSecond),
     sample: sample, fillMode: fillMode, status: mtsRunning, lastTime: nowSeconds)
   result.clock.reducedMotion = reducedMotion
   result.animation = result.clock.startAnimation(spec, nowSeconds)
@@ -156,14 +296,71 @@ proc apply(value: var MotionObject; property: MotionSceneProperty; sample: float
   of mspRadius: value.radius = sample
   of mspTranslateX: value.transform.tx = sample
   of mspTranslateY: value.transform.ty = sample
+  of mspColorR: value.color.r = sample
+  of mspColorG: value.color.g = sample
+  of mspColorB: value.color.b = sample
+  of mspColorA: value.color.a = sample
+  of mspStartAngle: value.startAngle = sample
+  of mspSweepAngle: value.sweepAngle = sample
+  of mspRotation, mspScaleX, mspScaleY: discard
+
+proc sample(track: MotionSpriteTrack; progress: float64): RasterRegion =
+  var low = 0
+  var high = track.frames.len
+  while low + 1 < high:
+    let middle = low + (high - low) div 2
+    if track.frames[middle].offset <= progress:
+      low = middle
+    else:
+      high = middle
+  track.frames[low].sourceRegion
+
+proc sample(track: MotionVisibilityTrack; progress: float64): bool =
+  var low = 0
+  var high = track.frames.len
+  while low + 1 < high:
+    let middle = low + (high - low) div 2
+    if track.frames[middle].offset <= progress:
+      low = middle
+    else:
+      high = middle
+  track.frames[low].visible
 
 proc sampledSnapshot(timeline: MotionTimeline; progress: float64): MotionSceneSnapshot =
   var objects = newSeq[MotionObject](timeline.base.objectCount)
+  var transforms: seq[MotionTransformSample]
   for index in 0 ..< objects.len:
     objects[index] = timeline.base.objectAt(index).get
   for bound in timeline.tracks:
-    objects[bound.index].apply(bound.track.property,
-      float32(bound.track.frames.sample(progress)))
+    let sample = float32(bound.track.frames.sample(progress))
+    if bound.track.property in {mspRotation, mspScaleX, mspScaleY}:
+      if transforms.len == 0:
+        transforms.setLen(objects.len)
+      if not transforms[bound.index].active:
+        transforms[bound.index] = MotionTransformSample(
+          active: true, scaleX: 1, scaleY: 1)
+      case bound.track.property
+      of mspRotation: transforms[bound.index].rotation = sample
+      of mspScaleX: transforms[bound.index].scaleX = sample
+      of mspScaleY: transforms[bound.index].scaleY = sample
+      else: discard
+    else:
+      objects[bound.index].apply(bound.track.property, sample)
+  for index, sampled in transforms:
+    if not sampled.active:
+      continue
+    let bounds = objects[index].bounds
+    let centerX = bounds.x + bounds.w * 0.5'f32
+    let centerY = bounds.y + bounds.h * 0.5'f32
+    let local = translationAffine2D(centerX, centerY) *
+      rotationAffine2D(sampled.rotation) *
+      scaleAffine2D(sampled.scaleX, sampled.scaleY) *
+      translationAffine2D(-centerX, -centerY)
+    objects[index].transform = objects[index].transform * local
+  for bound in timeline.spriteTracks:
+    objects[bound.index].sourceRegion = bound.track.sample(progress)
+  for bound in timeline.visibilityTracks:
+    objects[bound.index].visible = bound.track.sample(progress)
   motionSceneSnapshot(timeline.base.viewportSize, objects)
 
 proc advance*(

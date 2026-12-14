@@ -2,6 +2,7 @@ import std/[algorithm, os, osproc, sequtils, strutils, tempfiles]
 
 const externallyConfiguredExamples = [
   "examples/bgfx_host_demo.nim",
+  "examples/studio/gpu_filter.nim",
   "examples/v07_gpu_showcase_demo.nim"
 ]
 

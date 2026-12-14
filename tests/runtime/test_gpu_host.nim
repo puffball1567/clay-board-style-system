@@ -2,20 +2,43 @@ import std/[math, options, sequtils, strutils, unittest]
 
 import clay_board_style_system/core/[color, computed_style, custom_paint, declaration,
     diagnostics, geometry, node, raster_surface, style_resolver, style_value]
+import clay_board_style_system/backends/ppm/raster
 import clay_board_style_system/generated/default_properties
 import clay_board_style_system/hit/hit_test
 import clay_board_style_system/layout/layout
-import clay_board_style_system/paint/[paint, paint_command]
+import clay_board_style_system/paint/[paint, paint_command, retained_damage]
+import clay_board_style_system/paint/layer_color_filter
 import clay_board_style_system/paint/gpu_direct_compositor
 import clay_board_style_system/paint/gpu_host_compositor
+import clay_board_style_system/runtime/animation_clock
 import clay_board_style_system/runtime/button
 import clay_board_style_system/runtime/gpu_canvas
+import clay_board_style_system/runtime/gpu_alpha_mask
+import clay_board_style_system/runtime/gpu_channel_matrix
+import clay_board_style_system/runtime/gpu_composite
+import clay_board_style_system/runtime/gpu_convolution
+import clay_board_style_system/runtime/gpu_color_matrix
+import clay_board_style_system/runtime/gpu_gaussian_blur
+import clay_board_style_system/runtime/gpu_displacement
+import clay_board_style_system/runtime/gpu_morphology
+import clay_board_style_system/runtime/gpu_drop_shadow
+import clay_board_style_system/runtime/gpu_filter_chain
+import clay_board_style_system/runtime/gpu_filter_display
+import clay_board_style_system/runtime/gpu_raster_filter_display
+import clay_board_style_system/runtime/gpu_raster_filter_display_ui
 import clay_board_style_system/runtime/gpu_canvas_ui
 import clay_board_style_system/runtime/gpu_direct_surface
 import clay_board_style_system/runtime/gpu_display_surface
 import clay_board_style_system/runtime/gpu_display_surface_ui
 import clay_board_style_system/runtime/gpu_host
+import clay_board_style_system/runtime/gpu_shader_builder
+import clay_board_style_system/runtime/frame_scheduler
 import clay_board_style_system/runtime/[motion_scene, motion_scene_gpu]
+import clay_board_style_system/runtime/[motion_scene_gpu_canvas,
+  motion_scene_gpu_canvas_ui, motion_scene_gpu_direct,
+  motion_scene_gpu_direct_ui, motion_scene_gpu_filter_display,
+  motion_scene_gpu_filter_display_ui, motion_scene_timeline,
+  motion_scene_timeline_gpu_ui]
 import clay_board_style_system/runtime/gpu_raster_texture
 import clay_board_style_system/runtime/[invalidation, ui_root]
 
@@ -49,6 +72,7 @@ type MockGpuContext = ref object of GpuBackendContext
   createGraphicsPipelineStatus: GpuBackendStatus
   createComputePipelineStatus: GpuBackendStatus
   beginGraphicsPassStatus: GpuBackendStatus
+  touchGraphicsPassStatus: GpuBackendStatus
   submitDrawStatus: GpuBackendStatus
   dispatchStatus: GpuBackendStatus
   copyTextureStatus: GpuBackendStatus
@@ -56,6 +80,7 @@ type MockGpuContext = ref object of GpuBackendContext
   requestReadbackStatus: GpuBackendStatus
   requestBufferReadbackStatus: GpuBackendStatus
   pollReadbackStatus: GpuBackendStatus
+  failReadbackPoll: int
   resolvePresentationTextureStatus: GpuBackendStatus
   ownedOpens: int
   borrowedAttaches: int
@@ -76,6 +101,7 @@ type MockGpuContext = ref object of GpuBackendContext
   graphicsPipelineCreates: int
   computePipelineCreates: int
   graphicsPassBegins: int
+  graphicsPassTouches: int
   drawSubmits: int
   computeDispatches: int
   textureCopies: int
@@ -108,6 +134,7 @@ type MockGpuContext = ref object of GpuBackendContext
   lastViewId: uint16
   lastGraphicsPass: GpuGraphicsPassDescriptor
   lastDrawCommand: GpuDrawCommand
+  drawCommands: seq[GpuDrawCommand]
   lastComputeCommand: GpuComputeCommand
   lastBindings: GpuBackendBindingSet
   lastCopyRegion: GpuTextureCopyRegion
@@ -120,6 +147,7 @@ type MockGpuContext = ref object of GpuBackendContext
   readbackSeed: int
   deferReadbackWrites: bool
   flushDeferredReadbacksOnClose: bool
+  flushDeferredReadbacksOnRestore: bool
   pendingReadbackWrites: seq[MockPendingReadbackWrite]
   copySupported: bool
   readbackSupported: bool
@@ -268,8 +296,12 @@ proc restore(
 ): GpuBackendStatus {.raises: [].} =
   let state = context.mock
   inc state.restores
+  info.directComputeOutputPresentationSupported = false
+  info.maxDirectPresentationBuffers = state.maxDirectBuffers
   info.rendererName = "mock-restored"
   info.computeSupported = false
+  if state.restoreStatus == gbsOk and state.flushDeferredReadbacksOnRestore:
+    state.discardPendingReadbacks(writeBeforeDiscard = true)
   state.restoreStatus
 
 proc closeOwned(context: GpuBackendContext) {.raises: [].} =
@@ -446,6 +478,15 @@ proc beginGraphicsPass(
   state.lastSubmissionResources = @[renderTarget.backendResourceIdValue()]
   state.beginGraphicsPassStatus
 
+proc touchGraphicsPass(
+    context: GpuBackendContext;
+    viewId: uint16
+): GpuBackendStatus {.raises: [].} =
+  let state = context.mock
+  inc state.graphicsPassTouches
+  state.lastViewId = viewId
+  state.touchGraphicsPassStatus
+
 proc submitDraw(
     context: GpuBackendContext;
     viewId: uint16;
@@ -462,6 +503,7 @@ proc submitDraw(
   inc state.drawSubmits
   state.lastViewId = viewId
   state.lastDrawCommand = command
+  state.drawCommands.add command
   state.lastBindings = bindings
   state.lastSubmissionResources = @[
     pipeline.backendResourceIdValue(),
@@ -580,6 +622,8 @@ proc pollReadback(
   discard completionToken
   let state = context.mock
   inc state.readbackPolls
+  if state.readbackPolls == state.failReadbackPoll:
+    return gbsFailed
   ready = state.readbackReady
   if state.pollReadbackStatus == gbsDeviceLost:
     state.discardPendingReadbacks(writeBeforeDiscard = false)
@@ -636,6 +680,7 @@ proc backend(state: MockGpuContext): GpuBackendVTable =
     createGraphicsPipeline: createGraphicsPipeline,
     createComputePipeline: createComputePipeline,
     beginGraphicsPass: beginGraphicsPass,
+    touchGraphicsPass: touchGraphicsPass,
     submitDraw: submitDraw,
     dispatch: dispatch,
     copyTexture: copyTexture,
@@ -667,6 +712,7 @@ proc newContext(): MockGpuContext =
     createGraphicsPipelineStatus: gbsOk,
     createComputePipelineStatus: gbsOk,
     beginGraphicsPassStatus: gbsOk,
+    touchGraphicsPassStatus: gbsOk,
     submitDrawStatus: gbsOk,
     dispatchStatus: gbsOk,
     copyTextureStatus: gbsOk,
@@ -934,6 +980,35 @@ suite "GPU host lifecycle":
     check context.borrowedDetaches == 1
     check context.ownedCloses == 0
 
+  test "a backend context belongs to one host through device loss and close":
+    for ownership in [ghoOwned, ghoBorrowed]:
+      let context = newContext()
+      let backend = context.backend
+      let host = openGpuHost(backend, ownership)
+      for contender in [ghoOwned, ghoBorrowed]:
+        expect GpuHostError:
+          discard openGpuHost(backend, contender)
+      check context.ownedOpens == ord(ownership == ghoOwned)
+      check context.borrowedAttaches == ord(ownership == ghoBorrowed)
+      check context.ownedCloses == 0
+      check context.borrowedDetaches == 0
+      let frame = host.beginGpuFrame()
+      host.endGpuFrame(frame)
+
+      require host.markGpuDeviceLost()
+      expect GpuHostError:
+        discard openGpuHost(backend, ownership)
+      host.restoreGpuHost()
+      check host.isReady()
+      host.close()
+
+      let reopened = openGpuHost(backend, ownership)
+      host.close()
+      expect GpuHostError:
+        discard openGpuHost(backend, ownership)
+      check reopened.isReady()
+      reopened.close()
+
   test "invalid presentation configuration and unsupported ownership fail closed":
     let context = newContext()
     expect GpuHostError:
@@ -960,6 +1035,10 @@ suite "GPU host lifecycle":
       discard openGpuHost(context.backend, ghoOwned)
     check context.ownedOpens == 1
     check context.ownedCloses == 1
+    context.openStatus = gbsOk
+    let retry = openGpuHost(context.backend, ghoOwned)
+    check retry.isReady()
+    retry.close()
 
   test "inconsistent direct presentation capabilities close the opened backend":
     let owned = newContext()
@@ -1027,6 +1106,48 @@ suite "GPU host lifecycle":
     check host.state == ghsDeviceLost
     check host.backendInfo == originalInfo
     check handlerCalls == 0
+    host.close()
+
+  test "restoration validates refreshed capabilities before rebuilding resources":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 3)
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("restored-capabilities", standardBudget())
+    let stale = host.reserveGpuResource(namespace, grkTexture, 16)
+    var handlerCalls = 0
+    var replacement: GpuResourceHandle
+    host.setGpuNamespaceRestoreHandler(namespace,
+      proc(restoringHost: GpuHost; restoringNamespace: GpuNamespaceId;
+          previousGeneration, generation: uint64): GpuNamespaceRestoreStatus {.raises: [].} =
+        inc handlerCalls
+        try:
+          replacement = restoringHost.reserveGpuResource(restoringNamespace,
+            grkTexture, 16)
+          gnrsRestored
+        except CatchableError:
+          gnrsFailed
+    )
+    let originalInfo = host.backendInfo
+    require host.markGpuDeviceLost()
+    let lostGeneration = host.generation
+    context.maxDirectBuffers = 1
+    expect GpuHostError:
+      host.restoreGpuHost()
+    check host.state == ghsDeviceLost
+    check host.generation == lostGeneration
+    check host.backendInfo == originalInfo
+    check host.gpuNamespaceUsage(namespace).resourceCount == 0
+    check handlerCalls == 0
+
+    context.maxDirectBuffers = 2
+    let report = host.restoreGpuHostWithReport()
+    check report.generation == lostGeneration
+    check report.namespaces[0].status == gnrsRestored
+    check host.state == ghsReady
+    check host.backendInfo.maxDirectPresentationBuffers == 2
+    check handlerCalls == 1
+    check not host.isGpuResourceLive(stale)
+    check host.isGpuResourceLive(replacement)
     host.close()
 
   test "namespace restoration runs in deterministic order and replaces stale resources":
@@ -1264,6 +1385,27 @@ suite "GPU host lifecycle":
     check host.isGpuResourceLive(replacement)
     host.close()
 
+  test "borrowed detach leaves an active frame and its resources usable":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoBorrowed)
+    let namespace = host.createGpuNamespace("borrowed-frame", standardBudget())
+    let texture = host.createGpuTexture(namespace, textureDescriptor())
+    let frame = host.beginGpuFrame()
+
+    expect GpuHostError:
+      host.close()
+    check context.borrowedDetaches == 0
+    check context.resourceDestroys == 0
+    require host.isGpuFrameActive(frame)
+    check host.isGpuResourceLive(texture)
+
+    host.endGpuFrame(frame)
+    check host.isGpuFrameComplete(frame)
+    host.close()
+    check context.borrowedDetaches == 1
+    check context.ownedCloses == 0
+    check context.resourceDestroys == 1
+
   test "frames are ordered and nested or stale tokens are rejected":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -1278,6 +1420,45 @@ suite "GPU host lifecycle":
       host.endGpuFrame(first)
     check context.begins == 1
     check context.ends == 1
+    host.close()
+
+  test "frame tokens retain their issuing host and generation":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned)
+    let otherContext = newContext()
+    let other = openGpuHost(otherContext.backend, ghoOwned)
+    let local = host.beginGpuFrame()
+    let foreign = other.beginGpuFrame()
+    check local.number == foreign.number
+    check local.generation == foreign.generation
+    check not host.isGpuFrameKnown(foreign)
+    check not host.isGpuFrameActive(foreign)
+    expect GpuHostError:
+      host.endGpuFrame(foreign)
+    check context.ends == 0
+    let fabricated = GpuFrameToken(number: local.number,
+      generation: local.generation)
+    check not host.isGpuFrameKnown(fabricated)
+    expect GpuHostError:
+      host.endGpuFrame(fabricated)
+    host.endGpuFrame(local)
+    other.endGpuFrame(foreign)
+    check host.isGpuFrameComplete(local)
+    check not host.isGpuFrameComplete(foreign)
+
+    require host.markGpuDeviceLost()
+    host.restoreGpuHost()
+    let restored = host.beginGpuFrame()
+    host.endGpuFrame(restored)
+    var edited = local
+    edited.generation = restored.generation
+    check not host.isGpuFrameKnown(edited)
+    check not host.isGpuFrameComplete(edited)
+    edited = restored
+    edited.number = local.number
+    check not host.isGpuFrameKnown(edited)
+    check host.isGpuFrameComplete(restored)
+    other.close()
     host.close()
 
   test "backend frame device loss changes state and generation":
@@ -1330,6 +1511,60 @@ suite "GPU host lifecycle":
     host.close()
 
 suite "GPU resource namespaces":
+  test "independent hosts keep resource and readback handles isolated":
+    let contexts = [newContext(), newContext()]
+    let hosts = [openGpuHost(contexts[0].backend, ghoOwned),
+      openGpuHost(contexts[1].backend, ghoOwned)]
+    var namespaces: array[2, GpuNamespaceId]
+    var textures, buffers: array[2, GpuResourceHandle]
+    var textureReadbacks, bufferReadbacks: array[2, GpuReadbackHandle]
+    for index, host in hosts:
+      let namespace = host.createGpuNamespace("isolated", standardBudget())
+      namespaces[index] = namespace
+      textures[index] = host.createGpuTexture(namespace,
+        textureDescriptor(1, 1, usage = {gtuBlitDestination, gtuReadback}))
+      buffers[index] = host.createGpuBuffer(namespace,
+        storageBufferDescriptor(storageFormat = gsbfFloat32,
+          storageAccess = gsaReadWrite))
+      contexts[index].readbackSeed = 10 + index * 30
+      contexts[index].readbackReady = true
+      let frame = host.beginGpuFrame()
+      textureReadbacks[index] = host.requestGpuReadback(namespace, textures[index])
+      bufferReadbacks[index] = host.requestGpuBufferReadback(namespace,
+        buffers[index], offsetBytes = 0, byteCount = 4)
+      host.endGpuFrame(frame)
+
+    check namespaces[0] != namespaces[1]
+    check textures[0].resource == textures[1].resource
+    check textureReadbacks[0].readback == textureReadbacks[1].readback
+    check bufferReadbacks[0].readback == bufferReadbacks[1].readback
+    check hosts[0].generation == hosts[1].generation
+    for index, host in hosts:
+      let other = 1 - index
+      check not host.hasGpuNamespace(namespaces[other])
+      check not host.isGpuResourceLive(textures[other])
+      expect GpuHostError:
+        discard host.gpuPresentableResourceInfo(textures[other])
+      check host.gpuReadbackState(textureReadbacks[other]) == grsInvalid
+      var textureData: GpuReadbackData
+      var bufferData: GpuBufferReadbackData
+      check not host.tryTakeGpuReadback(textureReadbacks[other], textureData)
+      check not host.tryTakeGpuBufferReadback(bufferReadbacks[other], bufferData)
+      check contexts[index].readbackPolls == 0
+      check host.pendingGpuReadbackCount(namespaces[index]) == 2
+
+      check host.tryTakeGpuReadback(textureReadbacks[index], textureData)
+      check host.tryTakeGpuBufferReadback(bufferReadbacks[index], bufferData)
+      let seed = byte(10 + index * 30)
+      check textureData.pixels == @[seed, seed + 1, seed + 2, seed + 3]
+      check bufferData.bytes == @[seed + 1, seed + 2, seed + 3, seed + 4]
+      check not host.releaseGpuResource(textures[other])
+      check not host.closeGpuNamespace(namespaces[other])
+      check host.releaseGpuResource(textures[index])
+      check host.releaseGpuResource(buffers[index])
+      check host.closeGpuNamespace(namespaces[index])
+      host.close()
+
   test "persistent resources retain typed generation-checked handles":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -1781,7 +2016,15 @@ suite "GPU raster texture synchronization":
     )
     check raster.publish()
     let frame = host.beginGpuFrame()
+    let planned = upload.pendingGpuRasterTextureSync()
+    check planned.kind == grtskPartial
+    check planned.revision == 2
+    check planned.regionCount == 1
+    check planned.uploadedBytes == 24
+    check upload.uploadedRevision == 1
+    check context.textureUpdates == 0
     let synced = upload.syncGpuRasterTexture()
+    check synced == planned
     check synced.kind == grtskPartial
     check synced.revision == 2
     check synced.regionCount == 1
@@ -1800,8 +2043,38 @@ suite "GPU raster texture synchronization":
     check upload.closeGpuRasterTexture()
     host.close()
 
-  test "skipped revisions and excessive dirty regions use one full upload":
-    block skippedRevision:
+  test "same-size source replacement forces one complete upload":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("raster-source-swap", standardBudget())
+    let first = newRasterSurface(4, 4, [255'u8, 0, 0, 255])
+    let upload = host.newGpuRasterTexture(namespace, first)
+    let replacement = newRasterSurface(4, 4, [0'u8, 0, 255, 255])
+    replacement.updateRegion(rasterRegion(1, 1, 1, 1),
+      @[0'u8, 255, 0, 255])
+    check replacement.publish()
+    expect ValueError:
+      discard upload.replaceSource(nil)
+    expect ValueError:
+      discard upload.replaceSource(newRasterSurface(5, 4))
+    check upload.source == first
+    check not upload.replaceSource(first)
+    check upload.replaceSource(replacement)
+    check upload.source == replacement
+    check upload.uploadedRevision == 0
+    let frame = host.beginGpuFrame()
+    let synced = upload.syncGpuRasterTexture()
+    check synced.kind == grtskFull
+    check synced.revision == replacement.revision
+    check synced.uploadedBytes == uint64(4 * 4 * RasterBytesPerPixel)
+    check context.textureUpdates == 1
+    check upload.syncGpuRasterTexture().kind == grtskUnchanged
+    host.endGpuFrame(frame)
+    check upload.closeGpuRasterTexture()
+    host.close()
+
+  test "raster uploads catch up through history and fall back after its limits":
+    block missedRevisions:
       let context = newContext()
       let host = openGpuHost(context.backend, ghoOwned)
       let namespace = host.createGpuNamespace("raster-skipped", standardBudget())
@@ -1817,15 +2090,28 @@ suite "GPU raster texture synchronization":
       check raster.publish()
 
       let frame = host.beginGpuFrame()
-      let synced = upload.syncGpuRasterTexture()
-      check synced.kind == grtskFull
-      check synced.regionCount == 1
-      check synced.uploadedBytes == 64
-      check context.textureUpdates == 1
+      let recent = upload.syncGpuRasterTexture()
+      check recent.kind == grtskPartial
+      check recent.regionCount == 2
+      check recent.uploadedBytes == 8
+      check context.textureUpdates == 2
+      check context.lastTextureUpdateRegion == GpuTextureUpdateRegion(
+        x: 3, y: 3, width: 1, height: 1
+      )
+      host.endGpuFrame(frame)
+      for _ in 0 .. MaxRasterDirtyRevisions:
+        raster.updateRegion(rasterRegion(0, 0, 1, 1), [9'u8, 8, 7, 255])
+        check raster.publish()
+      let refresh = host.beginGpuFrame()
+      let expired = upload.syncGpuRasterTexture()
+      check expired.kind == grtskFull
+      check expired.regionCount == 1
+      check expired.uploadedBytes == 64
+      check context.textureUpdates == 3
       check context.lastTextureUpdateRegion == GpuTextureUpdateRegion(
         width: 4, height: 4
       )
-      host.endGpuFrame(frame)
+      host.endGpuFrame(refresh)
       check upload.closeGpuRasterTexture()
       host.close()
 
@@ -1840,6 +2126,7 @@ suite "GPU raster texture synchronization":
       raster.updateRegion(
         rasterRegion(0, 0, 1, 1), @[1'u8, 2, 3, 255]
       )
+      check raster.publish()
       raster.updateRegion(
         rasterRegion(3, 3, 1, 1), @[4'u8, 5, 6, 255]
       )
@@ -3855,6 +4142,66 @@ suite "GPU command bindings":
     host.close()
 
 suite "GPU bounded submission":
+  test "clear-only pass touches one bounded view without drawing":
+    let context = newContext()
+    var config = presentationConfig()
+    config.viewIdBase = 60
+    config.viewIdCount = 1
+    let host = openGpuHost(context.backend, ghoOwned, config)
+    let namespace = host.createGpuNamespace("clear-only",
+      GpuResourceBudget(persistentBytes: 1024, workUnitsPerFrame: 1,
+        maxResources: 2))
+    let foreign = host.createGpuNamespace("foreign-clear",
+      GpuResourceBudget(persistentBytes: 1024, workUnitsPerFrame: 1,
+        maxResources: 2))
+    let target = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(width = 8, height = 8))
+    let otherTarget = host.createGpuRenderTarget(foreign,
+      renderTargetDescriptor(width = 8, height = 8))
+    var pass = graphicsPass(8, 8, target)
+    pass.clearColorEnabled = true
+    pass.clearColor = GpuClearColor(red: 0.25, alpha: 1)
+    let frame = host.beginGpuFrame()
+    var invalid = pass
+    invalid.clearColorEnabled = false
+    expect GpuHostError:
+      host.clearGpuGraphicsPass(namespace, invalid)
+    invalid = pass
+    invalid.renderTarget = otherTarget
+    expect GpuHostError:
+      host.clearGpuGraphicsPass(namespace, invalid)
+    check context.graphicsPassBegins == 0
+    check host.gpuNamespaceUsage(namespace).workUnits == 0
+
+    context.beginGraphicsPassStatus = gbsFailed
+    expect GpuHostError:
+      host.clearGpuGraphicsPass(namespace, pass)
+    check context.graphicsPassTouches == 0
+    check host.gpuNamespaceUsage(namespace).workUnits == 0
+    context.beginGraphicsPassStatus = gbsOk
+    host.clearGpuGraphicsPass(namespace, pass)
+    check context.graphicsPassTouches == 1
+    check context.drawSubmits == 0
+    check context.lastViewId == 60
+    check context.lastGraphicsPass == pass
+    check host.gpuNamespaceUsage(namespace).workUnits == 1
+    expect GpuHostError:
+      host.clearGpuGraphicsPass(namespace, pass)
+    check context.graphicsPassBegins == 2
+    host.endGpuFrame(frame)
+    context.touchGraphicsPassStatus = gbsFailed
+    let failedTouch = host.beginGpuFrame()
+    expect GpuHostError:
+      host.clearGpuGraphicsPass(namespace, pass)
+    check context.graphicsPassTouches == 2
+    check host.gpuNamespaceUsage(namespace).workUnits == 1
+    expect GpuHostError:
+      host.clearGpuGraphicsPass(namespace, pass)
+    host.endGpuFrame(failedTouch)
+    check host.releaseGpuResource(target)
+    check host.releaseGpuResource(otherTarget)
+    host.close()
+
   test "draw and compute commands map resources onto reserved view identifiers":
     let context = newContext()
     var config = presentationConfig()
@@ -4540,8 +4887,18 @@ suite "GPU texture transfer and readback":
     host.endGpuFrame(frame)
 
     let nextFrame = host.beginGpuFrame()
+    let obsolete = host.requestGpuReadback(namespace, texture)
     host.endGpuFrame(nextFrame)
+    check not host.discardReadyGpuReadback(obsolete)
+    check host.pendingGpuReadbackCount(namespace) == 3
+    check context.pendingReadbackWrites.len == 3
     context.readbackReady = true
+    check host.discardReadyGpuReadback(obsolete)
+    check host.gpuReadbackState(obsolete) == grsInvalid
+    check not host.discardReadyGpuReadback(obsolete)
+    check context.pendingReadbackWrites.len == 2
+    expect GpuHostError:
+      discard host.releaseGpuResource(texture)
     var firstData, secondData: GpuReadbackData
     check host.tryTakeGpuReadback(first, firstData)
     check host.tryTakeGpuReadback(second, secondData)
@@ -4820,6 +5177,80 @@ suite "GPU texture transfer and readback":
     check context.pendingReadbackWrites.len == 0
     host.close()
 
+  test "manually marked loss retains readback destinations through owned teardown":
+    for restore in [false, true]:
+      let context = newContext()
+      context.deferReadbackWrites = true
+      context.flushDeferredReadbacksOnClose = true
+      context.flushDeferredReadbacksOnRestore = true
+      let host = openGpuHost(context.backend, ghoOwned)
+      let namespace = host.createGpuNamespace("lost-with-live-readbacks",
+        standardBudget())
+      let texture = host.createGpuTexture(namespace,
+        textureDescriptor(1, 1, usage = {gtuBlitDestination, gtuReadback}))
+      let buffer = host.createGpuBuffer(namespace,
+        storageBufferDescriptor(storageFormat = gsbfFloat32))
+      let frame = host.beginGpuFrame()
+      let pixels = host.requestGpuReadback(namespace, texture)
+      let bytes = host.requestGpuBufferReadback(namespace, buffer, 0, 4)
+      host.endGpuFrame(frame)
+      require context.pendingReadbackWrites.len == 2
+
+      require host.markGpuDeviceLost()
+      check host.gpuReadbackState(pixels) == grsInvalid
+      check host.gpuReadbackState(bytes) == grsInvalid
+      check host.pendingGpuReadbackCount(namespace) == 0
+      check host.closeGpuNamespace(namespace)
+      check context.pendingReadbackWrites.len == 2
+      if restore:
+        context.restoreStatus = gbsFailed
+        expect GpuHostError:
+          host.restoreGpuHost()
+        check host.state == ghsDeviceLost
+        check context.pendingReadbackWrites.len == 2
+        context.restoreStatus = gbsOk
+        host.restoreGpuHost()
+        check host.state == ghsReady
+        check context.pendingReadbackWrites.len == 0
+      host.close()
+      check context.pendingReadbackWrites.len == 0
+      check context.ownedCloses == 1
+
+  test "recovery drains old writes before retrying a capped host with valid capabilities":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 3)
+    context.deferReadbackWrites = true
+    context.flushDeferredReadbacksOnRestore = true
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig(),
+      persistentByteLimit = 4)
+    defer: host.close()
+    let first = host.createGpuNamespace("first", standardBudget())
+    let second = host.createGpuNamespace("second", standardBudget())
+    let descriptor = textureDescriptor(1, 1, usage = {gtuBlitDestination, gtuReadback})
+    let staging = host.createGpuTexture(first, descriptor)
+    let frame = host.beginGpuFrame()
+    let pending = host.requestGpuReadback(first, staging)
+    host.endGpuFrame(frame)
+    require host.markGpuDeviceLost()
+    check context.pendingReadbackWrites.len == 1
+    context.maxDirectBuffers = 1
+    expect GpuHostError:
+      host.restoreGpuHost()
+    check context.pendingReadbackWrites.len == 0
+    check host.state == ghsDeviceLost
+    check not host.discardReadyGpuReadback(pending)
+    expect GpuHostError:
+      discard openGpuHost(context.backend, ghoBorrowed, presentationConfig())
+
+    context.maxDirectBuffers = 2
+    host.restoreGpuHost()
+    let replacement = host.createGpuTexture(second, descriptor)
+    expect GpuHostError:
+      discard host.createGpuTexture(first, descriptor)
+    check host.gpuNamespaceUsage(first).persistentBytes == 0
+    check host.gpuNamespaceUsage(second).persistentBytes == 4
+    check host.releaseGpuResource(replacement)
+
   test "borrowed hosts must drain readbacks before detaching":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoBorrowed)
@@ -4846,9 +5277,31 @@ suite "GPU texture transfer and readback":
     expect GpuHostError:
       host.close()
     check context.borrowedDetaches == 0
+    expect GpuHostError:
+      discard host.markGpuDeviceLost()
+    check host.isReady()
+    check host.pendingGpuReadbackCount(namespace) == 1
     context.readbackReady = true
     var data: GpuReadbackData
     check host.tryTakeGpuReadback(readback, data)
+    host.close()
+    check context.borrowedDetaches == 1
+
+  test "borrowed device owner can confirm it stopped readback writes":
+    let context = newContext()
+    context.deferReadbackWrites = true
+    let host = openGpuHost(context.backend, ghoBorrowed)
+    let namespace = host.createGpuNamespace("borrowed-readback-loss",
+      standardBudget())
+    let texture = host.createGpuTexture(namespace,
+      textureDescriptor(1, 1, usage = {gtuBlitDestination, gtuReadback}))
+    let frame = host.beginGpuFrame()
+    let readback = host.requestGpuReadback(namespace, texture)
+    host.endGpuFrame(frame)
+    require context.pendingReadbackWrites.len == 1
+    context.discardPendingReadbacks(writeBeforeDiscard = false)
+    check host.markGpuDeviceLost(readbackWritesStopped = true)
+    check host.gpuReadbackState(readback) == grsInvalid
     host.close()
     check context.borrowedDetaches == 1
 
@@ -5041,6 +5494,12 @@ suite "GPU storage buffer transfer and readback":
     check host.tryTakeGpuBufferReadback(readback, data)
     check data.offsetBytes == 0
     check data.bytes.len == 64
+    let nextFrame = host.beginGpuFrame()
+    let obsolete = host.requestGpuBufferReadback(namespace, buffer)
+    host.endGpuFrame(nextFrame)
+    check host.discardReadyGpuReadback(obsolete)
+    check not host.tryTakeGpuBufferReadback(obsolete, data)
+    check host.releaseGpuResource(buffer)
     host.close()
 
   test "buffer transfer rejects incompatible access format range and ownership":
@@ -5182,6 +5641,66 @@ suite "GPU storage buffer transfer and readback":
       host.close()
 
 suite "GPU canvas composition bridge":
+
+  test "canvas filters its sampled target before alpha-correct UI readback":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("gpu-canvas-filtered",
+      GpuResourceBudget(persistentBytes: 65536,
+        readbackBytesPerFrame: 4,
+        workUnitsPerFrame: 3, maxResources: 20))
+    var config = defaultGpuCanvasConfig(1, 1)
+    config.readbackSlots = 1
+    config.sampledTarget = true
+    let canvas = host.newGpuCanvasSurface(namespace, config)
+    let ui = initUiRoot()
+    let handle = ui.gpuCanvas(canvas)
+    discard ui.consumeInvalidation()
+    check gtuSampled in host.gpuPresentableResourceInfo(
+      canvas.renderTarget()).usage
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let material = host.newGpuChannelMatrixMaterial(namespace,
+      artifact(gpuChannelMatrixVertexSource()),
+      artifact(gpuChannelMatrixFragmentSource()))
+    let chain = host.newGpuFilterChain(namespace,
+      [channelMatrixStage(identityGpuChannelMatrix())],
+      channelMatrix = material)
+    let destination = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(1, 1,
+        usage = {gtuRenderTarget, gtuSampled, gtuBlitSource}))
+    let scratch = [host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(1, 1)), host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(1, 1)), host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(1, 1))]
+    let blocked = host.beginGpuFrame()
+    host.reserveGpuFrameWork(namespace, workUnits = 1)
+    expect GpuHostError:
+      discard handle.queueFilteredGpuFrame(chain, destination, scratch)
+    check context.drawSubmits == 0
+    check context.textureCopies == 0
+    host.endGpuFrame(blocked)
+    let frame = host.beginGpuFrame()
+    check handle.queueFilteredGpuFrame(chain, destination, scratch)
+    check context.drawSubmits == 1
+    check context.textureCopies == 1
+    check not handle.queueFilteredGpuFrame(chain, destination, scratch)
+    check context.drawSubmits == 1
+    host.endGpuFrame(frame)
+    context.readbackReady = true
+    check handle.collectGpuFrame()
+    check ui.consumeInvalidation().domains == {ddPaint}
+    check canvas.rasterSurface.pixels == @[0'u8, 85, 170, 3]
+    check canvas.closeGpuCanvasSurface()
+    material.release()
+    for handle in [destination, scratch[0], scratch[1], scratch[2]]:
+      doAssert host.releaseGpuResource(handle)
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
 
   test "UI attachment publishes only the completed GPU canvas surface":
     let context = newContext()
@@ -5558,6 +6077,8 @@ suite "GPU canvas composition bridge":
     check canvas.queuedFrameNumber == 0
     check canvas.completedFrameNumber == 0
     check canvas.renderTarget.kind == grkRenderTarget
+    check gtuSampled notin host.gpuPresentableResourceInfo(
+      canvas.renderTarget()).usage
     check canvas.rasterSurface.width == 2
     check canvas.rasterSurface.height == 1
     check context.renderTargetCreates == 1
@@ -5572,6 +6093,7 @@ suite "GPU canvas composition bridge":
 
   test "queued frames use backpressure and publish only the latest ready frame":
     let context = newContext()
+    context.deferReadbackWrites = true
     let host = openGpuHost(context.backend, ghoOwned)
     let namespace = host.createGpuNamespace(
       "gpu-canvas-frames",
@@ -5593,6 +6115,8 @@ suite "GPU canvas composition bridge":
     check canvas.queuedFrameNumber == 2
     check context.textureCopies == 2
     check context.readbackRequests == 2
+    require context.pendingReadbackWrites.len == 2
+    let latestStorage = context.pendingReadbackWrites[^1].destination
     host.endGpuFrame(frame)
 
     check not canvas.collectGpuCanvasFrame()
@@ -5606,11 +6130,83 @@ suite "GPU canvas composition bridge":
     check canvas.rasterSurface.publish()
     check canvas.rasterSurface.revision == 2
     check canvas.rasterSurface.pixels == @[1'u8, 2, 3, 4, 5, 6, 7, 8]
+    check cast[pointer](unsafeAddr canvas.rasterSurface.pixels[0]) == latestStorage
     check canvas.closeGpuCanvasSurface()
+    host.close()
+
+  test "canvas preflights copy and readback before using a GPU view":
+    for useReadbackBytes in [false, true]:
+      let context = newContext()
+      let host = openGpuHost(context.backend, ghoOwned)
+      let namespace = host.createGpuNamespace(
+        "gpu-canvas-preflight-" & $useReadbackBytes,
+        GpuResourceBudget(persistentBytes: 8,
+          readbackBytesPerFrame: 4,
+          workUnitsPerFrame: 2, maxResources: 2))
+      var config = defaultGpuCanvasConfig(1, 1)
+      config.readbackSlots = 1
+      let canvas = host.newGpuCanvasSurface(namespace, config)
+      let blocked = host.beginGpuFrame()
+      if useReadbackBytes:
+        host.reserveGpuFrameWork(namespace, readbackBytes = 1)
+      else:
+        host.reserveGpuFrameWork(namespace, workUnits = 1)
+      expect GpuHostError:
+        discard canvas.queueGpuCanvasFrame()
+      check context.textureCopies == 0
+      check context.readbackRequests == 0
+      check canvas.pendingFrameCount == 0
+      check canvas.queuedFrameNumber == 0
+      host.endGpuFrame(blocked)
+
+      let retry = host.beginGpuFrame()
+      check canvas.queueGpuCanvasFrame()
+      host.endGpuFrame(retry)
+      check context.textureCopies == 1
+      check context.readbackRequests == 1
+      context.readbackReady = true
+      check canvas.collectGpuCanvasFrame()
+      check canvas.closeGpuCanvasSurface()
+      host.close()
+
+    let context = newContext()
+    var hostConfig = presentationConfig()
+    hostConfig.viewIdCount = 1
+    let host = openGpuHost(context.backend, ghoOwned, hostConfig)
+    let namespace = host.createGpuNamespace("gpu-canvas-view-preflight",
+      GpuResourceBudget(persistentBytes: 12,
+        readbackBytesPerFrame: 4,
+        workUnitsPerFrame: 3, maxResources: 3))
+    var config = defaultGpuCanvasConfig(1, 1)
+    config.readbackSlots = 1
+    let canvas = host.newGpuCanvasSurface(namespace, config)
+    let extra = host.createGpuTexture(namespace,
+      textureDescriptor(width = 1, height = 1,
+        usage = {gtuBlitDestination, gtuReadback}))
+    let blocked = host.beginGpuFrame()
+    host.copyGpuTexture(namespace, canvas.renderTarget(), extra)
+    expect GpuHostError:
+      discard canvas.queueGpuCanvasFrame()
+    check context.textureCopies == 1
+    check context.readbackRequests == 0
+    check canvas.pendingFrameCount == 0
+    host.endGpuFrame(blocked)
+
+    let retry = host.beginGpuFrame()
+    check canvas.queueGpuCanvasFrame()
+    host.endGpuFrame(retry)
+    check context.textureCopies == 2
+    check context.readbackRequests == 1
+    context.readbackReady = true
+    check canvas.collectGpuCanvasFrame()
+    check canvas.closeGpuCanvasSurface()
+    doAssert host.releaseGpuResource(extra)
+    doAssert host.closeGpuNamespace(namespace)
     host.close()
 
   test "cancelled readbacks drain safely without replacing visible pixels":
     let context = newContext()
+    context.originBottomLeft = true
     context.deferReadbackWrites = true
     let host = openGpuHost(context.backend, ghoOwned)
     let namespace = host.createGpuNamespace(
@@ -5622,7 +6218,7 @@ suite "GPU canvas composition bridge":
         maxResources: 3
       )
     )
-    var config = defaultGpuCanvasConfig(2, 1)
+    var config = defaultGpuCanvasConfig(1, 2)
     config.readbackSlots = 2
     let canvas = host.newGpuCanvasSurface(namespace, config)
 
@@ -5641,7 +6237,7 @@ suite "GPU canvas composition bridge":
     check canvas.pendingFrameCount == 0
     check canvas.completedFrameNumber == 2
     check canvas.rasterSurface.publish()
-    check canvas.rasterSurface.pixels == @[0'u8, 1, 2, 3, 4, 5, 6, 7]
+    check canvas.rasterSurface.pixels == @[4'u8, 5, 6, 7, 0, 1, 2, 3]
 
     let secondToken = host.beginGpuFrame()
     check canvas.queueGpuCanvasFrame()
@@ -5651,7 +6247,7 @@ suite "GPU canvas composition bridge":
     check canvas.collectGpuCanvasFrame()
     check canvas.completedFrameNumber == 4
     check canvas.rasterSurface.publish()
-    check canvas.rasterSurface.pixels == @[3'u8, 4, 5, 6, 7, 8, 9, 10]
+    check canvas.rasterSurface.pixels == @[7'u8, 8, 9, 10, 3, 4, 5, 6]
 
     let thirdToken = host.beginGpuFrame()
     check canvas.queueGpuCanvasFrame()
@@ -5661,7 +6257,8 @@ suite "GPU canvas composition bridge":
     check canvas.completedFrameNumber == 5
     check canvas.pendingFrameCount == 0
     check canvas.rasterSurface.pendingUpdateCount == 0
-    check canvas.rasterSurface.pixels == @[3'u8, 4, 5, 6, 7, 8, 9, 10]
+    check canvas.rasterSurface.pixels == @[7'u8, 8, 9, 10, 3, 4, 5, 6]
+    check context.pendingReadbackWrites.len == 0
     check not canvas.cancelGpuCanvasFrame(5)
     check canvas.closeGpuCanvasSurface()
     host.close()
@@ -5732,6 +6329,11 @@ suite "GPU canvas composition bridge":
       config.label = repeat('x', maxGpuResourceLabelBytes)
       expect ValueError:
         discard host.newGpuCanvasSurface(namespace, config)
+      config = defaultGpuCanvasConfig(1, 1)
+      config.format = gtfR8
+      config.sampledTarget = true
+      expect ValueError:
+        discard host.newGpuCanvasSurface(namespace, config)
       for format in [
           gtfR16F, gtfR32F, gtfRg16F, gtfRg32F, gtfRgba16F, gtfRgba32F
       ]:
@@ -5755,12 +6357,18 @@ suite "GPU canvas composition bridge":
       check context.renderTargetCreates == 0
       host.close()
 
-    block rollback:
+    for hostLimit in [0'u64, 32'u64]:
       let context = newContext()
-      let host = openGpuHost(context.backend, ghoOwned)
+      let host = openGpuHost(context.backend, ghoOwned,
+        persistentByteLimit = hostLimit)
+      var producer: GpuNamespaceId
+      if hostLimit != 0:
+        producer = host.createGpuNamespace("gpu-canvas-competing-producer", standardBudget())
+        discard host.reserveGpuResource(producer, grkTexture, 16)
+      let canvasBudget = if hostLimit == 0: 16'u64 else: 32'u64
       let namespace = host.createGpuNamespace(
         "gpu-canvas-rollback",
-        GpuResourceBudget(persistentBytes: 16, maxResources: 4)
+        GpuResourceBudget(persistentBytes: canvasBudget, maxResources: 4)
       )
       var config = defaultGpuCanvasConfig(2, 1)
       config.readbackSlots = 3
@@ -5771,7 +6379,54 @@ suite "GPU canvas composition bridge":
       check context.resourceDestroys == 2
       check host.gpuNamespaceUsage(namespace).persistentBytes == 0
       check host.gpuNamespaceUsage(namespace).resourceCount == 0
+      if hostLimit != 0:
+        check host.gpuNamespaceUsage(producer).persistentBytes == 16
+        check host.closeGpuNamespace(producer)
+        let canvas = host.newGpuCanvasSurface(namespace, config)
+        check canvas.closeGpuCanvasSurface()
       host.close()
+
+  test "canvas close preserves the ring while its target is retained":
+    let context = newContext()
+    context.enableDirectPresentation()
+    let host = openGpuHost(context.backend, ghoOwned)
+    defer: host.close()
+    let namespace = host.createGpuNamespace("gpu-canvas-retained-target",
+      GpuResourceBudget(persistentBytes: 12, readbackBytesPerFrame: 4,
+        workUnitsPerFrame: 2, maxResources: 3))
+    var config = defaultGpuCanvasConfig(1, 1)
+    config.sampledTarget = true
+    config.readbackSlots = 2
+    let canvas = host.newGpuCanvasSurface(namespace, config)
+    let target = canvas.renderTarget()
+    let direct = host.newGpuDirectSurface(namespace,
+      defaultGpuDirectSurfaceConfig(1, 1))
+    let frame = host.beginGpuFrame()
+    require direct.queueGpuDirectSurfaceFrame(target, frame)
+    host.endGpuFrame(frame)
+    require direct.collectGpuDirectSurfaceFrame()
+    var lease = direct.acquireGpuDirectSurfaceFrame().get
+    defer:
+      discard lease.release()
+      discard direct.closeGpuDirectSurface()
+    require not canvas.closeGpuCanvasSurface()
+    check host.gpuNamespaceUsage(namespace).resourceCount == 3
+    check host.gpuNamespaceUsage(namespace).persistentBytes == 12
+    check context.resourceDestroys == 0
+
+    require lease.release()
+    require direct.closeGpuDirectSurface()
+    let readback = host.beginGpuFrame()
+    check not canvas.closeGpuCanvasSurface()
+    require canvas.queueGpuCanvasFrame()
+    host.endGpuFrame(readback)
+    context.readbackReady = true
+    check canvas.collectGpuCanvasFrame()
+    require canvas.closeGpuCanvasSurface()
+    check host.gpuNamespaceUsage(namespace).resourceCount == 0
+    check host.gpuNamespaceUsage(namespace).persistentBytes == 0
+    check context.resourceDestroys == 3
+    check host.closeGpuNamespace(namespace)
 
   test "pending frames retain resources and device loss makes the canvas stale":
     let context = newContext()
@@ -5802,6 +6457,59 @@ suite "GPU canvas composition bridge":
     host.close()
 
 suite "GPU resource namespace budgets":
+
+  test "host persistent budget is shared by mapped resources across namespaces":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned, persistentByteLimit = 128)
+    let first = host.createGpuNamespace("budget-textures", standardBudget())
+    let second = host.createGpuNamespace("budget-targets", standardBudget())
+    let texture = textureDescriptor(width = 4, height = 4)
+    let target = renderTargetDescriptor(width = 4, height = 4)
+    let firstTexture = host.createGpuTexture(first, texture)
+    discard host.createGpuRenderTarget(second, target)
+
+    expect GpuHostError:
+      discard host.createGpuTexture(first, texture)
+    expect GpuHostError:
+      discard host.createGpuRenderTarget(second, target)
+    check context.textureCreates == 1
+    check context.renderTargetCreates == 1
+    check host.gpuNamespaceUsage(first).persistentBytes == 64
+    check host.gpuNamespaceUsage(second).persistentBytes == 64
+    discard host.reserveGpuResource(second, grkSampler, 0)
+
+    check host.releaseGpuResource(firstTexture)
+    context.createTextureStatus = gbsFailed
+    expect GpuHostError:
+      discard host.createGpuTexture(first, texture)
+    check context.textureCreates == 2
+    check host.gpuNamespaceUsage(first).persistentBytes == 0
+    context.createTextureStatus = gbsOk
+    discard host.createGpuTexture(first, texture)
+    check host.closeGpuNamespace(second)
+    discard host.createGpuRenderTarget(first, target)
+    check host.gpuNamespaceUsage(first).persistentBytes == 128
+    host.close()
+
+  test "host persistent budget does not wrap and is reclaimed after device loss":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned,
+      persistentByteLimit = high(uint64))
+    let budget = GpuResourceBudget(persistentBytes: high(uint64), maxResources: 2)
+    let first = host.createGpuNamespace("budget-full", budget)
+    let second = host.createGpuNamespace("budget-replacement", budget)
+    let old = host.reserveGpuResource(first, grkBuffer, high(uint64))
+    expect GpuHostError:
+      discard host.reserveGpuResource(second, grkTexture, 1)
+    check host.gpuNamespaceUsage(second).resourceCount == 0
+
+    check host.markGpuDeviceLost()
+    host.restoreGpuHost()
+    check not host.isGpuResourceLive(old)
+    discard host.reserveGpuResource(second, grkBuffer, high(uint64))
+    expect GpuHostError:
+      discard host.reserveGpuResource(first, grkTexture, 1)
+    host.close()
 
   test "persistent byte and resource count budgets reject overflow":
     let context = newContext()
@@ -6179,6 +6887,61 @@ suite "GPU direct surface lifecycle":
     check host.releaseGpuResource(visible)
     host.close()
 
+  test "late direct queueing rejects a failed frame after later accepted frames":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("direct-late-queue",
+      GpuResourceBudget(persistentBytes: 32, maxResources: 2))
+    var config = defaultGpuDisplaySurfaceConfig(2, 2)
+    config.bufferCount = 2
+    config.fallback = gdsfRequireDirect
+    let display = host.newGpuDisplaySurface(namespace, config)
+    let surface = display.directSurface()
+    let first = host.createGpuRenderTarget(namespace, renderTargetDescriptor(2, 2))
+    let next = host.createGpuRenderTarget(namespace, renderTargetDescriptor(2, 2))
+    let ui = initUiRoot()
+    let view = ui.gpuDisplaySurface(display)
+    discard ui.consumeInvalidation()
+
+    let initial = host.beginGpuFrame()
+    host.endGpuFrame(initial)
+    require view.queueGpuFrame(first, initial)
+    require view.collectGpuFrame()
+    discard ui.consumeInvalidation()
+
+    let rejected = host.beginGpuFrame()
+    context.endStatus = gbsFailed
+    expect GpuHostError:
+      host.endGpuFrame(rejected)
+    check not host.isGpuFrameComplete(rejected)
+    context.endStatus = gbsOk
+    let retry = host.beginGpuFrame()
+    host.endGpuFrame(retry)
+    for index in 0 ..< 8:
+      discard index
+      let later = host.beginGpuFrame()
+      host.endGpuFrame(later)
+    check host.isGpuFrameKnown(rejected)
+    check not host.isGpuFrameComplete(rejected)
+    expect GpuHostError:
+      discard view.queueGpuFrame(next, rejected)
+    check not host.isGpuResourcePresentationRetained(next)
+    check not view.collectGpuFrame()
+    check surface.presentedRevision == 1
+    check not ui.hasPendingInvalidation
+
+    check host.isGpuFrameComplete(retry)
+    check view.queueGpuFrame(next, retry)
+    check view.collectGpuFrame()
+    check surface.presentedRevision == 2
+    check ui.consumeInvalidation().domains == {ddPaint}
+    check display.closeGpuDisplaySurface()
+    check host.releaseGpuResource(first)
+    check host.releaseGpuResource(next)
+    check host.closeGpuNamespace(namespace)
+    host.close()
+
   test "invalid resources and completion tokens fail atomically":
     let context = newContext()
     context.enableDirectPresentation(formats = {gtfRgba8}, maxBuffers = 2)
@@ -6297,8 +7060,13 @@ suite "GPU direct surface lifecycle":
       host.copyGpuTexture(namespace, source, destination)
     host.endGpuFrame(token)
     check surface.collectGpuDirectSurfaceFrame()
+    let commands = [drawGpuDirectSurface(NodeId(1), surface, rect(2, 2, 4, 4))]
+    var damage = initRetainedDamageTracker(32, 16, tileSize = 8)
+    discard damage.plan(commands)
+    check damage.plan(commands).dirtyTiles == 0
     check host.markGpuDeviceLost()
     check surface.isStale
+    check damage.plan(commands).regions == @[rect(0, 0, 8, 8)]
     check not surface.acquireGpuDirectSurfaceFrame().isSome
     check surface.closeGpuDirectSurface()
     check not host.isGpuResourceLive(source)
@@ -6306,6 +7074,103 @@ suite "GPU direct surface lifecycle":
     host.close()
 
 suite "GPU display surface negotiation and UI":
+
+  test "filtered GPU images use negotiated display paths without premature work":
+    for (fallback, renderTargets) in [(gdsfRequireDirect, true),
+        (gdsfRequireReadback, true), (gdsfRequireHybrid, true),
+        (gdsfRequireDirect, false), (gdsfRequireHybrid, false)]:
+      let context = newContext()
+      context.enableDirectPresentation(maxBuffers = 2, renderTargets = renderTargets)
+      let host = openGpuHost(context.backend, ghoOwned)
+      let namespace = host.createGpuNamespace("filtered-display-" & $fallback,
+        GpuResourceBudget(persistentBytes: 65536,
+          readbackBytesPerFrame: 8,
+          workUnitsPerFrame: 3, maxResources: 24))
+      var config = defaultGpuDisplaySurfaceConfig(1, 1)
+      config.bufferCount = 2
+      config.fallback = fallback
+      config.alphaMode = gcamPremultiplied
+      let display = host.newGpuDisplaySurface(namespace, config)
+      let ui = initUiRoot()
+      let handle = ui.gpuDisplaySurface(display)
+      discard ui.consumeInvalidation()
+      proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+        GpuShaderArtifact(
+          descriptor: GpuShaderDescriptor(stage: source.stage),
+          bindingLayout: source.gpuShaderBindingLayout(),
+          bytecode: @[1'u8],
+          sourceHash: source.gpuShaderSourceHash())
+      let material = host.newGpuChannelMatrixMaterial(namespace,
+        artifact(gpuChannelMatrixVertexSource()),
+        artifact(gpuChannelMatrixFragmentSource()))
+      let chain = host.newGpuFilterChain(namespace,
+        [channelMatrixStage(identityGpuChannelMatrix())],
+        channelMatrix = material)
+      let source = host.createGpuTexture(namespace,
+        textureDescriptor(width = 1, height = 1, usage = {gtuSampled}))
+      let destination = host.createGpuRenderTarget(namespace,
+        renderTargetDescriptor(1, 1,
+          usage = {gtuRenderTarget, gtuSampled, gtuBlitSource}))
+      let scratch = [host.createGpuRenderTarget(namespace,
+        renderTargetDescriptor(1, 1)), host.createGpuRenderTarget(namespace,
+        renderTargetDescriptor(1, 1)), host.createGpuRenderTarget(namespace,
+        renderTargetDescriptor(1, 1))]
+      if not renderTargets:
+        let frame = host.beginGpuFrame()
+        expect GpuHostError:
+          discard handle.queueFilteredGpuFrame(chain, source, destination,
+            scratch, frame)
+        check context.drawSubmits == 0
+        check context.textureCopies == 0
+        check host.gpuNamespaceUsage(namespace).workUnits == 0
+        host.endGpuFrame(frame)
+        check display.closeGpuDisplaySurface()
+        material.release()
+        check host.closeGpuNamespace(namespace)
+        host.close()
+        continue
+      if fallback != gdsfRequireDirect:
+        let blocked = host.beginGpuFrame()
+        host.reserveGpuFrameWork(namespace, workUnits = 1)
+        expect GpuHostError:
+          discard handle.queueFilteredGpuFrame(chain, source, destination,
+            scratch, blocked)
+        check context.drawSubmits == 0
+        check context.textureCopies == 0
+        host.endGpuFrame(blocked)
+      var largerConfig = config
+      largerConfig.width = 2
+      let largerDisplay = host.newGpuDisplaySurface(namespace, largerConfig)
+      let frame = host.beginGpuFrame()
+      expect GpuHostError:
+        discard largerDisplay.queueFilteredGpuDisplayFrame(chain, source,
+          destination, scratch, frame)
+      check context.drawSubmits == 0
+      check context.textureCopies == 0
+      check host.pendingGpuReadbackCount(namespace) == 0
+      check host.gpuNamespaceUsage(namespace).workUnits == 0
+      check host.gpuNamespaceUsage(namespace).readbackBytes == 0
+      check not host.isGpuResourcePresentationRetained(destination)
+      check handle.queueFilteredGpuFrame(chain, source, destination,
+        scratch, frame)
+      check context.drawSubmits == 1
+      check context.textureCopies ==
+        (if fallback == gdsfRequireDirect: 0 else: 1)
+      host.endGpuFrame(frame)
+      context.readbackReady = true
+      check handle.collectGpuFrame()
+      check ui.consumeInvalidation().domains == {ddPaint}
+      if fallback != gdsfRequireDirect:
+        check display.readbackSurface().rasterSurface().pixels ==
+          @[0'u8, 85, 170, 3]
+      check largerDisplay.closeGpuDisplaySurface()
+      check display.closeGpuDisplaySurface()
+      material.release()
+      for resource in [source, destination, scratch[0], scratch[1],
+          scratch[2]]:
+        doAssert host.releaseGpuResource(resource)
+      doAssert host.closeGpuNamespace(namespace)
+      host.close()
 
   test "direct surfaces participate in normal layout paint and component semantics":
     let context = newContext()
@@ -6609,6 +7474,337 @@ suite "GPU display surface negotiation and UI":
     expect GpuHostError:
       discard directOnlyHost.newGpuDisplaySurface(directOnlyNamespace, config)
     directOnlyHost.close()
+
+  test "hybrid display keeps direct frames and a raster fallback for SDL layers":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace(
+      "display-hybrid",
+      GpuResourceBudget(
+        persistentBytes: 64,
+        readbackBytesPerFrame: 8,
+        workUnitsPerFrame: 2,
+        maxResources: 4
+      )
+    )
+    var config = defaultGpuDisplaySurfaceConfig(2, 1)
+    config.bufferCount = 2
+    config.fallback = gdsfRequireHybrid
+    let display = host.newGpuDisplaySurface(namespace, config)
+    check display.path == gdspHybrid
+    check display.directSurface() != nil
+    check display.readbackSurface() != nil
+    let source = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(2, 1,
+        usage = {gtuRenderTarget, gtuSampled, gtuBlitSource},
+        label = "hybrid-source"))
+    let ui = initUiRoot()
+    let handle = ui.gpuDisplaySurface(display)
+    discard ui.consumeInvalidation()
+    let token = host.beginGpuFrame()
+    check handle.queueGpuFrame(source, token)
+    host.endGpuFrame(token)
+    check handle.collectGpuFrame()
+    check display.directSurface().presentedRevision == 1
+    context.readbackReady = true
+    check handle.collectGpuFrame()
+    check display.readbackSurface().rasterSurface().revision == 2
+    check ddPaint in ui.consumeInvalidation().domains
+
+    var diagnostics: Diagnostics
+    let styles = resolveTreeStyles(
+      ui.tree, ui.styleSheets(), defaultProperties(), diagnostics)
+    let layout = computeLayout(ui.tree, styles, size(10, 10))
+    ui.syncRenderSurfaces(styles, layout)
+    let commands = ui.buildPaintCommands(styles, layout)
+    let gpuCommands = commands.filterIt(it.kind == pcDrawGpuDirectSurface)
+    check gpuCommands.len == 1
+    check gpuCommands[0].gpuFallbackSurface ==
+      display.readbackSurface().rasterSurface()
+    let offscreen = GpuDirectCompositeContext(
+      targetKind: gdctOffscreen, targetBounds: rect(0, 0, 2, 1),
+      pixelScale: 1)
+    let windowOnly = newGpuDirectCompositor(
+      gpuDirectCompositeCapabilities({gdctWindow}),
+      proc(request: GpuDirectCompositeRequest): GpuDirectCompositeStatus =
+        discard request
+        gdcsPresented)
+    check gpuCommands[0].compositeGpuDirectSurface(offscreen, windowOnly) ==
+      gdcsUnsupported
+    display.readbackSurface().rasterSurface().replacePixels(
+      @[255'u8, 0, 0, 255, 0, 255, 0, 255])
+    discard display.readbackSurface().rasterSurface().publish()
+    let image = render(gpuCommands, 2, 1, rgb(0, 0, 0))
+    check image.pixels[0 .. 5] == @[255'u8, 0, 0, 0, 255, 0]
+
+    let closingFrame = host.beginGpuFrame()
+    check not display.closeGpuDisplaySurface()
+    check not display.directSurface().isClosed
+    check not display.readbackSurface().isClosed
+    check host.isGpuResourcePresentationRetained(source)
+    host.endGpuFrame(closingFrame)
+
+    let canvasTarget = display.readbackSurface().renderTarget()
+    host.retainGpuResourceForPresentation(canvasTarget)
+    check not display.closeGpuDisplaySurface()
+    check not display.directSurface().isClosed
+    check not display.readbackSurface().isClosed
+    check host.isGpuResourcePresentationRetained(source)
+    check host.gpuNamespaceUsage(namespace).resourceCount == 4
+    check host.releaseGpuResourceFromPresentation(canvasTarget)
+
+    check display.closeGpuDisplaySurface()
+    check host.releaseGpuResource(source)
+    host.close()
+
+    let noReadback = newContext()
+    noReadback.enableDirectPresentation(maxBuffers = 2)
+    noReadback.readbackSupported = false
+    let directOnlyHost = openGpuHost(noReadback.backend, ghoOwned)
+    let directOnlyNamespace = directOnlyHost.createGpuNamespace(
+      "hybrid-no-readback", GpuResourceBudget(persistentBytes: 64,
+        maxResources: 4))
+    expect GpuHostError:
+      discard directOnlyHost.newGpuDisplaySurface(directOnlyNamespace, config)
+    directOnlyHost.close()
+
+  test "hybrid readback backpressure permits retry in the same frame":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("hybrid-readback-backpressure",
+      GpuResourceBudget(persistentBytes: 20, readbackBytesPerFrame: 8,
+        workUnitsPerFrame: 4, maxResources: 5))
+    var config = defaultGpuDisplaySurfaceConfig(1, 1)
+    config.bufferCount = 2
+    config.fallback = gdsfRequireHybrid
+    let display = host.newGpuDisplaySurface(namespace, config)
+    let direct = display.directSurface()
+    let canvas = display.readbackSurface()
+    let descriptor = textureDescriptor(1, 1, usage = {gtuSampled, gtuBlitSource})
+    let first = host.createGpuTexture(namespace, descriptor)
+    let second = host.createGpuTexture(namespace, descriptor)
+    let fill = host.beginGpuFrame()
+    check display.queueGpuDisplayFrame(first, fill)
+    check display.queueGpuDisplayFrame(second, fill)
+    host.endGpuFrame(fill)
+    require direct.collectGpuDirectSurfaceFrame()
+    check direct.retainedFrameCount == 1
+    check direct.presentedRevision == 2
+    check canvas.pendingFrameCount == 2
+
+    let retry = host.beginGpuFrame()
+    try:
+      check not display.queueGpuDisplayFrame(first, retry)
+      check not host.isGpuResourcePresentationRetained(first)
+      check direct.retainedFrameCount == 1
+      check direct.pendingFrameCount == 0
+      check canvas.pendingFrameCount == 2
+      check host.gpuNamespaceUsage(namespace).workUnits == 0
+      context.readbackReady = true
+      check display.collectGpuDisplayFrame()
+      check display.queueGpuDisplayFrame(first, retry)
+    finally:
+      host.endGpuFrame(retry)
+    check display.collectGpuDisplayFrame()
+    check direct.presentedRevision == 3
+    check canvas.completedFrameNumber == 3
+    check display.closeGpuDisplaySurface()
+    check host.releaseGpuResource(first)
+    check host.releaseGpuResource(second)
+    check host.closeGpuNamespace(namespace)
+    host.close()
+
+  test "hybrid validates readback budget and source before retaining a frame":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    let host = openGpuHost(context.backend, ghoOwned, GpuHostConfig(viewIdCount: 1))
+    let namespace = host.createGpuNamespace("hybrid-readback-preflight",
+      GpuResourceBudget(persistentBytes: 64, readbackBytesPerFrame: 8,
+        workUnitsPerFrame: 4, maxResources: 5))
+    var config = defaultGpuDisplaySurfaceConfig(2, 1)
+    config.bufferCount = 2
+    config.fallback = gdsfRequireHybrid
+    let display = host.newGpuDisplaySurface(namespace, config)
+    let canvas = display.readbackSurface()
+    let direct = display.directSurface()
+    let source = host.createGpuTexture(namespace,
+      textureDescriptor(2, 1, usage = {gtuSampled, gtuBlitSource}))
+    let noBlitSource = host.createGpuTexture(namespace,
+      textureDescriptor(2, 1, usage = {gtuSampled}))
+
+    for (bytes, work) in [(1'u64, 0'u32), (0'u64, 3'u32)]:
+      let frame = host.beginGpuFrame()
+      host.reserveGpuFrameWork(namespace, readbackBytes = bytes, workUnits = work)
+      expect GpuHostError:
+        discard display.queueGpuDisplayFrame(source, frame)
+      check not host.isGpuResourcePresentationRetained(source)
+      check direct.retainedFrameCount == 0
+      let usage = host.gpuNamespaceUsage(namespace)
+      check usage.readbackBytes == bytes
+      check usage.workUnits == work
+      host.endGpuFrame(frame)
+      check not display.collectGpuDisplayFrame()
+
+    let fullViews = host.beginGpuFrame()
+    host.clearGpuGraphicsPass(namespace, GpuGraphicsPassDescriptor(
+      viewport: GpuViewport(width: 2, height: 1),
+      renderTarget: canvas.renderTarget(), clearColorEnabled: true))
+    expect GpuHostError:
+      discard display.queueGpuDisplayFrame(source, fullViews)
+    check direct.retainedFrameCount == 0
+    check host.gpuNamespaceUsage(namespace).workUnits == 1
+    host.endGpuFrame(fullViews)
+    check not display.collectGpuDisplayFrame()
+
+    let retry = host.beginGpuFrame()
+    expect GpuHostError:
+      discard display.queueGpuDisplayFrame(noBlitSource, retry)
+    check not host.isGpuResourcePresentationRetained(noBlitSource)
+    check direct.retainedFrameCount == 0
+    check canvas.queuedFrameNumber == 0
+    check context.textureCopies == 0
+    check context.readbackRequests == 0
+    check display.queueGpuDisplayFrame(source, retry)
+    host.endGpuFrame(retry)
+    context.readbackReady = true
+    check display.collectGpuDisplayFrame()
+    check direct.presentedRevision == 1
+    check canvas.completedFrameNumber == 1
+    check display.closeGpuDisplaySurface()
+    check host.closeGpuNamespace(namespace)
+    host.close()
+
+  test "hybrid backend readback failure cancels the retained direct frame":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace(
+      "hybrid-rejection",
+      GpuResourceBudget(persistentBytes: 64,
+        readbackBytesPerFrame: 8, workUnitsPerFrame: 2,
+        maxResources: 4))
+    var config = defaultGpuDisplaySurfaceConfig(2, 1)
+    config.bufferCount = 2
+    config.fallback = gdsfRequireHybrid
+    let display = host.newGpuDisplaySurface(namespace, config)
+    let source = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(2, 1,
+        usage = {gtuRenderTarget, gtuSampled, gtuBlitSource}))
+    context.requestReadbackStatus = gbsFailed
+    let token = host.beginGpuFrame()
+    expect GpuHostError:
+      discard display.queueGpuDisplayFrame(source, token)
+    check display.directSurface().pendingFrameCount() == 1
+    check host.isGpuResourcePresentationRetained(source)
+    check context.textureCopies == 1
+    check context.readbackRequests == 1
+    check host.gpuNamespaceUsage(namespace).workUnits == 1
+    host.endGpuFrame(token)
+    check not display.collectGpuDisplayFrame()
+    check display.directSurface().pendingFrameCount() == 0
+    check display.readbackSurface().pendingFrameCount() == 0
+    check not host.isGpuResourcePresentationRetained(source)
+    context.requestReadbackStatus = gbsOk
+    let retry = host.beginGpuFrame()
+    check display.queueGpuDisplayFrame(source, retry)
+    host.endGpuFrame(retry)
+    context.readbackReady = true
+    check display.collectGpuDisplayFrame()
+    check display.closeGpuDisplaySurface()
+    check host.releaseGpuResource(source)
+    host.close()
+
+  test "hybrid collection retries a readback poll failure without losing pixels":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    context.deferReadbackWrites = true
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("hybrid-poll-retry",
+      GpuResourceBudget(persistentBytes: 40, readbackBytesPerFrame: 16,
+        workUnitsPerFrame: 4, maxResources: 5))
+    var config = defaultGpuDisplaySurfaceConfig(2, 1)
+    config.bufferCount = 2
+    config.fallback = gdsfRequireHybrid
+    let display = host.newGpuDisplaySurface(namespace, config)
+    let canvas = display.readbackSurface()
+    let direct = display.directSurface()
+    let descriptor = textureDescriptor(2, 1, usage = {gtuSampled, gtuBlitSource})
+    let first = host.createGpuTexture(namespace, descriptor)
+    let second = host.createGpuTexture(namespace, descriptor)
+    let ui = initUiRoot()
+    let handle = ui.gpuDisplaySurface(display)
+    discard ui.consumeInvalidation()
+    let frame = host.beginGpuFrame()
+    require handle.queueGpuFrame(first, frame)
+    require handle.queueGpuFrame(second, frame)
+    host.endGpuFrame(frame)
+    require canvas.cancelGpuCanvasFrame(2)
+
+    context.readbackReady = true
+    context.failReadbackPoll = 2
+    expect GpuHostError:
+      discard handle.collectGpuFrame()
+    check context.readbackPolls == 2
+    check host.pendingGpuReadbackCount(namespace) == 2
+    check canvas.pendingFrameCount == 2
+    check canvas.completedFrameNumber == 0
+    check direct.presentedRevision == 0
+    check ui.consumeInvalidation().domains == {}
+
+    check handle.collectGpuFrame()
+    check context.readbackPolls == 3
+    check host.pendingGpuReadbackCount(namespace) == 0
+    check canvas.completedFrameNumber == 2
+    check canvas.rasterSurface.pixels == @[0'u8, 1, 2, 3, 4, 5, 6, 7]
+    check direct.presentedRevision == 2
+    check ui.consumeInvalidation().domains == {ddPaint}
+    check not handle.collectGpuFrame()
+    check display.closeGpuDisplaySurface()
+    check host.closeGpuNamespace(namespace)
+    host.close()
+
+  test "hybrid close discards pending work from a lost generation":
+    for restoreFirst in [false, true]:
+      let context = newContext()
+      context.enableDirectPresentation(maxBuffers = 2)
+      let host = openGpuHost(context.backend, ghoOwned)
+      defer: host.close()
+      let namespace = host.createGpuNamespace("hybrid-device-loss",
+        GpuResourceBudget(persistentBytes: 32, readbackBytesPerFrame: 8,
+          workUnitsPerFrame: 2, maxResources: 4))
+      var config = defaultGpuDisplaySurfaceConfig(2, 1)
+      config.bufferCount = 2
+      config.fallback = gdsfRequireHybrid
+      let display = host.newGpuDisplaySurface(namespace, config)
+      let direct = display.directSurface()
+      let canvas = display.readbackSurface()
+      let source = host.createGpuRenderTarget(namespace, renderTargetDescriptor(2, 1,
+        usage = {gtuRenderTarget, gtuSampled, gtuBlitSource}))
+      let frame = host.beginGpuFrame()
+      require display.queueGpuDisplayFrame(source, frame)
+      host.endGpuFrame(frame)
+      check canvas.pendingFrameCount == 1
+      check not display.closeGpuDisplaySurface()
+
+      require host.markGpuDeviceLost()
+      var replacement: GpuDisplaySurface
+      if restoreFirst:
+        host.restoreGpuHost()
+        replacement = host.newGpuDisplaySurface(namespace, config)
+      let usage = host.gpuNamespaceUsage(namespace)
+      check host.pendingGpuReadbackCount(namespace) == 0
+      check not host.isGpuResourceLive(source)
+      check display.closeGpuDisplaySurface()
+      check direct.isClosed and canvas.isClosed
+      check direct.retainedFrameCount == 0 and canvas.pendingFrameCount == 0
+      check host.gpuNamespaceUsage(namespace).resourceCount == usage.resourceCount
+      check host.gpuNamespaceUsage(namespace).persistentBytes == usage.persistentBytes
+      if restoreFirst:
+        check host.isGpuResourceLive(replacement.readbackSurface().renderTarget())
+        check replacement.closeGpuDisplaySurface()
+      check host.closeGpuNamespace(namespace)
 
   test "required direct mode and unsupported fallback formats fail closed":
     let context = newContext()
@@ -7368,6 +8564,1853 @@ suite "GPU display surface quality matrix":
       discard ui.gpuDisplaySurface(display)
     host.close()
 
+suite "GPU color matrix postprocess":
+  test "matrix records and alpha mode submit through one bounded graphics pass":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("color-matrix",
+      GpuResourceBudget(persistentBytes: 65536,
+        workUnitsPerFrame: 2, maxResources: 12))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let vertex = artifact(gpuColorMatrixVertexSource())
+    let fragment = artifact(gpuColorMatrixFragmentSource())
+    var wrong = fragment
+    inc wrong.sourceHash
+    expect ValueError:
+      discard host.newGpuColorMatrixMaterial(namespace, vertex, wrong)
+    check context.shaderCreates == 0
+    let material = host.newGpuColorMatrixMaterial(namespace, vertex, fragment)
+    let source = host.createGpuTexture(namespace,
+      textureDescriptor(width = 2, height = 1, usage = {gtuSampled}))
+    let target = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(2, 1))
+    let swapRedBlue = colorMatrixFilter([
+      0'f32, 0, 1, 0,
+      0'f32, 1, 0, 0,
+      1'f32, 0, 0, 0
+    ])
+    expect GpuHostError:
+      discard material.submit(source, target, swapRedBlue)
+    let frame = host.beginGpuFrame()
+    check material.submit(source, target, swapRedBlue, gcamPremultiplied)
+    check context.drawSubmits == 1
+    check context.lastGraphicsPass.renderTarget == target
+    check context.lastBindings.uniforms.len == 3
+    check context.lastBindings.uniforms[0].values == @[
+      0'f32, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 0]
+    check context.lastBindings.uniforms[1].values == @[
+      float32(ord(gcamPremultiplied)), 1, 0, 0]
+    check context.lastBindings.textures.len == 1
+    check context.lastBindings.textures[0].stage == 0
+    expect ValueError:
+      discard material.submit(source, source, swapRedBlue)
+    expect ValueError:
+      discard material.submit(source, target, swapRedBlue,
+        opacity = Inf.float32)
+    check context.drawSubmits == 1
+    host.endGpuFrame(frame)
+    let faded = host.beginGpuFrame()
+    check material.submit(source, target, nil,
+      gcamStraight, opacity = 0.5)
+    check context.lastBindings.uniforms[1].values == @[
+      float32(ord(gcamStraight)), 0.5, 0, 0]
+    host.endGpuFrame(faded)
+    material.release()
+    doAssert host.releaseGpuResource(source)
+    doAssert host.releaseGpuResource(target)
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
+
+suite "GPU channel matrix postprocess":
+  test "RGBA rows and offsets transform sampled channels in direct and chained passes":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("channel-matrix",
+      GpuResourceBudget(persistentBytes: 65536,
+        workUnitsPerFrame: 3, maxResources: 20))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let vertex = artifact(gpuChannelMatrixVertexSource())
+    let fragment = artifact(gpuChannelMatrixFragmentSource())
+    var wrong = fragment
+    inc wrong.sourceHash
+    expect ValueError:
+      discard host.newGpuChannelMatrixMaterial(namespace, vertex, wrong)
+    check context.shaderCreates == 0
+    var invalid: array[20, float32]
+    invalid[0] = NaN.float32
+    expect ValueError:
+      discard gpuChannelMatrix(invalid)
+    invalid[0] = MaxGpuChannelMatrixCoefficient + 1'f32
+    expect ValueError:
+      discard gpuChannelMatrix(invalid)
+    let matrix = gpuChannelMatrix([
+      1'f32, 0, 0, 0.25'f32, 0.1'f32,
+      0'f32, 1, 0, 0, 0,
+      0'f32, 0, 1, 0, 0,
+      0.5'f32, 0, 0, 0.5'f32, 0
+    ])
+    let material = host.newGpuChannelMatrixMaterial(namespace,
+      vertex, fragment)
+    let source = host.createGpuTexture(namespace,
+      textureDescriptor(width = 2, height = 2, usage = {gtuSampled}))
+    let destination = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(2, 2))
+    let wrongSize = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(3, 2))
+    let scratch = [host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(2, 2)), host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(2, 2)), host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(2, 2))]
+    expect ValueError:
+      discard host.newGpuFilterChain(namespace,
+        [channelMatrixStage(matrix)])
+    let chain = host.newGpuFilterChain(namespace,
+      [channelMatrixStage(matrix)], channelMatrix = material)
+    expect ValueError:
+      discard material.submit(source, source, matrix)
+    expect ValueError:
+      discard material.submit(source, wrongSize, matrix)
+    expect GpuHostError:
+      discard material.submit(source, destination, matrix)
+    let frame = host.beginGpuFrame()
+    check material.submit(source, destination, matrix,
+      gcamPremultiplied)
+    check context.lastBindings.uniforms[0].values == @[
+      1'f32, 0, 0, 0.25'f32,
+      0'f32, 1, 0, 0,
+      0'f32, 0, 1, 0,
+      0.5'f32, 0, 0, 0.5'f32]
+    check context.lastBindings.uniforms[1].values == @[
+      0.1'f32, 0, 0, 0]
+    check context.lastBindings.uniforms[2].values[0] ==
+      float32(ord(gcamPremultiplied))
+    check chain.submit(source, destination, scratch)
+    check context.lastBindings.uniforms[2].values[0] ==
+      float32(ord(gcamStraight))
+    check context.drawSubmits == 2
+    host.endGpuFrame(frame)
+    material.release()
+    for handle in [source, destination, wrongSize,
+        scratch[0], scratch[1], scratch[2]]:
+      doAssert host.releaseGpuResource(handle)
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
+
+suite "GPU alpha mask postprocess":
+  test "mask alpha multiplies coverage with ordered source and mask bindings":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("alpha-mask",
+      GpuResourceBudget(persistentBytes: 65536,
+        workUnitsPerFrame: 5, maxResources: 21))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let vertex = artifact(gpuAlphaMaskVertexSource())
+    let fragment = artifact(gpuAlphaMaskFragmentSource())
+    var wrong = fragment
+    inc wrong.sourceHash
+    expect ValueError:
+      discard host.newGpuAlphaMaskMaterial(namespace, vertex, wrong)
+    expect ValueError:
+      discard host.newGpuAlphaMaskMaterial(namespace, vertex, fragment,
+        maskFilter = gsfAnisotropic)
+    check context.shaderCreates == 0
+    let material = host.newGpuAlphaMaskMaterial(namespace, vertex, fragment)
+    let source = host.createGpuTexture(namespace,
+      textureDescriptor(width = 2, height = 2, usage = {gtuSampled}))
+    let mask = host.createGpuTexture(namespace,
+      textureDescriptor(width = 2, height = 2, usage = {gtuSampled}))
+    let wrongSize = host.createGpuTexture(namespace,
+      textureDescriptor(width = 3, height = 2, usage = {gtuSampled}))
+    let output = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(2, 2))
+    expect GpuHostError:
+      discard material.submit(source, mask, output)
+    let frame = host.beginGpuFrame()
+    expect ValueError:
+      discard material.submit(source, mask, source)
+    expect ValueError:
+      discard material.submit(source, wrongSize, output)
+    let placement = gpuAlphaMaskPlacement(-1, 0, 3, 2)
+    check not GpuAlphaMaskPlacement().isMaskPlaced
+    check placement.isMaskPlaced
+    expect ValueError:
+      discard gpuAlphaMaskPlacement(0, 0, 0, 2)
+    expect ValueError:
+      discard gpuAlphaMaskPlacement(0, 0, 2, 0)
+    let crop = gpuAlphaMaskCrop(0, 0, 2, 2)
+    expect ValueError:
+      discard gpuAlphaMaskCrop(0, 0, 0, 2)
+    expect ValueError:
+      discard material.submit(source, mask, output,
+        maskCrop = gpuAlphaMaskCrop(1, 1, 2, 2))
+    for invalid in [NaN.float32, Inf.float32, NegInf.float32,
+        -0.1'f32, 1.1'f32]:
+      expect ValueError:
+        discard material.submit(source, mask, output,
+          maskStrength = invalid)
+      expect ValueError:
+        discard alphaMaskStage(mask, maskStrength = invalid)
+    check context.drawSubmits == 0
+    check material.submit(source, mask, output)
+    check context.drawSubmits == 1
+    check context.lastGraphicsPass.renderTarget == output
+    check context.lastBindings.uniforms[0].values == @[
+      float32(ord(gcamStraight)), 0, 1, 0]
+    check context.lastBindings.uniforms[3].values == @[
+      0'f32, 0'f32, 1'f32, 1'f32]
+    check context.lastBindings.textures.len == 2
+    check context.lastBindings.textures[0].stage == 0
+    check context.lastBindings.textures[0].texture.backendResourceIdValue() != 0
+    check context.lastBindings.textures[1].texture.backendResourceIdValue() != 0
+    check context.lastBindings.textures[0].texture.backendResourceIdValue() !=
+      context.lastBindings.textures[1].texture.backendResourceIdValue()
+    check context.lastBindings.textures[1].stage == 1
+    check material.submit(source, source, output,
+      maskMode = gmmLuminance)
+    check context.drawSubmits == 2
+    check context.lastBindings.uniforms[0].values == @[
+      float32(ord(gcamStraight)), 0, 1, 1]
+    check material.submit(source, mask, output, invertMask = true,
+      maskStrength = 0.5'f32, maskMode = gmmLuminance,
+      maskAlphaMode = gcamPremultiplied)
+    check context.lastBindings.uniforms[0].values == @[
+      float32(ord(gcamStraight)), 1, 0.5'f32, 2]
+    check material.submit(source, mask, output, maskStrength = 0'f32,
+      maskMode = gmmLuminance, maskAlphaMode = gcamOpaque)
+    check context.lastBindings.uniforms[0].values == @[
+      float32(ord(gcamStraight)), 0, 0, 3]
+    check material.submit(source, wrongSize, output,
+      maskPlacement = placement, maskCrop = crop)
+    check context.lastBindings.uniforms[3].values == @[
+      -0.5'f32, 0'f32, 1.5'f32, 1'f32]
+    check context.lastBindings.uniforms[2].values == @[
+      0'f32, 0'f32, 2'f32 / 3'f32, 1'f32]
+    check context.lastBindings.uniforms[4].values == @[
+      1'f32 / 6'f32, 0.25'f32, 0.5'f32, 0.75'f32]
+    check context.drawSubmits == 5
+    host.endGpuFrame(frame)
+    material.release()
+    let linear = host.newGpuAlphaMaskMaterial(namespace, vertex, fragment,
+      maskFilter = gsfLinear)
+    check context.lastSampler.minFilter == gsfLinear
+    check context.lastSampler.magFilter == gsfLinear
+    linear.release()
+    for handle in [source, mask, wrongSize, output]:
+      doAssert host.releaseGpuResource(handle)
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
+
+suite "GPU source-over composition":
+  test "two inputs use separate alpha modes and reject target feedback":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("composite",
+      GpuResourceBudget(persistentBytes: 65536,
+        workUnitsPerFrame: 26, maxResources: 25))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let vertex = artifact(gpuCompositeVertexSource())
+    let fragment = artifact(gpuCompositeFragmentSource())
+    var wrong = fragment
+    inc wrong.sourceHash
+    expect ValueError:
+      discard host.newGpuCompositeMaterial(namespace, vertex, wrong)
+    expect ValueError:
+      discard host.newGpuCompositeMaterial(namespace, vertex, fragment,
+        foregroundFilter = gsfAnisotropic)
+    check context.shaderCreates == 0
+    let material = host.newGpuCompositeMaterial(namespace, vertex, fragment)
+    let backdrop = host.createGpuTexture(namespace,
+      textureDescriptor(width = 2, height = 2, usage = {gtuSampled}))
+    let foreground = host.createGpuTexture(namespace,
+      textureDescriptor(width = 2, height = 2, usage = {gtuSampled}))
+    let wrongSize = host.createGpuTexture(namespace,
+      textureDescriptor(width = 3, height = 2, usage = {gtuSampled}))
+    let output = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(2, 2))
+    let scratch = [host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(2, 2)), host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(2, 2)), host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(2, 2))]
+    expect GpuHostError:
+      discard material.submit(backdrop, foreground, output)
+    expect ValueError:
+      discard host.newGpuFilterChain(namespace,
+        [compositeStage(foreground)])
+    let chain = host.newGpuFilterChain(namespace,
+      [compositeStage(foreground, gcamPremultiplied, gcbmMultiply)],
+      composite = material)
+    let overlayChain = host.newGpuFilterChain(namespace,
+      [compositeStage(foreground, blendMode = gcbmOverlay)],
+      composite = material)
+    let softLightChain = host.newGpuFilterChain(namespace,
+      [compositeStage(foreground, blendMode = gcbmSoftLight)],
+      composite = material)
+    let hueChain = host.newGpuFilterChain(namespace,
+      [compositeStage(foreground, blendMode = gcbmHue)],
+      composite = material)
+    let plusLighterChain = host.newGpuFilterChain(namespace,
+      [compositeStage(foreground, blendMode = gcbmPlusLighter)],
+      composite = material)
+    let fadedChain = host.newGpuFilterChain(namespace,
+      [compositeStage(foreground, blendMode = gcbmScreen,
+        foregroundOpacity = 0.5'f32)], composite = material)
+    let placement = gpuCompositePlacement(-1, 0, 3, 2)
+    let placedChain = host.newGpuFilterChain(namespace,
+      [compositeStage(wrongSize, foregroundPlacement = placement)],
+      composite = material)
+    check not GpuCompositePlacement().isPlaced
+    check placement.isPlaced
+    expect ValueError:
+      discard gpuCompositePlacement(0, 0, 0, 2)
+    expect ValueError:
+      discard gpuCompositePlacement(0, 0, 2, 0)
+    let crop = gpuCompositeCrop(0, 0, 2, 2)
+    expect ValueError:
+      discard gpuCompositeCrop(0, 0, 2, 0)
+    for invalid in [NaN.float32, Inf.float32, NegInf.float32,
+        -0.1'f32, 1.1'f32]:
+      expect ValueError:
+        discard compositeStage(foreground, foregroundOpacity = invalid)
+    let invalidChain = host.newGpuFilterChain(namespace,
+      [compositeStage(output)], composite = material)
+    let frame = host.beginGpuFrame()
+    expect ValueError:
+      discard material.submit(backdrop, foreground, backdrop)
+    expect ValueError:
+      discard material.submit(backdrop, wrongSize, output)
+    expect ValueError:
+      discard material.submit(backdrop, foreground, output,
+        foregroundCrop = gpuCompositeCrop(1, 1, 2, 2))
+    expect ValueError:
+      discard invalidChain.submit(backdrop, output, scratch)
+    for invalid in [NaN.float32, Inf.float32, NegInf.float32,
+        -0.1'f32, 1.1'f32]:
+      expect ValueError:
+        discard material.submit(backdrop, foreground, output,
+          foregroundOpacity = invalid)
+    check context.drawSubmits == 0
+    check material.submit(backdrop, foreground, output,
+      gcamOpaque, gcamStraight)
+    check context.lastBindings.uniforms[0].values == @[
+      float32(ord(gcamOpaque)), float32(ord(gcamStraight)), 0, 1]
+    check context.lastBindings.uniforms[3].values == @[
+      0'f32, 0'f32, 1'f32, 1'f32]
+    check context.lastBindings.textures.len == 2
+    check context.lastBindings.textures[0].stage == 0
+    check context.lastBindings.textures[1].stage == 1
+    check material.submit(backdrop, foreground, output,
+      blendMode = gcbmMultiply)
+    check context.lastBindings.uniforms[0].values == @[
+      float32(ord(gcamStraight)), float32(ord(gcamStraight)), 1, 1]
+    check material.submit(backdrop, foreground, output,
+      blendMode = gcbmScreen)
+    check context.lastBindings.uniforms[0].values == @[
+      float32(ord(gcamStraight)), float32(ord(gcamStraight)), 2, 1]
+    for mode in [gcbmOverlay, gcbmDarken, gcbmLighten,
+        gcbmDifference, gcbmExclusion, gcbmColorDodge,
+        gcbmColorBurn, gcbmHardLight, gcbmSoftLight,
+        gcbmHue, gcbmSaturation, gcbmColor, gcbmLuminosity,
+        gcbmPlusLighter]:
+      check material.submit(backdrop, foreground, output, blendMode = mode)
+      check context.lastBindings.uniforms[0].values == @[
+        float32(ord(gcamStraight)), float32(ord(gcamStraight)),
+        float32(ord(mode)), 1]
+    check material.submit(backdrop, foreground, output,
+      foregroundOpacity = 0'f32)
+    check context.lastBindings.uniforms[0].values == @[
+      float32(ord(gcamStraight)), float32(ord(gcamStraight)), 0, 0]
+    check chain.submit(backdrop, output, scratch)
+    check context.lastBindings.uniforms[0].values == @[
+      float32(ord(gcamStraight)), float32(ord(gcamPremultiplied)), 1, 1]
+    check overlayChain.submit(backdrop, output, scratch)
+    check context.lastBindings.uniforms[0].values == @[
+      float32(ord(gcamStraight)), float32(ord(gcamStraight)), 3, 1]
+    check softLightChain.submit(backdrop, output, scratch)
+    check context.lastBindings.uniforms[0].values == @[
+      float32(ord(gcamStraight)), float32(ord(gcamStraight)), 11, 1]
+    check hueChain.submit(backdrop, output, scratch)
+    check context.lastBindings.uniforms[0].values == @[
+      float32(ord(gcamStraight)), float32(ord(gcamStraight)), 12, 1]
+    check plusLighterChain.submit(backdrop, output, scratch)
+    check context.lastBindings.uniforms[0].values == @[
+      float32(ord(gcamStraight)), float32(ord(gcamStraight)), 16, 1]
+    check fadedChain.submit(backdrop, output, scratch)
+    check context.lastBindings.uniforms[0].values == @[
+      float32(ord(gcamStraight)), float32(ord(gcamStraight)), 2, 0.5'f32]
+    check material.submit(backdrop, wrongSize, output,
+      foregroundPlacement = placement, foregroundCrop = crop)
+    check context.lastBindings.uniforms[3].values == @[
+      -0.5'f32, 0'f32, 1.5'f32, 1'f32]
+    check context.lastBindings.uniforms[2].values == @[
+      0'f32, 0'f32, 2'f32 / 3'f32, 1'f32]
+    check context.lastBindings.uniforms[4].values == @[
+      1'f32 / 6'f32, 0.25'f32, 0.5'f32, 0.75'f32]
+    check placedChain.submit(backdrop, output, scratch)
+    check context.lastBindings.uniforms[3].values == @[
+      -0.5'f32, 0'f32, 1.5'f32, 1'f32]
+    check context.drawSubmits == 26
+    host.endGpuFrame(frame)
+    material.release()
+    let linear = host.newGpuCompositeMaterial(namespace, vertex, fragment,
+      foregroundFilter = gsfLinear)
+    check context.lastSampler.minFilter == gsfLinear
+    check context.lastSampler.magFilter == gsfLinear
+    linear.release()
+    for handle in [backdrop, foreground, wrongSize, output,
+        scratch[0], scratch[1], scratch[2]]:
+      doAssert host.releaseGpuResource(handle)
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
+
+suite "GPU displacement postprocess":
+  test "map channels displace sampled pixels with bounded work and chain ownership":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("displacement",
+      GpuResourceBudget(persistentBytes: 65536,
+        workUnitsPerFrame: 3, maxResources: 20))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let vertex = artifact(gpuDisplacementVertexSource())
+    let fragment = artifact(gpuDisplacementFragmentSource())
+    var wrong = fragment
+    inc wrong.sourceHash
+    expect ValueError:
+      discard host.newGpuDisplacementMaterial(namespace, vertex, wrong)
+    expect ValueError:
+      discard host.newGpuDisplacementMaterial(namespace, vertex, fragment,
+        mapFilter = gsfAnisotropic)
+    check context.shaderCreates == 0
+    let material = host.newGpuDisplacementMaterial(namespace, vertex, fragment,
+      sourceFilter = gsfLinear, mapFilter = gsfLinear)
+    check context.lastSampler.minFilter == gsfLinear
+    let source = host.createGpuTexture(namespace,
+      textureDescriptor(width = 4, height = 3, usage = {gtuSampled}))
+    let displacementMap = host.createGpuTexture(namespace,
+      textureDescriptor(width = 4, height = 3, usage = {gtuSampled}))
+    let wrongSize = host.createGpuTexture(namespace,
+      textureDescriptor(width = 2, height = 3, usage = {gtuSampled}))
+    let output = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(4, 3))
+    let scratch = [host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(4, 3)), host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(4, 3)), host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(4, 3))]
+    expect ValueError:
+      discard displacementStage(displacementMap, NaN.float32, 0'f32)
+    expect ValueError:
+      discard displacementStage(displacementMap,
+        MaxGpuDisplacementPixels + 1'f32, 0'f32)
+    expect GpuHostError:
+      discard material.submit(source, displacementMap, output, 1'f32, 0'f32)
+    expect ValueError:
+      discard host.newGpuFilterChain(namespace,
+        [displacementStage(displacementMap, 1'f32, 0'f32)])
+    let chain = host.newGpuFilterChain(namespace,
+      [displacementStage(displacementMap, 1'f32, -1'f32)],
+      displacement = material)
+    let aliasChain = host.newGpuFilterChain(namespace,
+      [displacementStage(output, 1'f32, 0'f32)],
+      displacement = material)
+    let wrongSizeChain = host.newGpuFilterChain(namespace,
+      [displacementStage(wrongSize, 1'f32, 0'f32)],
+      displacement = material)
+    let frame = host.beginGpuFrame()
+    expect ValueError:
+      discard material.submit(source, wrongSize, output, 1'f32, 0'f32)
+    expect ValueError:
+      discard material.submit(source, displacementMap, source,
+        1'f32, 0'f32)
+    expect ValueError:
+      discard material.submit(source, displacementMap, output,
+        Inf.float32, 0'f32)
+    expect ValueError:
+      discard aliasChain.submit(source, output, scratch)
+    expect ValueError:
+      discard wrongSizeChain.submit(source, output, scratch)
+    check context.drawSubmits == 0
+    check material.submit(source, displacementMap, output,
+      1'f32, -1'f32, gcamPremultiplied)
+    check context.lastBindings.uniforms[0].values == @[
+      0.25'f32, -1'f32 / 3'f32,
+      float32(ord(gcamPremultiplied)), 0'f32]
+    check context.lastBindings.textures.len == 2
+    check context.lastBindings.textures[0].stage == 0
+    check context.lastBindings.textures[1].stage == 1
+    check chain.submit(source, output, scratch)
+    check context.lastBindings.uniforms[0].values == @[
+      0.25'f32, -1'f32 / 3'f32,
+      float32(ord(gcamStraight)), 0'f32]
+    check context.drawSubmits == 2
+    host.endGpuFrame(frame)
+    material.release()
+    for handle in [source, displacementMap, wrongSize, output,
+        scratch[0], scratch[1], scratch[2]]:
+      doAssert host.releaseGpuResource(handle)
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
+
+suite "GPU convolution postprocess":
+  test "bounded kernels submit one premultiplied pass and chain in order":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("convolution",
+      GpuResourceBudget(persistentBytes: 65536,
+        workUnitsPerFrame: 3, maxResources: 20))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let vertex = artifact(gpuConvolutionVertexSource())
+    let fragment = artifact(gpuConvolutionFragmentSource())
+    var wrong = fragment
+    inc wrong.sourceHash
+    expect ValueError:
+      discard host.newGpuConvolutionMaterial(namespace, vertex, wrong)
+    check context.shaderCreates == 0
+    expect ValueError:
+      discard gpuConvolutionKernel([float32(Inf), 0, 0, 0, 1, 0, 0, 0, 0])
+    expect ValueError:
+      discard gpuConvolutionKernel([17'f32, 0, 0, 0, 1, 0, 0, 0, 0])
+    let material = host.newGpuConvolutionMaterial(namespace, vertex, fragment)
+    let source = host.createGpuTexture(namespace,
+      textureDescriptor(width = 3, height = 3, usage = {gtuSampled}))
+    let destination = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(3, 3))
+    let scratch = [host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(3, 3)), host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(3, 3)), host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(3, 3))]
+    let wrongSize = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(2, 3))
+    let topNeighbor = gpuConvolutionKernel([
+      0'f32, 1, 0, 0, 0, 0, 0, 0, 0])
+    expect ValueError:
+      discard host.newGpuFilterChain(namespace,
+        [convolutionStage(topNeighbor)])
+    let chain = host.newGpuFilterChain(namespace,
+      [convolutionStage(identityGpuConvolutionKernel()),
+        convolutionStage(topNeighbor, preserveAlpha = false)],
+      convolution = material)
+    check chain.requiredWorkUnits() == 2
+    expect GpuHostError:
+      discard material.submit(source, destination, topNeighbor)
+    let frame = host.beginGpuFrame()
+    expect ValueError:
+      discard material.submit(source, source, topNeighbor)
+    expect ValueError:
+      discard material.submit(source, wrongSize, topNeighbor)
+    check material.submit(source, destination, topNeighbor)
+    check context.drawSubmits == 1
+    check context.lastBindings.uniforms[0].values == @[
+      0'f32, 1, 0, 0,
+      0'f32, 0, 0, 0,
+      0'f32, 0, 0, 0]
+    check context.lastBindings.uniforms[1].values == @[
+      1'f32 / 3, 1'f32 / 3, float32(ord(gcamStraight)), 1'f32]
+    check chain.submit(source, destination, scratch)
+    check context.drawSubmits == 3
+    check context.lastBindings.uniforms[1].values == @[
+      1'f32 / 3, 1'f32 / 3, float32(ord(gcamPremultiplied)), 0'f32]
+    expect GpuHostError:
+      discard material.submit(source, destination, topNeighbor)
+    check context.drawSubmits == 3
+    host.endGpuFrame(frame)
+    material.release()
+    for handle in [source, destination, wrongSize,
+        scratch[0], scratch[1], scratch[2]]:
+      doAssert host.releaseGpuResource(handle)
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
+
+suite "GPU morphology postprocess":
+  test "dilation and erosion use bounded premultiplied two-pass draws":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("morphology",
+      GpuResourceBudget(persistentBytes: 65536,
+        workUnitsPerFrame: 6, maxResources: 20))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let vertex = artifact(gpuMorphologyVertexSource())
+    let fragment = artifact(gpuMorphologyFragmentSource())
+    var wrong = fragment
+    inc wrong.sourceHash
+    expect ValueError:
+      discard host.newGpuMorphologyMaterial(namespace, vertex, wrong)
+    check context.shaderCreates == 0
+    let material = host.newGpuMorphologyMaterial(namespace, vertex, fragment)
+    let source = host.createGpuTexture(namespace,
+      textureDescriptor(width = 5, height = 5, usage = {gtuSampled}))
+    let destination = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(5, 5))
+    let scratch = [host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(5, 5)), host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(5, 5)), host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(5, 5))]
+    let wrongSize = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(3, 5))
+    expect ValueError:
+      discard material.submit(source, scratch[0], destination,
+        radius = -1)
+    expect ValueError:
+      discard morphologyStage(gmmErode, MaxGpuMorphologyRadius + 1)
+    expect ValueError:
+      discard material.submit(source, wrongSize, destination)
+    expect ValueError:
+      discard material.submit(source, scratch[0], scratch[0])
+    expect ValueError:
+      discard host.newGpuFilterChain(namespace,
+        [morphologyStage(gmmDilate)])
+    let chain = host.newGpuFilterChain(namespace,
+      [morphologyStage(gmmErode), morphologyStage(gmmDilate)],
+      morphology = material)
+    check chain.requiredWorkUnits() == 4
+    expect GpuHostError:
+      discard material.submit(source, scratch[0], destination)
+    let frame = host.beginGpuFrame()
+    check material.submit(source, scratch[0], destination,
+      gcamStraight, gmmErode, 1)
+    check context.drawSubmits == 2
+    check context.lastBindings.uniforms[0].values == @[
+      0'f32, 0.2'f32, float32(ord(gcamPremultiplied)), -1'f32]
+    check chain.submit(source, destination, scratch)
+    check context.drawSubmits == 6
+    check context.lastBindings.uniforms[0].values == @[
+      0'f32, 0.2'f32, float32(ord(gcamPremultiplied)), 1'f32]
+    expect GpuHostError:
+      discard material.submit(source, scratch[0], destination)
+    check context.drawSubmits == 6
+    host.endGpuFrame(frame)
+    material.release()
+    for handle in [source, destination, wrongSize,
+        scratch[0], scratch[1], scratch[2]]:
+      doAssert host.releaseGpuResource(handle)
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
+
+suite "GPU Gaussian blur postprocess":
+  test "two ordered passes convert straight alpha and reject feedback":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("gaussian-blur",
+      GpuResourceBudget(persistentBytes: 65536,
+        workUnitsPerFrame: 3, maxResources: 12))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let vertex = artifact(gpuGaussianBlurVertexSource())
+    let fragment = artifact(gpuGaussianBlurFragmentSource())
+    var wrong = fragment
+    inc wrong.sourceHash
+    expect ValueError:
+      discard host.newGpuGaussianBlurMaterial(namespace, vertex, wrong)
+    check context.shaderCreates == 0
+    let material = host.newGpuGaussianBlurMaterial(namespace, vertex, fragment)
+    let source = host.createGpuTexture(namespace,
+      textureDescriptor(width = 5, height = 5, usage = {gtuSampled}))
+    let scratch = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(5, 5))
+    let output = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(5, 5))
+    expect ValueError:
+      discard material.submit(source, scratch, output, radius = -1)
+    expect ValueError:
+      discard material.submit(source, scratch, output, radius = 17)
+    expect ValueError:
+      discard material.submit(source, scratch, scratch)
+    expect GpuHostError:
+      discard material.submit(source, scratch, output)
+    let frame = host.beginGpuFrame()
+    check material.submit(source, scratch, output)
+    check context.drawSubmits == 2
+    expect GpuHostError:
+      discard material.submit(source, scratch, output)
+    check context.drawSubmits == 2
+    check host.gpuNamespaceUsage(namespace).workUnits == 2
+    check context.lastGraphicsPass.renderTarget == output
+    check context.lastBindings.textures[0].texture.backendResourceIdValue() != 0
+    check context.lastBindings.uniforms[0].values == @[
+      0'f32, 0.2'f32, float32(ord(gcamPremultiplied)), 2'f32]
+    check context.lastBindings.uniforms[1].values == @[
+      0.375'f32, 0.25, 0.0625, 0,
+      0'f32, 0, 0, 0, 0, 0, 0, 0,
+      0'f32, 0, 0, 0, 0, 0, 0, 0]
+    expect ValueError:
+      discard material.submit(output, source, scratch)
+    check context.drawSubmits == 2
+    host.endGpuFrame(frame)
+    let narrowFrame = host.beginGpuFrame()
+    check material.submit(source, scratch, output, radius = 0)
+    check context.lastBindings.uniforms[1].values == @[
+      1'f32, 0, 0, 0, 0, 0, 0, 0,
+      0'f32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    host.endGpuFrame(narrowFrame)
+    let wideFrame = host.beginGpuFrame()
+    check material.submit(source, scratch, output, radius = 4)
+    check context.lastBindings.uniforms[0].values[3] == 4'f32
+    check context.lastBindings.uniforms[1].values == @[
+      0.2734375'f32, 0.21875, 0.109375, 0.03125,
+      0.00390625'f32, 0, 0, 0, 0, 0, 0, 0,
+      0'f32, 0, 0, 0, 0, 0, 0, 0]
+    host.endGpuFrame(wideFrame)
+    let widerFrame = host.beginGpuFrame()
+    check material.submit(source, scratch, output, radius = 8)
+    check context.lastBindings.uniforms[0].values[3] == 8'f32
+    let wideWeights = context.lastBindings.uniforms[1].values
+    check abs(wideWeights[0] - 12870'f32 / 65536) < 0.000001
+    check wideWeights[8] == 1'f32 / 65536
+    var total = wideWeights[0]
+    for index in 1 .. 8:
+      total += 2 * wideWeights[index]
+    check abs(total - 1) < 0.000001
+    host.endGpuFrame(widerFrame)
+    let widestFrame = host.beginGpuFrame()
+    check material.submit(source, scratch, output, radius = 16)
+    check context.lastBindings.uniforms[0].values[3] == 16'f32
+    let widestWeights = context.lastBindings.uniforms[1].values
+    check widestWeights.len == 20
+    check abs(widestWeights[0] - 601080390'f32 / 4294967296'f32) < 0.000001
+    check widestWeights[16] == 1'f32 / 4294967296'f32
+    total = widestWeights[0]
+    for index in 1 .. 16:
+      total += 2 * widestWeights[index]
+    check abs(total - 1) < 0.000001
+    host.endGpuFrame(widestFrame)
+    material.release()
+    doAssert host.releaseGpuResource(source)
+    doAssert host.releaseGpuResource(scratch)
+    doAssert host.releaseGpuResource(output)
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
+
+suite "GPU drop shadow postprocess":
+  test "shadow submits blur and composition with bounded inputs":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("drop-shadow",
+      GpuResourceBudget(persistentBytes: 65536,
+        workUnitsPerFrame: 4, maxResources: 24))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let blurVertex = artifact(gpuGaussianBlurVertexSource())
+    let blurFragment = artifact(gpuGaussianBlurFragmentSource())
+    let shadowVertex = artifact(gpuDropShadowVertexSource())
+    let shadowFragment = artifact(gpuDropShadowFragmentSource())
+    var wrong = shadowFragment
+    inc wrong.sourceHash
+    expect ValueError:
+      discard host.newGpuDropShadowMaterial(namespace,
+        blurVertex, blurFragment, shadowVertex, wrong)
+    check context.shaderCreates == 0
+    let material = host.newGpuDropShadowMaterial(namespace,
+      blurVertex, blurFragment, shadowVertex, shadowFragment)
+    let source = host.createGpuTexture(namespace,
+      textureDescriptor(width = 5, height = 5, usage = {gtuSampled}))
+    let scratch = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(5, 5))
+    let blurred = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(5, 5))
+    let output = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(5, 5))
+    expect ValueError:
+      discard material.submit(source, scratch, blurred, blurred,
+        1, 0, rgb(0, 0, 1))
+    expect ValueError:
+      discard material.submit(source, scratch, blurred, output,
+        Inf.float32, 0, rgb(0, 0, 1))
+    expect ValueError:
+      discard material.submit(source, scratch, blurred, output,
+        1, 0, rgb(0, 0, 1), blurRadius = 17)
+    expect GpuHostError:
+      discard material.submit(source, scratch, blurred, output,
+        1, 0, rgb(0, 0, 1))
+    let frame = host.beginGpuFrame()
+    check material.submit(source, scratch, blurred, output,
+      1, 0, rgb(0, 0, 1))
+    check context.drawSubmits == 3
+    expect GpuHostError:
+      discard material.submit(source, scratch, blurred, output,
+        1, 0, rgb(0, 0, 1))
+    check context.drawSubmits == 3
+    check host.gpuNamespaceUsage(namespace).workUnits == 3
+    check context.lastGraphicsPass.renderTarget == output
+    check context.lastBindings.textures.len == 2
+    check context.lastBindings.uniforms[0].values == @[
+      0.2'f32, 0'f32, float32(ord(gcamStraight)), 0'f32]
+    check context.lastBindings.uniforms[1].values == @[
+      0'f32, 0, 1, 1]
+    host.endGpuFrame(frame)
+    material.release()
+    for handle in [source, scratch, blurred, output]:
+      doAssert host.releaseGpuResource(handle)
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
+
+suite "GPU filter chain":
+  test "ordered matrix blur and shadow stages reuse bounded scratch targets":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("filter-chain",
+      GpuResourceBudget(persistentBytes: 262144,
+        workUnitsPerFrame: 6, maxResources: 64))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let matrix = host.newGpuColorMatrixMaterial(namespace,
+      artifact(gpuColorMatrixVertexSource()),
+      artifact(gpuColorMatrixFragmentSource()))
+    let blur = host.newGpuGaussianBlurMaterial(namespace,
+      artifact(gpuGaussianBlurVertexSource()),
+      artifact(gpuGaussianBlurFragmentSource()))
+    let shadow = host.newGpuDropShadowMaterial(namespace,
+      artifact(gpuGaussianBlurVertexSource()),
+      artifact(gpuGaussianBlurFragmentSource()),
+      artifact(gpuDropShadowVertexSource()),
+      artifact(gpuDropShadowFragmentSource()))
+    let alphaMask = host.newGpuAlphaMaskMaterial(namespace,
+      artifact(gpuAlphaMaskVertexSource()),
+      artifact(gpuAlphaMaskFragmentSource()))
+    let swapRedBlue = colorMatrixFilter([
+      0'f32, 0, 1, 0,
+      0'f32, 1, 0, 0,
+      1'f32, 0, 0, 0
+    ])
+    expect ValueError:
+      discard host.newGpuFilterChain(namespace,
+        [gaussianBlurStage()], colorMatrix = matrix)
+    expect ValueError:
+      discard gaussianBlurStage(17)
+    expect ValueError:
+      discard dropShadowStage(1, 0, rgb(0, 0, 1), blurRadius = 17)
+    expect ValueError:
+      discard opacityStage(-0.1)
+    expect ValueError:
+      discard opacityStage(NaN.float32)
+    expect ValueError:
+      discard dropShadowStage(1, 0, rgb(0, 0, 1), blurRadius = -1)
+    let chain = host.newGpuFilterChain(namespace,
+      [colorMatrixStage(swapRedBlue), gaussianBlurStage(),
+        dropShadowStage(1, 0, rgb(0, 0, 1))],
+      colorMatrix = matrix, gaussianBlur = blur, dropShadow = shadow)
+    check chain.stageCount() == 3
+    check chain.requiredWorkUnits() == 6
+    let source = host.createGpuTexture(namespace,
+      textureDescriptor(width = 5, height = 5, usage = {gtuSampled}))
+    let mask = host.createGpuTexture(namespace,
+      textureDescriptor(width = 5, height = 5, usage = {gtuSampled}))
+    let smallerMask = host.createGpuTexture(namespace,
+      textureDescriptor(width = 2, height = 2, usage = {gtuSampled}))
+    proc target(): GpuResourceHandle =
+      host.createGpuRenderTarget(namespace, renderTargetDescriptor(5, 5))
+    let scratch = [target(), target(), target()]
+    let output = target()
+    expect GpuHostError:
+      discard chain.submit(source, output, scratch)
+    let frame = host.beginGpuFrame()
+    expect ValueError:
+      discard chain.submit(source, output,
+        [scratch[0], output, scratch[2]])
+    check chain.submit(source, output, scratch)
+    check context.drawSubmits == 6
+    check context.lastGraphicsPass.renderTarget == output
+    check context.lastBindings.uniforms[0].values == @[
+      0.2'f32, 0'f32, float32(ord(gcamPremultiplied)), 0'f32]
+    host.endGpuFrame(frame)
+    let budgetFrame = host.beginGpuFrame()
+    check matrix.submit(source, output, nil)
+    let drawsBeforeBudget = context.drawSubmits
+    expect GpuHostError:
+      discard chain.submit(source, output, scratch)
+    check context.drawSubmits == drawsBeforeBudget
+    check host.gpuNamespaceUsage(namespace).workUnits == 1
+    host.endGpuFrame(budgetFrame)
+    let wideChain = host.newGpuFilterChain(namespace,
+      [gaussianBlurStage(8)], gaussianBlur = blur)
+    let wideFrame = host.beginGpuFrame()
+    check wideChain.submit(source, output, scratch)
+    check context.lastBindings.uniforms[0].values[3] == 8'f32
+    check context.lastBindings.uniforms[1].values[8] == 1'f32 / 65536
+    host.endGpuFrame(wideFrame)
+    expect ValueError:
+      discard host.newGpuFilterChain(namespace,
+        [alphaMaskStage(mask)])
+    expect ValueError:
+      discard host.newGpuFilterChain(namespace,
+        [alphaMaskStage(GpuResourceHandle())], alphaMask = alphaMask)
+    let badMaskChain = host.newGpuFilterChain(namespace,
+      [alphaMaskStage(output)], alphaMask = alphaMask)
+    let maskChain = host.newGpuFilterChain(namespace,
+      [colorMatrixStage(swapRedBlue), alphaMaskStage(mask)],
+      colorMatrix = matrix, alphaMask = alphaMask)
+    let invertedMaskChain = host.newGpuFilterChain(namespace,
+      [alphaMaskStage(mask, invertMask = true,
+        maskStrength = 0.5'f32)], alphaMask = alphaMask)
+    let mismatchedMaskChain = host.newGpuFilterChain(namespace,
+      [alphaMaskStage(smallerMask)], alphaMask = alphaMask)
+    let placedMaskChain = host.newGpuFilterChain(namespace,
+      [alphaMaskStage(smallerMask,
+        maskPlacement = gpuAlphaMaskPlacement(1, 1, 2, 2))],
+      alphaMask = alphaMask)
+    let maskFrame = host.beginGpuFrame()
+    let drawsBeforeMask = context.drawSubmits
+    expect ValueError:
+      discard badMaskChain.submit(source, output, scratch)
+    expect ValueError:
+      discard mismatchedMaskChain.submit(source, output, scratch)
+    check context.drawSubmits == drawsBeforeMask
+    check maskChain.submit(source, output, scratch)
+    check context.drawSubmits == drawsBeforeMask + 2
+    check context.lastBindings.textures[1].texture.backendResourceIdValue() != 0
+    check invertedMaskChain.submit(source, output, scratch)
+    check context.lastBindings.uniforms[0].values == @[
+      float32(ord(gcamStraight)), 1, 0.5'f32, 0]
+    check placedMaskChain.submit(source, output, scratch)
+    check context.lastBindings.uniforms[3].values == @[
+      0.2'f32, 0.2'f32, 0.4'f32, 0.4'f32]
+    host.endGpuFrame(maskFrame)
+    let opacityChain = host.newGpuFilterChain(namespace,
+      [opacityStage(0.5)], colorMatrix = matrix)
+    let opacityFrame = host.beginGpuFrame()
+    check opacityChain.submit(source, output, scratch)
+    check context.lastBindings.uniforms[1].values == @[
+      float32(ord(gcamStraight)), 0.5, 0, 0]
+    host.endGpuFrame(opacityFrame)
+    matrix.release()
+    blur.release()
+    shadow.release()
+    alphaMask.release()
+    for handle in [source, mask, smallerMask, output,
+        scratch[0], scratch[1], scratch[2]]:
+      doAssert host.releaseGpuResource(handle)
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
+
+  test "filter chain preflights all view identifiers before drawing":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned,
+      GpuHostConfig(viewIdCount: 1))
+    let namespace = host.createGpuNamespace("filter-chain-views",
+      GpuResourceBudget(persistentBytes: 65536,
+        workUnitsPerFrame: 3, maxResources: 20))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let matrix = host.newGpuColorMatrixMaterial(namespace,
+      artifact(gpuColorMatrixVertexSource()),
+      artifact(gpuColorMatrixFragmentSource()))
+    let chain = host.newGpuFilterChain(namespace,
+      [opacityStage(0.5'f32), opacityStage(0.5'f32)],
+      colorMatrix = matrix)
+    check chain.requiredWorkUnits() == 2
+    let single = host.newGpuFilterChain(namespace,
+      [opacityStage(0.5'f32)], colorMatrix = matrix)
+    let source = host.createGpuTexture(namespace,
+      textureDescriptor(width = 2, height = 2, usage = {gtuSampled}))
+    proc target(): GpuResourceHandle =
+      host.createGpuRenderTarget(namespace, renderTargetDescriptor(2, 2))
+    let output = target()
+    let scratch = [target(), target(), target()]
+    let frame = host.beginGpuFrame()
+    expect GpuHostError:
+      discard chain.submit(source, output, scratch)
+    check context.drawSubmits == 0
+    check host.gpuNamespaceUsage(namespace).workUnits == 0
+    check single.submit(source, output, scratch)
+    check context.drawSubmits == 1
+    host.endGpuFrame(frame)
+    matrix.release()
+    for handle in [source, output, scratch[0], scratch[1], scratch[2]]:
+      doAssert host.releaseGpuResource(handle)
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
+
+proc mirrorGpuDirectFrame(host: GpuHost; namespace: GpuNamespaceId;
+    source: GpuDirectSurface): GpuDirectSurface =
+  result = host.newGpuDirectSurface(namespace, source.config())
+  var frame = source.acquireGpuDirectSurfaceFrame().get
+  defer: discard frame.release()
+  let token = host.beginGpuFrame()
+  try:
+    doAssert result.queueGpuDirectSurfaceFrame(frame.resource, token)
+  finally:
+    host.endGpuFrame(token)
+  doAssert result.collectGpuDirectSurfaceFrame()
+
+suite "GPU-owned filter display":
+  test "retained filters negotiate presentation for their render targets":
+    for (renderTargets, readback) in [(false, true), (false, false), (true, true)]:
+      let context = newContext()
+      context.enableDirectPresentation(maxBuffers = 2,
+        textures = not renderTargets, renderTargets = renderTargets,
+        computeOutput = false)
+      context.readbackSupported = readback
+      context.readbackReady = true
+      let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+      let namespace = host.createGpuNamespace("filter-display-negotiation",
+        GpuResourceBudget(persistentBytes: 65536, readbackBytesPerFrame: 8,
+          workUnitsPerFrame: 8, maxResources: 32))
+      proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+        GpuShaderArtifact(
+          descriptor: GpuShaderDescriptor(stage: source.stage),
+          bindingLayout: source.gpuShaderBindingLayout(),
+          bytecode: @[1'u8], sourceHash: source.gpuShaderSourceHash())
+      let material = host.newGpuColorMatrixMaterial(namespace,
+        artifact(gpuColorMatrixVertexSource()),
+        artifact(gpuColorMatrixFragmentSource()))
+      let chain = host.newGpuFilterChain(namespace,
+        [opacityStage(0.5'f32)], colorMatrix = material)
+      let texture = host.createGpuTexture(namespace,
+        textureDescriptor(width = 1, height = 1, usage = {gtuSampled}))
+      let raster = newRasterSurface(1, 1, [255'u8, 0, 0, 255])
+      var config = defaultGpuFilterDisplayConfig(1, 1)
+      config.bufferCount = 2
+      let general = host.newGpuDisplaySurface(namespace, config)
+      check general.path == gdspDirect
+      check general.closeGpuDisplaySurface()
+      let usage = host.gpuNamespaceUsage(namespace)
+
+      for fallback in [gdsfAllowReadback, gdsfRequireDirect,
+          gdsfRequireReadback, gdsfRequireHybrid]:
+        checkpoint "RenderTarget direct: " & $renderTargets &
+          ", readback: " & $readback & ", fallback: " & $fallback
+        config.fallback = fallback
+        let canUseDirect = renderTargets and fallback != gdsfRequireReadback
+        let canUseReadback = readback and fallback != gdsfRequireDirect
+        if (not canUseDirect and not canUseReadback) or
+            (fallback == gdsfRequireHybrid and
+              (not canUseDirect or not canUseReadback)):
+          let targetCreates = context.renderTargetCreates
+          expect GpuHostError:
+            discard host.newGpuFilterDisplay(namespace, chain, config)
+          expect GpuHostError:
+            discard host.newGpuRasterFilterDisplay(namespace, raster, chain, config)
+          check context.renderTargetCreates == targetCreates
+        else:
+          let expected =
+            if fallback == gdsfRequireHybrid: gdspHybrid
+            elif canUseDirect: gdspDirect
+            else: gdspReadback
+          let gpuDisplay = host.newGpuFilterDisplay(namespace, chain, config)
+          let rasterDisplay = host.newGpuRasterFilterDisplay(namespace,
+            raster, chain, config)
+          require gpuDisplay.displaySurface().path == expected
+          require rasterDisplay.displaySurface().path == expected
+          let frame = host.beginGpuFrame()
+          check gpuDisplay.queueGpuFilterDisplayFrame(texture, frame)
+          check rasterDisplay.queueUpdatedGpuRasterFrame(frame)
+          host.endGpuFrame(frame)
+          check gpuDisplay.collectGpuFilterDisplayFrame()
+          check rasterDisplay.collectGpuRasterFrame()
+          check gpuDisplay.closeGpuFilterDisplay()
+          check rasterDisplay.closeGpuRasterFilterDisplay()
+        check host.gpuNamespaceUsage(namespace).resourceCount == usage.resourceCount
+        check host.gpuNamespaceUsage(namespace).persistentBytes == usage.persistentBytes
+
+      material.release()
+      check host.releaseGpuResource(texture)
+      check host.closeGpuNamespace(namespace)
+      host.close()
+
+  test "owned output ring filters GPU revisions through hybrid UI display":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("gpu-owned-filter-display",
+      GpuResourceBudget(persistentBytes: 65536,
+        readbackBytesPerFrame: 4,
+        workUnitsPerFrame: 3, maxResources: 30))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let material = host.newGpuChannelMatrixMaterial(namespace,
+      artifact(gpuChannelMatrixVertexSource()),
+      artifact(gpuChannelMatrixFragmentSource()))
+    let chain = host.newGpuFilterChain(namespace,
+      [channelMatrixStage(identityGpuChannelMatrix())],
+      channelMatrix = material)
+    var config = defaultGpuFilterDisplayConfig(1, 1)
+    config.bufferCount = 2
+    config.fallback = gdsfRequireHybrid
+    let wrong = defaultGpuDisplaySurfaceConfig(1, 1)
+    expect ValueError:
+      discard host.newGpuFilterDisplay(namespace, chain, wrong)
+    let filtered = host.newGpuFilterDisplay(namespace, chain, config)
+    let display = filtered.displaySurface()
+    check display.path == gdspHybrid
+    let source = host.createGpuTexture(namespace,
+      textureDescriptor(width = 1, height = 1, usage = {gtuSampled}))
+    let ui = initUiRoot()
+    let handle = ui.gpuDisplaySurface(display)
+    discard ui.consumeInvalidation()
+    for index in 0 ..< 2:
+      let frame = host.beginGpuFrame()
+      check filtered.queueGpuFilterDisplayFrame(source, frame)
+      host.endGpuFrame(frame)
+      check context.drawSubmits == index + 1
+    let blocked = host.beginGpuFrame()
+    check not filtered.queueGpuFilterDisplayFrame(source, blocked)
+    check context.drawSubmits == 2
+    host.endGpuFrame(blocked)
+    context.readbackReady = true
+    check handle.collectGpuFrame()
+    check ui.consumeInvalidation().domains == {ddPaint}
+    check display.readbackSurface().rasterSurface().pixels ==
+      @[64'u8, 128, 191, 4]
+    let mirror = host.mirrorGpuDirectFrame(namespace, display.directSurface())
+    let usage = host.gpuNamespaceUsage(namespace)
+    check not filtered.closeGpuFilterDisplay()
+    check not filtered.isStale
+    check not display.directSurface().isClosed
+    check not display.readbackSurface().isClosed
+    check host.gpuNamespaceUsage(namespace).resourceCount == usage.resourceCount
+    check host.gpuNamespaceUsage(namespace).persistentBytes == usage.persistentBytes
+    let retry = host.beginGpuFrame()
+    check filtered.queueGpuFilterDisplayFrame(source, retry)
+    host.endGpuFrame(retry)
+    check context.drawSubmits == 3
+    check handle.collectGpuFrame()
+    # The mirror now holds an older output which the producer has retired.
+    check not filtered.closeGpuFilterDisplay()
+    check not filtered.isStale
+    check display.directSurface().presentedRevision == 3
+    check mirror.closeGpuDirectSurface()
+    check filtered.closeGpuFilterDisplay()
+    check not filtered.closeGpuFilterDisplay()
+    material.release()
+    doAssert host.releaseGpuResource(source)
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
+
+suite "GPU raster filter display":
+  test "a rejected raster filter frame preserves display pixels and retries uploads":
+    for fallback in [gdsfRequireDirect, gdsfRequireReadback, gdsfRequireHybrid]:
+      checkpoint $fallback
+      let context = newContext()
+      context.enableDirectPresentation(maxBuffers = 2)
+      context.deferReadbackWrites = true
+      let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+      let namespace = host.createGpuNamespace("raster-filter-rejected-frame",
+        GpuResourceBudget(persistentBytes: 65536, transientBytesPerFrame: 4,
+          readbackBytesPerFrame: 16, workUnitsPerFrame: 8, maxResources: 32))
+      proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+        GpuShaderArtifact(
+          descriptor: GpuShaderDescriptor(stage: source.stage),
+          bindingLayout: source.gpuShaderBindingLayout(),
+          bytecode: @[1'u8], sourceHash: source.gpuShaderSourceHash())
+      let material = host.newGpuColorMatrixMaterial(namespace,
+        artifact(gpuColorMatrixVertexSource()),
+        artifact(gpuColorMatrixFragmentSource()))
+      let chain = host.newGpuFilterChain(namespace,
+        [opacityStage(0.5'f32)], colorMatrix = material)
+      let raster = newRasterSurface(2, 2, [255'u8, 0, 0, 255])
+      var config = defaultGpuRasterFilterDisplayConfig(2, 2)
+      config.bufferCount = 2
+      config.fallback = fallback
+      let filtered = host.newGpuRasterFilterDisplay(namespace, raster, chain, config)
+      let display = filtered.displaySurface()
+      let direct = display.directSurface()
+      let canvas = display.readbackSurface()
+      let ui = initUiRoot()
+      let view = ui.gpuDisplaySurface(display)
+      discard ui.consumeInvalidation()
+
+      let initialRevision = raster.revision
+      context.readbackSeed = 10
+      context.readbackReady = true
+      let first = host.beginGpuFrame()
+      require filtered.queueUpdatedGpuRasterFrame(first)
+      host.endGpuFrame(first)
+      check view.collectGpuFrame()
+      discard ui.consumeInvalidation()
+
+      raster.updateRegion(rasterRegion(1, 1, 1, 1), @[0'u8, 255, 0, 255])
+      require raster.publish()
+      context.readbackSeed = 20
+      let rejected = host.beginGpuFrame()
+      require filtered.queueUpdatedGpuRasterFrame(rejected)
+      check not view.collectGpuFrame()
+      context.endStatus = gbsFailed
+      expect GpuHostError:
+        host.endGpuFrame(rejected)
+      check filtered.lastQueuedRevision == initialRevision
+      check context.textureUpdates == 1
+
+      if not canvas.isNil:
+        context.readbackReady = false
+        check not view.collectGpuFrame()
+        check canvas.pendingFrameCount == 1
+
+      context.endStatus = gbsOk
+      let progress = host.beginGpuFrame()
+      host.endGpuFrame(progress)
+      context.readbackReady = true
+      check not view.collectGpuFrame()
+      check not ui.hasPendingInvalidation
+      if not direct.isNil:
+        check direct.presentedRevision == 1
+        check direct.retainedFrameCount == 1
+      if not canvas.isNil:
+        check canvas.pendingFrameCount == 0
+        check canvas.rasterSurface().pixels[3] == 13'u8
+
+      context.readbackSeed = 40
+      let retry = host.beginGpuFrame()
+      check filtered.queueUpdatedGpuRasterFrame(retry)
+      host.endGpuFrame(retry)
+      check view.collectGpuFrame()
+      check ui.consumeInvalidation().domains == {ddPaint}
+      check filtered.lastQueuedRevision == raster.revision
+      check context.textureUpdates == 2
+      check context.lastTextureUpdateRegion ==
+        GpuTextureUpdateRegion(x: 1, y: 1, width: 1, height: 1)
+      if not canvas.isNil:
+        check canvas.rasterSurface().pixels[3] == 43'u8
+
+      check filtered.requestReprocess()
+      let rejectedRefresh = host.beginGpuFrame()
+      check filtered.queueUpdatedGpuRasterFrame(rejectedRefresh)
+      context.endStatus = gbsFailed
+      expect GpuHostError:
+        host.endGpuFrame(rejectedRefresh)
+      context.endStatus = gbsOk
+      let retryRefresh = host.beginGpuFrame()
+      check filtered.queueUpdatedGpuRasterFrame(retryRefresh)
+      host.endGpuFrame(retryRefresh)
+      check view.collectGpuFrame()
+      check context.textureUpdates == 2
+      check filtered.closeGpuRasterFilterDisplay()
+      material.release()
+      check host.gpuNamespaceUsage(namespace).resourceCount == 0
+      check host.closeGpuNamespace(namespace)
+      host.close()
+
+  test "readback budget and slot pressure reject before filtering":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("raster-filter-readback-budget",
+      GpuResourceBudget(persistentBytes: 65536,
+        transientBytesPerFrame: 256,
+        readbackBytesPerFrame: 16,
+        workUnitsPerFrame: 4, maxResources: 32))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let material = host.newGpuColorMatrixMaterial(namespace,
+      artifact(gpuColorMatrixVertexSource()),
+      artifact(gpuColorMatrixFragmentSource()))
+    let chain = host.newGpuFilterChain(namespace,
+      [opacityStage(0.5'f32)], colorMatrix = material)
+    let source = host.createGpuTexture(namespace,
+      textureDescriptor(width = 2, height = 2))
+    let target = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(2, 2))
+    let raster = newRasterSurface(2, 2, [255'u8, 0, 0, 255])
+    var config = defaultGpuRasterFilterDisplayConfig(2, 2)
+    config.bufferCount = 2
+    config.fallback = gdsfRequireReadback
+    let filtered = host.newGpuRasterFilterDisplay(namespace,
+      raster, chain, config)
+    check filtered.displaySurface().path == gdspReadback
+
+    let initial = host.beginGpuFrame()
+    check filtered.queueUpdatedGpuRasterFrame(initial)
+    host.endGpuFrame(initial)
+    check context.drawSubmits == 1
+    check context.textureCopies == 1
+    check context.readbackRequests == 1
+    context.readbackReady = true
+    check filtered.collectGpuRasterFrame()
+
+    raster.updateRegion(rasterRegion(0, 0, 1, 1),
+      @[0'u8, 255, 0, 255])
+    check raster.publish()
+    let previousRevision = filtered.lastQueuedRevision
+    let blocked = host.beginGpuFrame()
+    check material.submit(source, target, nil)
+    expect GpuHostError:
+      discard filtered.queueUpdatedGpuRasterFrame(blocked)
+    check host.gpuNamespaceUsage(namespace).workUnits == 1
+    check context.drawSubmits == 2
+    check context.textureUpdates == 0
+    check context.textureCopies == 1
+    check context.readbackRequests == 1
+    check filtered.lastQueuedRevision == previousRevision
+    host.endGpuFrame(blocked)
+
+    let retry = host.beginGpuFrame()
+    check filtered.queueUpdatedGpuRasterFrame(retry)
+    host.endGpuFrame(retry)
+    check context.drawSubmits == 3
+    check context.textureUpdates == 1
+    check context.textureCopies == 2
+    check context.readbackRequests == 2
+    check filtered.lastQueuedRevision == raster.revision
+    check filtered.collectGpuRasterFrame()
+
+    context.readbackReady = false
+    for red in [50'u8, 100'u8]:
+      raster.updateRegion(rasterRegion(0, 0, 1, 1),
+        @[red, 0'u8, 0, 255])
+      check raster.publish()
+      let frame = host.beginGpuFrame()
+      check filtered.queueUpdatedGpuRasterFrame(frame)
+      host.endGpuFrame(frame)
+    check filtered.displaySurface().readbackSurface().pendingFrameCount() == 2
+    let drawsBeforePressure = context.drawSubmits
+    let uploadsBeforePressure = context.textureUpdates
+    raster.updateRegion(rasterRegion(0, 0, 1, 1),
+      @[150'u8, 0, 0, 255])
+    check raster.publish()
+    let pressured = host.beginGpuFrame()
+    check not filtered.queueUpdatedGpuRasterFrame(pressured)
+    host.endGpuFrame(pressured)
+    check context.drawSubmits == drawsBeforePressure
+    check context.textureUpdates == uploadsBeforePressure
+    check filtered.lastQueuedRevision < raster.revision
+
+    context.readbackReady = true
+    check filtered.collectGpuRasterFrame()
+    let recovered = host.beginGpuFrame()
+    check filtered.queueUpdatedGpuRasterFrame(recovered)
+    host.endGpuFrame(recovered)
+    check filtered.lastQueuedRevision == raster.revision
+    check context.textureUpdates == uploadsBeforePressure + 1
+    check filtered.collectGpuRasterFrame()
+    check filtered.closeGpuRasterFilterDisplay()
+    material.release()
+    doAssert host.releaseGpuResource(source)
+    doAssert host.releaseGpuResource(target)
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
+
+  test "combined upload and filter budget fails before upload and retries":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("raster-filter-budget",
+      GpuResourceBudget(persistentBytes: 65536,
+        transientBytesPerFrame: 256,
+        workUnitsPerFrame: 3, maxResources: 32))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let material = host.newGpuColorMatrixMaterial(namespace,
+      artifact(gpuColorMatrixVertexSource()),
+      artifact(gpuColorMatrixFragmentSource()))
+    let chain = host.newGpuFilterChain(namespace,
+      [opacityStage(0.5'f32), opacityStage(0.5'f32)],
+      colorMatrix = material)
+    let source = host.createGpuTexture(namespace,
+      textureDescriptor(width = 2, height = 2))
+    let target = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(2, 2))
+    let raster = newRasterSurface(2, 2, [255'u8, 0, 0, 255])
+    var config = defaultGpuRasterFilterDisplayConfig(2, 2)
+    config.bufferCount = 2
+    config.fallback = gdsfRequireDirect
+    let filtered = host.newGpuRasterFilterDisplay(namespace,
+      raster, chain, config)
+
+    let initial = host.beginGpuFrame()
+    check filtered.queueUpdatedGpuRasterFrame(initial)
+    host.endGpuFrame(initial)
+    check context.drawSubmits == 2
+    check context.textureUpdates == 0
+    check filtered.displaySurface().collectGpuDisplayFrame()
+    let previousRevision = filtered.lastQueuedRevision
+
+    raster.replacePixels(@[0'u8, 255, 0, 255,
+      0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255])
+    check raster.publish()
+    let blocked = host.beginGpuFrame()
+    check material.submit(source, target, nil)
+    expect GpuHostError:
+      discard filtered.queueUpdatedGpuRasterFrame(blocked)
+    check host.gpuNamespaceUsage(namespace).workUnits == 1
+    check context.drawSubmits == 3
+    check context.textureUpdates == 0
+    check filtered.lastQueuedRevision == previousRevision
+    host.endGpuFrame(blocked)
+
+    let retry = host.beginGpuFrame()
+    check filtered.queueUpdatedGpuRasterFrame(retry)
+    host.endGpuFrame(retry)
+    check context.drawSubmits == 5
+    check context.textureUpdates == 1
+    check filtered.lastQueuedRevision == raster.revision
+    check filtered.displaySurface().collectGpuDisplayFrame()
+
+    check filtered.closeGpuRasterFilterDisplay()
+    material.release()
+    doAssert host.releaseGpuResource(source)
+    doAssert host.releaseGpuResource(target)
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
+
+  test "published raster changes filter and queue without overwriting retained output":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("raster-filter-display",
+      GpuResourceBudget(persistentBytes: 65536,
+        transientBytesPerFrame: 256,
+        workUnitsPerFrame: 8, maxResources: 32))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let material = host.newGpuColorMatrixMaterial(namespace,
+      artifact(gpuColorMatrixVertexSource()),
+      artifact(gpuColorMatrixFragmentSource()))
+    let chain = host.newGpuFilterChain(namespace,
+      [colorMatrixStage(nil)], colorMatrix = material)
+    let raster = newRasterSurface(2, 2, [255'u8, 0, 0, 255])
+    var config = defaultGpuRasterFilterDisplayConfig(2, 2)
+    config.bufferCount = 2
+    config.fallback = gdsfRequireDirect
+    var wrong = config
+    wrong.alphaMode = gcamStraight
+    expect ValueError:
+      discard host.newGpuRasterFilterDisplay(namespace, raster, chain, wrong)
+    let filtered = host.newGpuRasterFilterDisplay(namespace,
+      raster, chain, config)
+    check filtered.displaySurface().path == gdspDirect
+    let first = host.beginGpuFrame()
+    expect GpuHostError:
+      discard filtered.closeGpuRasterFilterDisplay()
+    check filtered.queueUpdatedGpuRasterFrame(first)
+    check filtered.lastQueuedRevision == raster.revision
+    check not filtered.queueUpdatedGpuRasterFrame(first)
+    host.endGpuFrame(first)
+    check context.drawSubmits == 1
+    check context.textureUpdates == 0
+
+    raster.replacePixels(@[0'u8, 255, 0, 255,
+      0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255])
+    check raster.publish()
+    let second = host.beginGpuFrame()
+    check filtered.queueUpdatedGpuRasterFrame(second)
+    host.endGpuFrame(second)
+    check context.drawSubmits == 2
+    check context.textureUpdates == 1
+
+    raster.replacePixels(@[0'u8, 0, 255, 255,
+      0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255])
+    check raster.publish()
+    check filtered.requestReprocess()
+    let blocked = host.beginGpuFrame()
+    check not filtered.queueUpdatedGpuRasterFrame(blocked)
+    host.endGpuFrame(blocked)
+    check not filtered.requestReprocess()
+    check context.drawSubmits == 2
+    check context.textureUpdates == 1
+    check filtered.displaySurface().collectGpuDisplayFrame()
+    let retry = host.beginGpuFrame()
+    check filtered.queueUpdatedGpuRasterFrame(retry)
+    host.endGpuFrame(retry)
+    check context.drawSubmits == 3
+    check context.textureUpdates == 2
+    discard filtered.displaySurface().collectGpuDisplayFrame()
+    let replacement = newRasterSurface(2, 2, [0'u8, 255, 255, 255])
+    expect ValueError:
+      discard filtered.replaceSource(newRasterSurface(3, 2))
+    check filtered.source == raster
+    check filtered.replaceSource(replacement)
+    check filtered.source == replacement
+    check filtered.lastQueuedRevision == 0
+    check not filtered.replaceSource(replacement)
+    let swapped = host.beginGpuFrame()
+    check filtered.queueUpdatedGpuRasterFrame(swapped)
+    host.endGpuFrame(swapped)
+    check context.drawSubmits == 4
+    check context.textureUpdates == 3
+    discard filtered.displaySurface().collectGpuDisplayFrame()
+    let display = filtered.displaySurface()
+    let alternateChain = host.newGpuFilterChain(namespace,
+      [colorMatrixStage(invertColorFilter(1))], colorMatrix = material)
+    expect ValueError:
+      discard filtered.replaceFilterChain(nil)
+    check filtered.replaceFilterChain(alternateChain)
+    check filtered.displaySurface() == display
+    check filtered.source() == replacement
+    check filtered.lastQueuedRevision == 0
+    check not filtered.replaceFilterChain(alternateChain)
+    let recolored = host.beginGpuFrame()
+    check filtered.queueUpdatedGpuRasterFrame(recolored)
+    host.endGpuFrame(recolored)
+    check context.drawSubmits == 5
+    check context.textureUpdates == 3
+    discard display.collectGpuDisplayFrame()
+    check filtered.lastQueuedRevision == replacement.revision
+    check filtered.requestReprocess()
+    check not filtered.requestReprocess()
+    check filtered.lastQueuedRevision == replacement.revision
+    let requested = host.beginGpuFrame()
+    check filtered.queueUpdatedGpuRasterFrame(requested)
+    check not filtered.queueUpdatedGpuRasterFrame(requested)
+    host.endGpuFrame(requested)
+    check filtered.lastQueuedRevision == replacement.revision
+    check context.drawSubmits == 6
+    check context.textureUpdates == 3
+    discard display.collectGpuDisplayFrame()
+    check filtered.closeGpuRasterFilterDisplay()
+    material.release()
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
+
+suite "GPU raster filter Style material":
+  test "direct filtered raster draws in a Style underlay without another node":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("raster-filter-style-direct",
+      GpuResourceBudget(persistentBytes: 65536,
+        transientBytesPerFrame: 256,
+        workUnitsPerFrame: 8, maxResources: 32))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let matrix = host.newGpuColorMatrixMaterial(namespace,
+      artifact(gpuColorMatrixVertexSource()),
+      artifact(gpuColorMatrixFragmentSource()))
+    let chain = host.newGpuFilterChain(namespace,
+      [colorMatrixStage(nil)], colorMatrix = matrix)
+    var config = defaultGpuRasterFilterDisplayConfig(2, 2)
+    config.bufferCount = 2
+    config.fallback = gdsfRequireDirect
+    let filtered = host.newGpuRasterFilterDisplay(namespace,
+      newRasterSurface(2, 2), chain, config)
+    let ui = initUiRoot()
+    let button = ui.button("Filtered", style = uiStyle([
+      decl("width", px(96)), decl("height", px(36)),
+      customPaint("filtered-accent", cpsUnderlay)
+    ]))
+    let nodeCount = ui.tree.nodes.len
+    var material = ui.registerGpuRasterFilterMaterial(
+      "filtered-accent", filtered)
+    expect ValueError:
+      discard ui.registerGpuRasterFilterMaterial(
+        "filtered-mask", filtered, {cpsMask})
+    check material.valid
+    check material.material == "filtered-accent"
+    check ui.tree.nodes.len == nodeCount
+    var diagnostics: Diagnostics
+    let styles = resolveTreeStyles(
+      ui.tree, ui.styleSheets(), defaultProperties(), diagnostics)
+    let layout = computeLayout(ui.tree, styles, size(160, 80))
+    let commands = ui.buildPaintCommands(styles, layout)
+    var gpuIndex = -1
+    var textIndex = -1
+    for index, command in commands:
+      if command.kind == pcDrawGpuDirectSurface:
+        gpuIndex = index
+        check command.owner == some(button.container.id)
+        check command.gpuDirectSurface == filtered.displaySurface().directSurface()
+      elif command.kind == pcDrawText and command.node == button.labelNode.id:
+        textIndex = index
+    check not diagnostics.hasErrors
+    check gpuIndex >= 0 and textIndex > gpuIndex
+    discard ui.consumeInvalidation()
+    let frame = host.beginGpuFrame()
+    check material.queueGpuFrame(frame)
+    host.endGpuFrame(frame)
+    check material.collectGpuFrame()
+    let invalidation = ui.consumeInvalidation()
+    check invalidation.domains == {ddPaint}
+    check invalidation.roots == @[button.container.id]
+    check filtered.replaceSource(
+      newRasterSurface(2, 2, [0'u8, 255, 0, 255]))
+    check material.valid
+    let replacementFrame = host.beginGpuFrame()
+    check material.queueGpuFrame(replacementFrame)
+    host.endGpuFrame(replacementFrame)
+    check material.collectGpuFrame()
+    check ui.consumeInvalidation().roots == @[button.container.id]
+    let alternateChain = host.newGpuFilterChain(namespace,
+      [colorMatrixStage(invertColorFilter(1))], colorMatrix = matrix)
+    check filtered.replaceFilterChain(alternateChain)
+    check material.valid
+    let recoloredFrame = host.beginGpuFrame()
+    check material.queueGpuFrame(recoloredFrame)
+    host.endGpuFrame(recoloredFrame)
+    check material.collectGpuFrame()
+    check ui.consumeInvalidation().roots == @[button.container.id]
+    let unchangedRevision = filtered.source().revision
+    check filtered.requestReprocess()
+    let effectFrame = host.beginGpuFrame()
+    check material.queueGpuFrame(effectFrame)
+    host.endGpuFrame(effectFrame)
+    check material.collectGpuFrame()
+    check filtered.source().revision == unchangedRevision
+    check ui.consumeInvalidation().roots == @[button.container.id]
+    check material.unregister()
+    check not material.valid
+    check filtered.closeGpuRasterFilterDisplay()
+    matrix.release()
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
+
+  test "readback filtered raster supplies Style overlay and invalidates consumers":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned)
+    let namespace = host.createGpuNamespace("raster-filter-style-readback",
+      GpuResourceBudget(persistentBytes: 65536,
+        transientBytesPerFrame: 256,
+        readbackBytesPerFrame: 256,
+        workUnitsPerFrame: 8, maxResources: 32))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let matrix = host.newGpuColorMatrixMaterial(namespace,
+      artifact(gpuColorMatrixVertexSource()),
+      artifact(gpuColorMatrixFragmentSource()))
+    let chain = host.newGpuFilterChain(namespace,
+      [colorMatrixStage(nil)], colorMatrix = matrix)
+    var config = defaultGpuRasterFilterDisplayConfig(2, 2)
+    config.bufferCount = 2
+    config.fallback = gdsfRequireReadback
+    let filtered = host.newGpuRasterFilterDisplay(namespace,
+      newRasterSurface(2, 2), chain, config)
+    let ui = initUiRoot()
+    let button = ui.button("Filtered", style = uiStyle([
+      decl("width", px(96)), decl("height", px(36)),
+      customPaint("filtered-accent", cpsOverlay)
+    ]))
+    let maskBox = ui.box(uiStyle([
+      decl("width", px(2)), decl("height", px(2)),
+      customPaint("filtered-mask", cpsMask)
+    ]), parent = some(button.container))
+    var material = ui.registerGpuRasterFilterMaterial(
+      "filtered-accent", filtered, {cpsOverlay})
+    var maskMaterial = ui.registerGpuRasterFilterMaterial(
+      "filtered-mask", filtered, {cpsMask})
+    expect ValueError:
+      discard ui.registerGpuRasterFilterMaterial(
+        "filtered-accent", filtered)
+    expect ValueError:
+      discard ui.registerGpuRasterFilterMaterial(
+        "filtered-filter", filtered, {cpsFilter})
+    var diagnostics: Diagnostics
+    let styles = resolveTreeStyles(
+      ui.tree, ui.styleSheets(), defaultProperties(), diagnostics)
+    let layout = computeLayout(ui.tree, styles, size(160, 80))
+    let commands = ui.buildPaintCommands(styles, layout)
+    var rasterIndex = -1
+    var maskIndex = -1
+    var destinationInIndex = -1
+    var textIndex = -1
+    for index, command in commands:
+      if command.kind == pcDrawRasterSurface:
+        if command.owner == some(button.container.id):
+          rasterIndex = index
+        elif command.owner == some(maskBox.id):
+          maskIndex = index
+        check command.rasterSurface ==
+          filtered.displaySurface().readbackSurface().rasterSurface()
+      elif command.kind == pcPushLayer and
+          command.layerCompositeMode == lcmDestinationIn:
+        destinationInIndex = index
+      elif command.kind == pcDrawText and command.node == button.labelNode.id:
+        textIndex = index
+    check not diagnostics.hasErrors
+    check rasterIndex > textIndex
+    check maskIndex > destinationInIndex and destinationInIndex >= 0
+    discard ui.consumeInvalidation()
+    let frame = host.beginGpuFrame()
+    check material.queueGpuFrame(frame)
+    host.endGpuFrame(frame)
+    check not material.collectGpuFrame()
+    context.readbackReady = true
+    check material.collectGpuFrame()
+    check maskMaterial.collectGpuFrame()
+    check not maskMaterial.collectGpuFrame()
+    let invalidation = ui.consumeInvalidation()
+    check invalidation.domains == {ddPaint}
+    check invalidation.roots == @[button.container.id]
+    check maskMaterial.unregister()
+    check material.unregister()
+    check filtered.closeGpuRasterFilterDisplay()
+    matrix.release()
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
+
+  test "hybrid Style material includes a raster fallback for SDL layers":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("raster-filter-style-hybrid",
+      GpuResourceBudget(persistentBytes: 65536,
+        transientBytesPerFrame: 256,
+        readbackBytesPerFrame: 256,
+        workUnitsPerFrame: 8, maxResources: 32))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let matrix = host.newGpuColorMatrixMaterial(namespace,
+      artifact(gpuColorMatrixVertexSource()),
+      artifact(gpuColorMatrixFragmentSource()))
+    let chain = host.newGpuFilterChain(namespace,
+      [colorMatrixStage(nil)], colorMatrix = matrix)
+    var config = defaultGpuRasterFilterDisplayConfig(2, 2)
+    config.bufferCount = 2
+    config.fallback = gdsfRequireHybrid
+    let filtered = host.newGpuRasterFilterDisplay(namespace,
+      newRasterSurface(2, 2), chain, config)
+    let ui = initUiRoot()
+    let accentBox = ui.box(uiStyle([
+      decl("width", px(2)), decl("height", px(2)),
+      customPaint("filtered-accent", cpsUnderlay)
+    ]))
+    let maskBox = ui.box(uiStyle([
+      decl("width", px(2)), decl("height", px(2)),
+      customPaint("filtered-mask", cpsMask)
+    ]), parent = some(accentBox))
+    var material = ui.registerGpuRasterFilterMaterial(
+      "filtered-accent", filtered, {cpsUnderlay})
+    var maskMaterial = ui.registerGpuRasterFilterMaterial(
+      "filtered-mask", filtered, {cpsMask})
+    var diagnostics: Diagnostics
+    let styles = resolveTreeStyles(
+      ui.tree, ui.styleSheets(), defaultProperties(), diagnostics)
+    let layout = computeLayout(ui.tree, styles, size(8, 8))
+    let commands = ui.buildPaintCommands(styles, layout)
+    var found = false
+    var maskFound = false
+    for command in commands:
+      if command.kind == pcDrawGpuDirectSurface:
+        found = true
+        check command.owner == some(accentBox.id)
+        check command.gpuFallbackSurface ==
+          filtered.displaySurface().readbackSurface().rasterSurface()
+      elif command.kind == pcDrawRasterSurface:
+        maskFound = true
+        check command.owner == some(maskBox.id)
+        check command.rasterSurface ==
+          filtered.displaySurface().readbackSurface().rasterSurface()
+    check not diagnostics.hasErrors
+    check found
+    check maskFound
+    discard ui.consumeInvalidation()
+    let frame = host.beginGpuFrame()
+    check material.queueGpuFrame(frame)
+    host.endGpuFrame(frame)
+    check material.collectGpuFrame()
+    check not maskMaterial.collectGpuFrame()
+    check ui.consumeInvalidation().roots == @[accentBox.id]
+    context.readbackReady = true
+    check maskMaterial.collectGpuFrame()
+    check ui.consumeInvalidation().roots == @[maskBox.id]
+    let display = filtered.displaySurface()
+    let mirror = host.mirrorGpuDirectFrame(namespace, display.directSurface())
+    let usage = host.gpuNamespaceUsage(namespace)
+    check not filtered.closeGpuRasterFilterDisplay()
+    check not filtered.isStale
+    check not display.readbackSurface().isClosed
+    check host.gpuNamespaceUsage(namespace).resourceCount == usage.resourceCount
+    check host.gpuNamespaceUsage(namespace).persistentBytes == usage.persistentBytes
+    check mirror.closeGpuDirectSurface()
+    check maskMaterial.unregister()
+    check material.unregister()
+    check filtered.closeGpuRasterFilterDisplay()
+    matrix.release()
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
+
+suite "GPU raster filter construction":
+  test "resource failure releases its partial upload and targets":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("raster-filter-rollback",
+      GpuResourceBudget(persistentBytes: 65536,
+        maxResources: 11))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let material = host.newGpuColorMatrixMaterial(namespace,
+      artifact(gpuColorMatrixVertexSource()),
+      artifact(gpuColorMatrixFragmentSource()))
+    let chain = host.newGpuFilterChain(namespace,
+      [colorMatrixStage(nil)], colorMatrix = material)
+    let retained = host.gpuNamespaceUsage(namespace).resourceCount
+    var config = defaultGpuRasterFilterDisplayConfig(2, 2)
+    config.bufferCount = 2
+    config.fallback = gdsfRequireDirect
+    expect GpuHostError:
+      discard host.newGpuRasterFilterDisplay(namespace,
+        newRasterSurface(2, 2), chain, config)
+    check host.gpuNamespaceUsage(namespace).resourceCount == retained
+    material.release()
+    doAssert host.closeGpuNamespace(namespace)
+    host.close()
+
 suite "GPU host direct compositor":
   test "standard alpha blend states preserve straight and premultiplied inputs":
     let straight = alphaGpuBlendState()
@@ -7566,6 +10609,50 @@ suite "GPU host direct compositor":
       ((626.0'f32 / 1.25'f32 - 100.2'f32) / 400.0'f32)) < 0.000001'f32
     check abs(fractionalUv[3] -
       ((313.0'f32 / 1.25'f32 - 50.2'f32) / 200.0'f32)) < 0.000001'f32
+    host.endGpuFrame(token)
+
+    host.resizeGpuHost(162, 101)
+    let fractionalExtent = GpuDirectCompositeContext(
+      targetKind: gdctWindow,
+      targetBounds: rect(10, 20, 129, 80),
+      targetPixelWidth: 162,
+      targetPixelHeight: 101,
+      clipBounds: some(rect(30, 60, 43, 17)),
+      pixelScale: 1.25'f32
+    )
+    let sizedDraw = drawGpuDirectSurface(NodeId(0), surface, rect(20, 40, 100, 60))
+    token = host.beginGpuFrame()
+    check sizedDraw.compositeGpuDirectSurface(
+      fractionalExtent, compositor
+    ) == gdcsPresented
+    check context.lastGraphicsPass.viewport == GpuViewport(
+      x: 25, y: 50, width: 55, height: 22
+    )
+    let sizedUv = context.lastBindings.uniforms[1].values
+    check abs(sizedUv[0] - ((10 + 25'f32 * 129 / 162 - 20) / 100)) < 0.000001'f32
+    check abs(sizedUv[1] - ((20 + 50'f32 * 80 / 101 - 40) / 60)) < 0.000001'f32
+
+    var pixelClipped = fractionalExtent
+    let pixelClip = GpuViewport(x: 24, y: 52, width: 52, height: 17)
+    pixelClipped.clipPixelBounds = some(pixelClip)
+    check sizedDraw.compositeGpuDirectSurface(pixelClipped, compositor) == gdcsPresented
+    check context.lastGraphicsPass.viewport == pixelClip
+    let clippedUv = context.lastBindings.uniforms[1].values
+    check abs(clippedUv[0] - ((10 + 24'f32 * 129 / 162 - 20) / 100)) < 0.000001'f32
+    check abs(clippedUv[3] - ((20 + 69'f32 * 80 / 101 - 40) / 60)) < 0.000001'f32
+    let submitted = context.drawSubmits
+    pixelClipped.clipPixelBounds = some(GpuViewport())
+    check sizedDraw.compositeGpuDirectSurface(pixelClipped, compositor) == gdcsPresented
+    check context.drawSubmits == submitted
+    pixelClipped.clipPixelBounds = some(GpuViewport(x: 161, width: 2, height: 1))
+    check sizedDraw.compositeGpuDirectSurface(pixelClipped, compositor) == gdcsUnsupported
+    check context.drawSubmits == submitted
+
+    var staleExtent = fractionalExtent
+    staleExtent.targetPixelWidth = 161
+    check sizedDraw.compositeGpuDirectSurface(staleExtent, compositor) == gdcsUnsupported
+    staleExtent.targetPixelHeight = 0
+    check not compositor.capabilities.supports(staleExtent)
     host.endGpuFrame(token)
 
     check surface.closeGpuDirectSurface()
@@ -8126,6 +11213,867 @@ suite "GPU host direct compositor":
 
 
 suite "GPU instanced draws":
+  test "filtered Motion Scene display retries revisions and refreshes a static scene":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("motion-filtered",
+      GpuResourceBudget(persistentBytes: 65536,
+        readbackBytesPerFrame: 1024,
+        workUnitsPerFrame: 8, maxResources: 32))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8], sourceHash: source.gpuShaderSourceHash())
+    let matrix = host.newGpuColorMatrixMaterial(namespace,
+      artifact(gpuColorMatrixVertexSource()),
+      artifact(gpuColorMatrixFragmentSource()))
+    let chain = host.newGpuFilterChain(namespace,
+      [opacityStage(0.5'f32)], colorMatrix = matrix)
+    let scene = newMotionScene(motionSceneSnapshot(size(8, 8), [
+      motionRect(MotionObjectId(1), rect(1, 1, 3, 3), rgb(1, 0, 0))]))
+    var config = defaultGpuMotionSceneFilterDisplayConfig(8, 8)
+    config.bufferCount = 2
+    config.fallback = gdsfRequireHybrid
+    var wrong = config
+    wrong.width = 7
+    expect ValueError:
+      discard host.newGpuMotionSceneFilterDisplay(namespace, scene,
+        chain, wrong, artifact(gpuMotionRectVertexSource()),
+        artifact(gpuMotionRectFragmentSource()))
+    let resourcesBefore = host.gpuNamespaceUsage(namespace).resourceCount
+    var wrongVertex = artifact(gpuMotionRectVertexSource())
+    inc wrongVertex.sourceHash
+    expect ValueError:
+      discard host.newGpuMotionSceneFilterDisplay(namespace, scene,
+        chain, config, wrongVertex,
+        artifact(gpuMotionRectFragmentSource()))
+    check host.gpuNamespaceUsage(namespace).resourceCount == resourcesBefore
+    let renderer = host.newGpuMotionSceneFilterDisplay(namespace, scene,
+      chain, config, artifact(gpuMotionRectVertexSource()),
+      artifact(gpuMotionRectFragmentSource()))
+    check renderer.displaySurface().path == gdspHybrid
+    let ui = initUiRoot()
+    let view = ui.gpuMotionSceneFilterDisplay(renderer)
+    discard ui.consumeInvalidation()
+    check view.publish()
+    check not view.publish()
+    check context.drawSubmits == 2
+    discard scene.replaceSnapshot(motionSceneSnapshot(size(8, 8), [
+      motionRect(MotionObjectId(1), rect(2, 1, 3, 3), rgb(0, 1, 0))]))
+    check view.publish()
+    check context.drawSubmits == 4
+    discard scene.replaceSnapshot(motionSceneSnapshot(size(8, 8), [
+      motionRect(MotionObjectId(1), rect(3, 1, 3, 3), rgb(0, 0, 1))]))
+    check not view.publish()
+    check context.drawSubmits == 4
+    context.readbackReady = true
+    check view.collectGpuFrame()
+    check ui.consumeInvalidation().domains == {ddPaint}
+    check context.drawSubmits == 6
+    check view.collectGpuFrame()
+    discard ui.consumeInvalidation()
+    renderer.requestRefresh()
+    check renderer.hasUnqueuedRevision()
+    check view.publish()
+    check context.drawSubmits == 8
+    check view.collectGpuFrame()
+    discard ui.consumeInvalidation()
+    let replacement = host.newGpuFilterChain(namespace,
+      [opacityStage(0.25'f32)], colorMatrix = matrix)
+    check renderer.replaceFilterChain(replacement)
+    check view.publish()
+    check view.collectGpuFrame()
+    let timeline = newMotionTimeline(scene, [motionTrack(MotionObjectId(1),
+      mspX, [FloatKeyframe(offset: 0, value: 3),
+        FloatKeyframe(offset: 1, value: 4)])], 1, 0)
+    var scheduler = initFrameScheduler()
+    check timeline.advance(view, scheduler, 0.5)
+    check scheduler.nextDeadline.isSome
+    check view.collectGpuFrame(scheduler, 0.51)
+    check scheduler.consumeDirty() == {ddPaint}
+    check renderer.close()
+    check not view.valid
+    matrix.release()
+    check host.gpuNamespaceUsage(namespace).resourceCount == 0
+    check host.closeGpuNamespace(namespace)
+    host.close()
+
+  test "filtered Motion Scene discards rejected output on every display path":
+    for fallback in [gdsfRequireDirect, gdsfRequireReadback, gdsfRequireHybrid]:
+      let context = newContext()
+      context.enableDirectPresentation(maxBuffers = 2)
+      context.deferReadbackWrites = true
+      let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+      let namespace = host.createGpuNamespace("motion-filtered-rejected",
+        GpuResourceBudget(persistentBytes: 65536,
+          readbackBytesPerFrame: 1024,
+          workUnitsPerFrame: 8, maxResources: 32))
+      proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+        GpuShaderArtifact(
+          descriptor: GpuShaderDescriptor(stage: source.stage),
+          bindingLayout: source.gpuShaderBindingLayout(),
+          bytecode: @[1'u8], sourceHash: source.gpuShaderSourceHash())
+      let matrix = host.newGpuColorMatrixMaterial(namespace,
+        artifact(gpuColorMatrixVertexSource()),
+        artifact(gpuColorMatrixFragmentSource()))
+      let chain = host.newGpuFilterChain(namespace,
+        [opacityStage(0.5'f32)], colorMatrix = matrix)
+      let scene = newMotionScene(motionSceneSnapshot(size(8, 8), [
+        motionRect(MotionObjectId(1), rect(1, 1, 3, 3), rgb(1, 0, 0))]))
+      var config = defaultGpuMotionSceneFilterDisplayConfig(8, 8)
+      config.bufferCount = 2
+      config.fallback = fallback
+      let renderer = host.newGpuMotionSceneFilterDisplay(namespace, scene,
+        chain, config, artifact(gpuMotionRectVertexSource()),
+        artifact(gpuMotionRectFragmentSource()))
+      let display = renderer.displaySurface()
+      let direct = display.directSurface()
+      let canvas = display.readbackSurface()
+      let ui = initUiRoot()
+      let view = ui.gpuMotionSceneFilterDisplay(renderer)
+      discard ui.consumeInvalidation()
+      context.readbackSeed = 10
+      require view.publish()
+
+      discard scene.replaceSnapshot(motionSceneSnapshot(size(8, 8), []))
+      context.readbackSeed = 20
+      context.endStatus = gbsFailed
+      expect GpuHostError:
+        discard view.publish()
+      check renderer.hasUnqueuedRevision()
+      check not ui.hasPendingInvalidation
+      if not direct.isNil:
+        check direct.pendingFrameCount == 1
+      if not canvas.isNil:
+        check canvas.pendingFrameCount == 2
+
+      # A later successful boundary and ready readbacks cannot publish the
+      # rejected frame. Collect without automatically resubmitting the scene.
+      context.endStatus = gbsOk
+      let progress = host.beginGpuFrame()
+      host.endGpuFrame(progress)
+      context.readbackReady = true
+      check view.attachment.collectGpuFrame()
+      check ui.consumeInvalidation().domains == {ddPaint}
+      if not direct.isNil:
+        check direct.presentedRevision == 1
+      if not canvas.isNil:
+        check canvas.pendingFrameCount == 0
+        check canvas.rasterSurface().pixels[3] == 13'u8
+      check not view.attachment.collectGpuFrame()
+      check not ui.hasPendingInvalidation
+
+      context.readbackSeed = 40
+      check view.publish()
+      check view.collectGpuFrame()
+      check ui.consumeInvalidation().domains == {ddPaint}
+      if not direct.isNil:
+        check direct.presentedRevision == 2
+      if not canvas.isNil:
+        check canvas.rasterSurface().pixels[3] == 43'u8
+      check not renderer.hasUnqueuedRevision()
+      check renderer.close()
+      matrix.release()
+      check host.gpuNamespaceUsage(namespace).resourceCount == 0
+      check host.closeGpuNamespace(namespace)
+      host.close()
+
+  test "direct Motion Scene UI presents revisions without readback or target reuse":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("motion-direct",
+      GpuResourceBudget(persistentBytes: 65536,
+        workUnitsPerFrame: 6, maxResources: 10))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8], sourceHash: source.gpuShaderSourceHash())
+    let vertex = artifact(gpuMotionRectVertexSource())
+    let fragment = artifact(gpuMotionRectFragmentSource())
+    let scene = newMotionScene(motionSceneSnapshot(size(8, 8), [
+      motionRect(MotionObjectId(1), rect(1, 1, 4, 4), rgb(1, 0, 0))]))
+    var config = defaultGpuMotionSceneDirectConfig(8, 8)
+    config.bufferCount = 2
+    var wrongSize = config
+    wrongSize.width = 7
+    expect ValueError:
+      discard host.newGpuMotionSceneDirect(namespace, scene, wrongSize,
+        vertex, fragment)
+    var wrongAlpha = config
+    wrongAlpha.alphaMode = gcamStraight
+    expect ValueError:
+      discard host.newGpuMotionSceneDirect(namespace, scene, wrongAlpha,
+        vertex, fragment)
+    check host.gpuNamespaceUsage(namespace).resourceCount == 0
+    let tightNamespace = host.createGpuNamespace("motion-direct-budget",
+      GpuResourceBudget(persistentBytes: 65536,
+        workUnitsPerFrame: 6, maxResources: 5))
+    expect GpuHostError:
+      discard host.newGpuMotionSceneDirect(tightNamespace, scene, config,
+        vertex, fragment)
+    check host.gpuNamespaceUsage(tightNamespace).resourceCount == 0
+    check host.closeGpuNamespace(tightNamespace)
+    let targetCreatesBefore = context.renderTargetCreates
+    let renderer = host.newGpuMotionSceneDirect(namespace, scene, config,
+      vertex, fragment)
+    let ui = initUiRoot()
+    let view = ui.gpuMotionSceneDirect(renderer)
+    discard ui.consumeInvalidation()
+    check view.publish()
+    check not view.publish()
+    check context.drawSubmits == 1
+    check context.renderTargetCreates == targetCreatesBefore + 2
+    check context.readbackRequests == 0
+    check context.textureCopies == 0
+    check view.collectGpuFrame()
+    check ui.consumeInvalidation().domains == {ddPaint}
+    var first = renderer.surface().acquireGpuDirectSurfaceFrame().get
+    check not renderer.close()
+
+    discard scene.replaceSnapshot(motionSceneSnapshot(size(8, 8), []))
+    check view.publish()
+    check context.graphicsPassTouches == 1
+    check view.collectGpuFrame()
+    check ui.consumeInvalidation().domains == {ddPaint}
+    check renderer.surface().retainedFrameCount() == 2
+    discard scene.replaceSnapshot(motionSceneSnapshot(size(8, 8), [
+      motionRect(MotionObjectId(1), rect(2, 2, 3, 3), rgb(0, 1, 0))]))
+    check not view.publish() # A leased older target prevents reuse.
+    check context.drawSubmits == 1
+    check first.release()
+    check not view.collectGpuFrame() # Collection retries the newest revision.
+    check context.drawSubmits == 2
+    check view.collectGpuFrame()
+    check ui.consumeInvalidation().domains == {ddPaint}
+    check renderer.surface().presentedRevision == 3
+    let closingFrame = host.beginGpuFrame()
+    check not renderer.close()
+    host.endGpuFrame(closingFrame)
+    check view.valid
+    let mirror = host.mirrorGpuDirectFrame(namespace, renderer.surface())
+    let usage = host.gpuNamespaceUsage(namespace)
+    check not renderer.close()
+    check view.valid
+    check renderer.surface().presentedRevision == 3
+    check host.gpuNamespaceUsage(namespace).resourceCount == usage.resourceCount
+    check host.gpuNamespaceUsage(namespace).persistentBytes == usage.persistentBytes
+    check mirror.closeGpuDirectSurface()
+    check renderer.close()
+    check not view.valid
+    check host.gpuNamespaceUsage(namespace).resourceCount == 0
+    check host.closeGpuNamespace(namespace)
+    host.close()
+
+  test "direct Motion Scene preserves a pending frame when its replacement fails":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("motion-direct-failed-replacement",
+      GpuResourceBudget(persistentBytes: 65536,
+        workUnitsPerFrame: 6, maxResources: 10))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8], sourceHash: source.gpuShaderSourceHash())
+    let scene = newMotionScene(motionSceneSnapshot(size(8, 8), [
+      motionRect(MotionObjectId(1), rect(1, 1, 4, 4), rgb(1, 0, 0))]))
+    var config = defaultGpuMotionSceneDirectConfig(8, 8)
+    config.bufferCount = 2
+    let renderer = host.newGpuMotionSceneDirect(namespace, scene, config,
+      artifact(gpuMotionRectVertexSource()), artifact(gpuMotionRectFragmentSource()))
+    let surface = renderer.surface()
+    let ui = initUiRoot()
+    let view = ui.gpuMotionSceneDirect(renderer)
+    discard ui.consumeInvalidation()
+    require view.publish()
+    let firstTarget = context.lastGraphicsPass.renderTarget
+
+    discard scene.replaceSnapshot(motionSceneSnapshot(size(8, 8), []))
+    context.touchGraphicsPassStatus = gbsFailed
+    expect GpuHostError:
+      discard view.publish()
+    let replacement = context.lastGraphicsPass.renderTarget
+    check replacement != firstTarget
+    check host.isGpuResourcePresentationRetained(firstTarget)
+    check surface.pendingFrameCount == 1
+
+    context.touchGraphicsPassStatus = gbsOk
+    context.endStatus = gbsFailed
+    expect GpuHostError:
+      discard view.publish()
+    check not host.hasActiveGpuFrame()
+    check host.isGpuResourcePresentationRetained(firstTarget)
+    check not host.isGpuResourcePresentationRetained(replacement)
+    check surface.pendingFrameCount == 1
+    check not ui.hasPendingInvalidation
+    check renderer.hasUnqueuedRevision()
+
+    context.endStatus = gbsOk
+    check view.collectGpuFrame() # Present the previous frame and retry the latest.
+    check surface.presentedRevision == 1
+    check surface.pendingFrameCount == 1
+    check ui.consumeInvalidation().domains == {ddPaint}
+    check view.collectGpuFrame()
+    check surface.presentedRevision == 2
+    check surface.pendingFrameCount == 0
+    check not host.isGpuResourcePresentationRetained(firstTarget)
+    check ui.consumeInvalidation().domains == {ddPaint}
+    check not renderer.hasUnqueuedRevision()
+    check renderer.close()
+    check host.gpuNamespaceUsage(namespace).resourceCount == 0
+    check host.closeGpuNamespace(namespace)
+    host.close()
+
+  test "Motion Timeline retries direct presentation after a leased frame retires":
+    let context = newContext()
+    context.enableDirectPresentation(maxBuffers = 2)
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("motion-timeline-direct",
+      GpuResourceBudget(persistentBytes: 65536,
+        workUnitsPerFrame: 6, maxResources: 10))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8], sourceHash: source.gpuShaderSourceHash())
+    let scene = newMotionScene(motionSceneSnapshot(size(8, 8), [
+      motionRect(MotionObjectId(1), rect(1, 1, 2, 2), rgb(1, 0, 0))]))
+    let timeline = newMotionTimeline(scene, [motionTrack(MotionObjectId(1),
+      mspX, [FloatKeyframe(offset: 0, value: 1),
+        FloatKeyframe(offset: 1, value: 5)])], 1, 0)
+    var config = defaultGpuMotionSceneDirectConfig(8, 8)
+    config.bufferCount = 2
+    let renderer = host.newGpuMotionSceneDirect(namespace, scene, config,
+      artifact(gpuMotionRectVertexSource()),
+      artifact(gpuMotionRectFragmentSource()))
+    let ui = initUiRoot()
+    let view = ui.gpuMotionSceneDirect(renderer)
+    discard ui.consumeInvalidation()
+    var scheduler = initFrameScheduler()
+    scheduler.requestDeadline(0.6)
+    check timeline.advance(view, scheduler, 0.5)
+    check scheduler.nextDeadline.get < 0.6
+    check scheduler.consumeDirty() == {}
+    check not ui.hasPendingInvalidation
+    check view.collectGpuFrame(scheduler, 0.51)
+    check scheduler.consumeDirty() == {ddPaint}
+    check ui.consumeInvalidation().domains == {ddPaint}
+    var first = renderer.surface().acquireGpuDirectSurfaceFrame().get
+
+    scheduler.clearDeadline()
+    check timeline.advance(view, scheduler, 0.75)
+    check view.collectGpuFrame(scheduler, 0.76)
+    check scheduler.consumeDirty() == {ddPaint}
+    check ui.consumeInvalidation().domains == {ddPaint}
+    check renderer.surface().retainedFrameCount() == 2
+
+    scheduler.clearDeadline()
+    check not timeline.advance(view, scheduler, 1.0)
+    check timeline.state == mtsFinished
+    check renderer.hasUnqueuedRevision()
+    check scheduler.nextDeadline.isSome
+    check scheduler.consumeDirty() == {}
+    scheduler.clearDeadline()
+    check not view.collectGpuFrame(scheduler, 1.01)
+    check scheduler.nextDeadline.isSome
+    check not ui.hasPendingInvalidation
+    check context.drawSubmits == 2
+
+    check first.release()
+    scheduler.clearDeadline()
+    check not view.collectGpuFrame(scheduler, 1.02)
+    check context.drawSubmits == 3
+    check scheduler.nextDeadline.isSome
+    scheduler.clearDeadline()
+    check view.collectGpuFrame(scheduler, 1.03)
+    check scheduler.consumeDirty() == {ddPaint}
+    check ui.consumeInvalidation().domains == {ddPaint}
+    check not renderer.hasUnqueuedRevision()
+    check scheduler.nextDeadline.isNone
+    check context.readbackRequests == 0
+    check not timeline.advance(view, scheduler, 1.1)
+    check scheduler.nextDeadline.isNone
+    check renderer.close()
+    check host.closeGpuNamespace(namespace)
+    host.close()
+
+  test "Motion Timeline schedules GPU publication only after readback":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("motion-timeline-gpu",
+      GpuResourceBudget(persistentBytes: 65536,
+        readbackBytesPerFrame: 256, workUnitsPerFrame: 6,
+        maxResources: 10))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8], sourceHash: source.gpuShaderSourceHash())
+    let scene = newMotionScene(motionSceneSnapshot(size(8, 8), [
+      motionRect(MotionObjectId(1), rect(1, 1, 2, 2), rgb(1, 0, 0))]))
+    let timeline = newMotionTimeline(scene, [motionTrack(MotionObjectId(1),
+      mspX, [FloatKeyframe(offset: 0, value: 1),
+        FloatKeyframe(offset: 1, value: 5)])], 1, 0)
+    var config = defaultGpuMotionSceneCanvasConfig(8, 8)
+    config.readbackSlots = 1
+    let renderer = host.newGpuMotionSceneCanvas(namespace, scene, config,
+      artifact(gpuMotionRectVertexSource()),
+      artifact(gpuMotionRectFragmentSource()))
+    let ui = initUiRoot()
+    let view = ui.gpuMotionScene(renderer)
+    discard ui.consumeInvalidation()
+    var scheduler = initFrameScheduler()
+    scheduler.requestDeadline(0.6)
+    check timeline.advance(view, scheduler, 0.5)
+    check context.drawSubmits == 1
+    check scheduler.consumeDirty() == {}
+    check not ui.hasPendingInvalidation
+    check scheduler.nextDeadline.get < 0.6
+    scheduler.clearDeadline()
+    check not view.collectGpuFrame(scheduler, 0.51)
+    check scheduler.nextDeadline.isSome
+    check scheduler.consumeDirty() == {}
+
+    scheduler.clearDeadline()
+    check not timeline.advance(view, scheduler, 0.75)
+    check context.drawSubmits == 1
+    check scheduler.consumeDirty() == {}
+    context.readbackReady = true
+    check not view.collectGpuFrame(scheduler, 0.76)
+    check context.drawSubmits == 2
+    check not ui.hasPendingInvalidation
+    check view.collectGpuFrame(scheduler, 0.78)
+    check scheduler.consumeDirty() == {ddPaint}
+    check ui.consumeInvalidation().domains == {ddPaint}
+
+    scheduler.clearDeadline()
+    check timeline.advance(view, scheduler, 1.0)
+    check timeline.state == mtsFinished
+    check scheduler.nextDeadline.isSome
+    check scheduler.consumeDirty() == {}
+    check view.collectGpuFrame(scheduler, 1.02)
+    check scheduler.consumeDirty() == {ddPaint}
+    discard ui.consumeInvalidation()
+    scheduler.clearDeadline()
+    check not timeline.advance(view, scheduler, 1.1)
+    check scheduler.nextDeadline.isNone
+    check scheduler.consumeDirty() == {}
+    check renderer.close()
+    check host.closeGpuNamespace(namespace)
+    host.close()
+
+  test "GPU Motion Scene UI publishes changed and empty revisions":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("motion-canvas",
+      GpuResourceBudget(persistentBytes: 65536,
+        readbackBytesPerFrame: 256, workUnitsPerFrame: 6,
+        maxResources: 10))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8], sourceHash: source.gpuShaderSourceHash())
+    let scene = newMotionScene(motionSceneSnapshot(size(8, 8), [
+      motionRect(MotionObjectId(1), rect(1, 1, 4, 4), rgb(1, 0, 0))]))
+    var config = defaultGpuMotionSceneCanvasConfig(8, 8)
+    config.readbackSlots = 1
+    var wrongSize = config
+    wrongSize.width = 7
+    expect ValueError:
+      discard host.newGpuMotionSceneCanvas(namespace, scene, wrongSize,
+        artifact(gpuMotionRectVertexSource()),
+        artifact(gpuMotionRectFragmentSource()))
+    var wrongAlpha = config
+    wrongAlpha.alphaMode = gcamStraight
+    expect ValueError:
+      discard host.newGpuMotionSceneCanvas(namespace, scene, wrongAlpha,
+        artifact(gpuMotionRectVertexSource()),
+        artifact(gpuMotionRectFragmentSource()))
+    check host.gpuNamespaceUsage(namespace).resourceCount == 0
+    let renderer = host.newGpuMotionSceneCanvas(namespace, scene, config,
+      artifact(gpuMotionRectVertexSource()),
+      artifact(gpuMotionRectFragmentSource()))
+    let ui = initUiRoot()
+    let handle = ui.gpuMotionScene(renderer)
+    discard ui.consumeInvalidation()
+    check handle.publish()
+    check context.drawSubmits == 1
+    check context.graphicsPassTouches == 0
+    check not handle.publish()
+    check not renderer.close() # Pending readback retains its slot.
+
+    discard scene.replaceSnapshot(motionSceneSnapshot(size(8, 8), []))
+    check not handle.publish() # Backpressure cancels the old publication.
+    context.readbackReady = true
+    check not handle.collectGpuFrame()
+    check context.graphicsPassTouches == 1
+    check context.drawSubmits == 1
+    check not ui.hasPendingInvalidation
+    check handle.collectGpuFrame()
+    let invalidation = ui.consumeInvalidation()
+    check invalidation.domains == {ddPaint}
+    check invalidation.roots == @[handle.nodeHandle.id]
+    check not handle.publish()
+    check renderer.close()
+    check not handle.valid
+    check host.gpuNamespaceUsage(namespace).resourceCount == 0
+    check host.closeGpuNamespace(namespace)
+    host.close()
+
+  test "Motion Scene Canvas preserves a pending frame when its replacement fails":
+    let context = newContext()
+    context.deferReadbackWrites = true
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("motion-canvas-failed-replacement",
+      GpuResourceBudget(persistentBytes: 65536, readbackBytesPerFrame: 256,
+        workUnitsPerFrame: 6, maxResources: 12))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8], sourceHash: source.gpuShaderSourceHash())
+    let scene = newMotionScene(motionSceneSnapshot(size(8, 8), [
+      motionRect(MotionObjectId(1), rect(1, 1, 4, 4), rgb(1, 0, 0))]))
+    var config = defaultGpuMotionSceneCanvasConfig(8, 8)
+    config.readbackSlots = 2
+    let renderer = host.newGpuMotionSceneCanvas(namespace, scene, config,
+      artifact(gpuMotionRectVertexSource()), artifact(gpuMotionRectFragmentSource()))
+    let canvas = renderer.canvas()
+    require renderer.queueFrame()
+    discard scene.replaceSnapshot(motionSceneSnapshot(size(8, 8), []))
+    context.requestReadbackStatus = gbsFailed
+    expect GpuHostError:
+      discard renderer.queueFrame()
+    check canvas.queuedFrameNumber == 1
+    check canvas.pendingFrameCount == 1
+    check not host.hasActiveGpuFrame()
+
+    context.requestReadbackStatus = gbsOk
+    context.endStatus = gbsFailed
+    expect GpuHostError:
+      discard renderer.queueFrame()
+    check canvas.queuedFrameNumber == 2
+    check canvas.pendingFrameCount == 2
+    check not host.hasActiveGpuFrame()
+
+    context.readbackReady = true
+    check renderer.collectFrame()
+    check canvas.completedFrameNumber == 2
+    check canvas.rasterSurface.pixels[0 .. 3] == @[0'u8, 85, 170, 3]
+
+    context.endStatus = gbsOk
+    require renderer.queueFrame()
+    check renderer.collectFrame()
+    check canvas.completedFrameNumber == 3
+    check canvas.rasterSurface.pixels[0 .. 3] == @[102'u8, 153, 204, 5]
+    check not renderer.queueFrame()
+    check renderer.close()
+    check host.gpuNamespaceUsage(namespace).resourceCount == 0
+    check host.closeGpuNamespace(namespace)
+    host.close()
+
+  test "Motion Scene material owns its pipeline and submits synchronized batches":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("motion-material", GpuResourceBudget(
+      persistentBytes: 65536, workUnitsPerFrame: 2, maxResources: 8))
+    let vertexSource = gpuMotionRectVertexSource()
+    let fragmentSource = gpuMotionRectFragmentSource()
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8],
+        sourceHash: source.gpuShaderSourceHash())
+    let vertex = artifact(vertexSource)
+    let fragment = artifact(fragmentSource)
+    var wrong = vertex
+    inc wrong.sourceHash
+    expect ValueError:
+      discard host.newGpuMotionRectMaterial(namespace, wrong, fragment)
+    check context.shaderCreates == 0
+
+    context.createGraphicsPipelineStatus = gbsFailed
+    expect GpuHostError:
+      discard host.newGpuMotionRectMaterial(namespace, vertex, fragment)
+    check host.gpuNamespaceUsage(namespace).resourceCount == 0
+    check context.resourceDestroys == 2
+    context.createGraphicsPipelineStatus = gbsOk
+
+    let material = host.newGpuMotionRectMaterial(namespace, vertex, fragment)
+    check context.shaderCreates == 4
+    check context.graphicsPipelineCreates == 2
+    check context.bufferCreates == 1
+    check context.lastGraphicsPipeline.instanceDataVec4Count ==
+      gpuMotionRectVec4Count
+    check context.lastGraphicsPipeline.blend ==
+      premultipliedAlphaGpuBlendState()
+    let target = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(width = 64, height = 64))
+    let scene = newMotionScene(motionSceneSnapshot(size(64, 64), [
+      motionRect(MotionObjectId(1), rect(3, 4, 12, 10), rgb(1, 0, 0))]))
+    let batch = newGpuMotionRectBatch()
+    check batch.sync(host, namespace, scene)
+    let pass = graphicsPass(64, 64, target)
+    let first = host.beginGpuFrame()
+    check material.submit(batch, pass)
+    check context.lastDrawCommand.instances.instanceCount == 1
+    check context.lastDrawCommand.vertexCount == 4
+    host.endGpuFrame(first)
+
+    discard scene.replaceSnapshot(motionSceneSnapshot(size(64, 64), [
+      motionRect(MotionObjectId(1), rect(8, 4, 12, 10), rgb(1, 0, 0))]))
+    let stale = host.beginGpuFrame()
+    expect ValueError:
+      discard material.submit(batch, pass)
+    host.endGpuFrame(stale)
+    check batch.sync(host, namespace, scene)
+    let second = host.beginGpuFrame()
+    check material.submit(batch, pass)
+    host.endGpuFrame(second)
+    check context.drawSubmits == 2
+
+    let empty = newMotionScene(motionSceneSnapshot(size(64, 64), []))
+    let emptyBatch = newGpuMotionRectBatch()
+    check not emptyBatch.sync(host, namespace, empty)
+    let idle = host.beginGpuFrame()
+    check not material.submit(emptyBatch, pass)
+    host.endGpuFrame(idle)
+    check context.drawSubmits == 2
+    emptyBatch.release()
+    batch.release()
+    check host.releaseGpuResource(target)
+    material.release()
+    check material.isClosed
+    material.release()
+    check host.gpuNamespaceUsage(namespace).resourceCount == 0
+    check host.closeGpuNamespace(namespace)
+    host.close()
+
+  test "Motion Scene images and shapes share one ordered GPU pass":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("motion-images", GpuResourceBudget(
+      persistentBytes: 65536, workUnitsPerFrame: 8, maxResources: 16))
+    proc artifact(source: GpuShaderSource): GpuShaderArtifact =
+      GpuShaderArtifact(
+        descriptor: GpuShaderDescriptor(stage: source.stage),
+        bindingLayout: source.gpuShaderBindingLayout(),
+        bytecode: @[1'u8], sourceHash: source.gpuShaderSourceHash())
+    let vertex = artifact(gpuMotionRectVertexSource())
+    let shapes = host.newGpuMotionRectMaterial(namespace, vertex,
+      artifact(gpuMotionRectFragmentSource()))
+    let images = host.newGpuMotionImageMaterial(namespace, vertex,
+      artifact(gpuMotionImageFragmentSource()))
+    let target = host.createGpuRenderTarget(namespace,
+      renderTargetDescriptor(width = 16, height = 16))
+    let asset = newMotionImageAsset(2, 1,
+      @[255'u8, 0, 0, 128, 0, 255, 0, 255])
+    let scene = newMotionScene(motionSceneSnapshot(size(16, 16), [
+      motionRect(MotionObjectId(1), rect(0, 0, 16, 16), rgb(0, 0, 1)),
+      motionImage(MotionObjectId(2), rect(2, 2, 4, 4), asset),
+      motionSprite(MotionObjectId(3), rect(6, 2, 4, 4), asset,
+        rasterRegion(1, 0, 1, 1), tint = rgba(1, 0.5, 1, 0.5)),
+      motionPolygon(MotionObjectId(4),
+        @[vec2(4, 4), vec2(8, 4), vec2(8, 8), vec2(4, 8)],
+        rgb(1, 1, 0)),
+      motionRect(MotionObjectId(5), rect(4, 4, 4, 4), rgb(0, 1, 0))]))
+    let batch = newGpuMotionRectBatch()
+    check batch.sync(host, namespace, scene)
+    check context.textureCreates == 1
+    check context.lastTextureDataBytes == 8
+    check context.lastTexture.access == gtaStatic
+    let records = gpuMotionRectRecords(scene.snapshot)
+    check records[1][4][2] == 1'f32
+    check records[2][0][3] == 0.5'f32
+    check records[2][4][2] == 0.5'f32
+    check records[2][3] == [1'f32, 0.5'f32, 1'f32, 0.5'f32]
+    let pass = graphicsPass(16, 16, target)
+    let frame = host.beginGpuFrame()
+    check submitMotionScene(shapes, images, batch, pass)
+    host.endGpuFrame(frame)
+    check context.graphicsPassBegins == 1
+    check context.drawSubmits == 3
+    check context.drawCommands[0].instances.firstInstance == 0
+    check context.drawCommands[0].instances.instanceCount == 1
+    check context.drawCommands[1].instances.firstInstance == 1
+    check context.drawCommands[1].instances.instanceCount == 2
+    check context.drawCommands[1].bindings.textures.len == 1
+    check context.drawCommands[2].bindings.textures.len == 0
+    check context.lastDrawCommand.instances.firstInstance == 3
+    check context.lastDrawCommand.instances.instanceCount == 3
+    let spriteTimeline = newMotionTimeline(scene, [
+      motionTrack(MotionObjectId(3), mspColorG, [
+        FloatKeyframe(offset: 0, value: 0.5),
+        FloatKeyframe(offset: 1, value: 1)]),
+      motionTrack(MotionObjectId(3), mspColorA, [
+        FloatKeyframe(offset: 0, value: 0.5),
+        FloatKeyframe(offset: 1, value: 1)])], 1, 0,
+      spriteTracks = [motionSpriteTrack(MotionObjectId(3), [
+        MotionSpriteKeyframe(offset: 0,
+          sourceRegion: rasterRegion(1, 0, 1, 1)),
+        MotionSpriteKeyframe(offset: 1,
+          sourceRegion: rasterRegion(0, 0, 1, 1))])])
+    var spriteScheduler = initFrameScheduler()
+    let updatesBefore = context.bufferUpdates
+    check spriteTimeline.advance(spriteScheduler, 0.5)
+    check gpuMotionRectRecords(scene.snapshot)[2][3] ==
+      [1'f32, 0.75'f32, 1'f32, 0.75'f32]
+    check batch.sync(host, namespace, scene)
+    check context.bufferUpdates == updatesBefore + 1
+    check context.textureCreates == 1
+    check spriteTimeline.advance(spriteScheduler, 1)
+    check gpuMotionRectRecords(scene.snapshot)[2][3] ==
+      [1'f32, 1'f32, 1'f32, 1'f32]
+    check batch.sync(host, namespace, scene)
+    check context.bufferUpdates == updatesBefore + 2
+    check context.textureCreates == 1
+    discard scene.replaceSnapshot(motionSceneSnapshot(size(16, 16), [
+      motionImage(MotionObjectId(2), rect(3, 2, 4, 4), asset)]))
+    check batch.sync(host, namespace, scene)
+    check context.textureCreates == 1
+    let second = host.beginGpuFrame()
+    check submitMotionScene(shapes, images, batch, pass)
+    host.endGpuFrame(second)
+    check context.drawSubmits == 4
+    let replacement = newMotionImageAsset(1, 1, @[0'u8, 255, 0, 255])
+    discard scene.replaceSnapshot(motionSceneSnapshot(size(16, 16), [
+      motionImage(MotionObjectId(2), rect(3, 2, 4, 4), replacement)]))
+    check batch.sync(host, namespace, scene)
+    check context.textureCreates == 2
+    let third = host.beginGpuFrame()
+    check submitMotionScene(shapes, images, batch, pass)
+    host.endGpuFrame(third)
+    check context.drawSubmits == 5
+    batch.release()
+    check host.releaseGpuResource(target)
+    images.release()
+    shapes.release()
+    check host.gpuNamespaceUsage(namespace).resourceCount == 0
+    check host.closeGpuNamespace(namespace)
+    host.close()
+
+  test "Motion Scene sync detects image rebindings without uploading records":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("motion-image-rebindings",
+      GpuResourceBudget(persistentBytes: 4096, maxResources: 4))
+    let red = newMotionImageAsset(1, 1, [255'u8, 0, 0, 255])
+    let blue = newMotionImageAsset(1, 1, [0'u8, 0, 255, 255])
+    proc snapshot(lastImage: MotionImageAsset; hitTestable = true):
+        MotionSceneSnapshot =
+      motionSceneSnapshot(size(16, 8), [
+        motionImage(MotionObjectId(1), rect(0, 0, 4, 4), red),
+        motionImage(MotionObjectId(2), rect(4, 0, 4, 4), blue),
+        motionImage(MotionObjectId(3), rect(8, 0, 4, 4), lastImage,
+          hitTestable = hitTestable)])
+    let scene = newMotionScene(snapshot(red))
+    let batch = newGpuMotionRectBatch()
+    check batch.sync(host, namespace, scene)
+    check scene.replaceSnapshot(snapshot(blue))
+    check batch.sync(host, namespace, scene)
+    check batch.instanceBinding.instanceCount == 3
+    check context.bufferCreates == 1
+    check context.bufferUpdates == 0
+    check context.textureCreates == 2
+    check scene.replaceSnapshot(snapshot(blue, hitTestable = false))
+    check not batch.sync(host, namespace, scene)
+    batch.release()
+    check host.closeGpuNamespace(namespace)
+    host.close()
+
+  test "Motion Scene angle and transform tracks update one GPU instance":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("motion-sector-angles",
+      GpuResourceBudget(persistentBytes: 4096,
+        workUnitsPerFrame: 2, maxResources: 4))
+    let scene = newMotionScene(motionSceneSnapshot(size(32, 32), [
+      motionAnnularSector(MotionObjectId(1), rect(4, 4, 24, 24),
+        rgb(0, 1, 0), 0, PI.float32 * 0.5'f32,
+        innerRadius = 0.5)]))
+    let batch = newGpuMotionRectBatch()
+    check batch.sync(host, namespace, scene)
+    let timeline = newMotionTimeline(scene, [
+      motionTrack(MotionObjectId(1), mspStartAngle, [
+        FloatKeyframe(offset: 0, value: 0),
+        FloatKeyframe(offset: 1, value: PI)]),
+      motionTrack(MotionObjectId(1), mspSweepAngle, [
+        FloatKeyframe(offset: 0, value: PI * 0.5),
+        FloatKeyframe(offset: 1, value: PI)])], 1, 0)
+    var scheduler = initFrameScheduler()
+    check timeline.advance(scheduler, 0.5)
+    check batch.sync(host, namespace, scene)
+    check context.bufferUpdates == 1
+    check context.lastBufferUpdateBytes == sizeof(GpuMotionRectRecord)
+    let record = gpuMotionRectRecords(scene.snapshot)[0]
+    check abs(record[0][3] - PI.float32 * 0.75'f32) < 0.0001'f32
+    check abs(record[2][2] - PI.float32 * 0.5'f32) < 0.0001'f32
+    let transformTimeline = newMotionTimeline(scene, [
+      motionTrack(MotionObjectId(1), mspRotation, [
+        FloatKeyframe(offset: 0, value: 0),
+        FloatKeyframe(offset: 1, value: PI * 0.5)]),
+      motionTrack(MotionObjectId(1), mspScaleX, [
+        FloatKeyframe(offset: 0, value: 1),
+        FloatKeyframe(offset: 1, value: 2)])], 1, 1)
+    check transformTimeline.advance(scheduler, 1.5)
+    check batch.sync(host, namespace, scene)
+    check context.bufferUpdates == 2
+    check context.bufferCreates == 1
+    let transformed = gpuMotionRectRecords(scene.snapshot)[0]
+    check abs(transformed[0][0] - cos(PI.float32 * 0.25'f32) * 1.5) <
+      0.0001'f32
+    batch.release()
+    host.close()
+
+  test "Motion Scene visibility tracks reuse the GPU instance buffer":
+    let context = newContext()
+    let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
+    let namespace = host.createGpuNamespace("motion-visibility",
+      GpuResourceBudget(persistentBytes: 4096,
+        workUnitsPerFrame: 2, maxResources: 4))
+    let scene = newMotionScene(motionSceneSnapshot(size(16, 8), [
+      motionRect(MotionObjectId(1), rect(0, 0, 8, 8), rgb(1, 0, 0)),
+      motionRect(MotionObjectId(2), rect(8, 0, 8, 8), rgb(0, 1, 0))]))
+    let batch = newGpuMotionRectBatch()
+    check batch.sync(host, namespace, scene)
+    check batch.instanceBinding.instanceCount == 2
+    let timeline = newMotionTimeline(scene, [], 1, 0,
+      visibilityTracks = [
+        motionVisibilityTrack(MotionObjectId(1), [
+          MotionVisibilityKeyframe(offset: 0, visible: true),
+          MotionVisibilityKeyframe(offset: 0.5, visible: false),
+          MotionVisibilityKeyframe(offset: 1, visible: true)]),
+        motionVisibilityTrack(MotionObjectId(2), [
+          MotionVisibilityKeyframe(offset: 0, visible: true),
+          MotionVisibilityKeyframe(offset: 0.75, visible: false),
+          MotionVisibilityKeyframe(offset: 1, visible: true)])])
+    var scheduler = initFrameScheduler()
+    check timeline.advance(scheduler, 0.5)
+    check batch.sync(host, namespace, scene)
+    check batch.instanceBinding.instanceCount == 1
+    check context.bufferCreates == 1
+    check context.bufferUpdates == 1
+    check timeline.advance(scheduler, 0.75)
+    check batch.sync(host, namespace, scene)
+    check batch.instanceBinding.instanceCount == 0
+    check context.bufferCreates == 1
+    check context.bufferUpdates == 1
+    check timeline.advance(scheduler, 1)
+    check batch.sync(host, namespace, scene)
+    check batch.instanceBinding.instanceCount == 2
+    check context.bufferCreates == 1
+    check context.bufferUpdates == 2
+    check context.lastBufferUpdateBytes == 2 * sizeof(GpuMotionRectRecord)
+    batch.release()
+    host.close()
+
   test "Motion Scene batches create, update changed spans, and resize":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
@@ -8303,3 +12251,6 @@ suite "GPU instanced draws":
     check context.drawSubmits == 1
     host.endGpuFrame(next)
     host.close()
+
+# Release unittest's global console formatter before the Valgrind exit check.
+resetOutputFormatters()

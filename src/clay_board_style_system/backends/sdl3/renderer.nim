@@ -1,15 +1,17 @@
-import std/[hashes, math, options, os, strutils, tables]
+import std/[hashes, math, options, os, sequtils, strutils, tables]
 
 import ../../assets/asset_resolver
 import ../../core/[color, computed_style, geometry, gradient_sampling, node,
     raster_surface]
 import ../../input/events
-import ../../paint/[dirty_tiles, gpu_direct_compositor, layer_color_filter, paint_command,
+import ../../paint/[dirty_tiles, gpu_direct_compositor, layer_blur, layer_color_filter, paint_command,
     path_geometry, retained_damage]
+from ../../runtime/gpu_host import GpuViewport
 import ../../text/[cosmic_text_engine, font_registry, text_engine]
 import ../../vendor/sdl3
 import ./config
 import ./image_loader
+import ./shader_source_cache
 import ./text_debug
 
 when sdl3CompileFlags.len > 0:
@@ -37,8 +39,8 @@ const
   defaultRoundedTextureCacheBytes = 128'u64 * 1024 * 1024
   defaultShadowTextureCacheBytes = 128'u64 * 1024 * 1024
   defaultTransformTextureCacheBytes = 128'u64 * 1024 * 1024
+  maxTransformTextures = 64
   maxSoftwareLayerFallbackBytes = 64'u64 * 1024 * 1024
-  maxLayerColorFilterBytes = 64'u64 * 1024 * 1024
   sdl3StreamWakeEventCode = 0x43425353'i32
   maxRetainedDamagePasses = 8
 
@@ -90,6 +92,7 @@ type
     width, height: int
     lastUsed: uint64
     inUse: bool
+    shaderSource: Sdl3ShaderSourceSnapshot
 
   Sdl3CapturedFrame* = object
     width*: int
@@ -101,9 +104,27 @@ type
     roundedTextureBytes*, shadowTextureBytes*: uint64
     transformTextureBytes*: uint64
     rasterFullUploads*, rasterPartialUploads*: uint64
+    shaderSourceHits*, shaderSourceBuilds*: uint64
 
   Sdl3GpuDirectCompositionStats* = object
     noFrame*, presented*, retry*, unsupported*, failed*: uint32
+
+  Sdl3LayerColorFilterProc* = proc(
+    renderer, destination: pointer; filter: LayerColorFilter
+  ): bool {.closure.}
+    ## Filter the active SDL target into a separate, same-size SDL texture.
+    ## Both textures use premultiplied RGBA. Return false to use the CPU filter.
+    ## Restore the active target before returning and do not retain the textures.
+
+  Sdl3LayerBlurProc* = proc(
+    renderer, destination: pointer; radius: LayerBlurRadius
+  ): bool {.closure.}
+    ## Same target and lifetime contract as Sdl3LayerColorFilterProc.
+
+  Sdl3LayerShaderFilterProc* = proc(
+    renderer, destination: pointer; shader: LayerShaderFilter
+  ): bool {.closure.}
+    ## Return false to use the layer's CPU fallback.
 
   Sdl3RetainedLayerStats* = object
     ## Cumulative retained-texture counters plus the most recent update size.
@@ -132,8 +153,12 @@ type
     opacity: float32
     compositeMode: LayerCompositeMode
     colorFilter: LayerColorFilter
+    blurRadius: LayerBlurRadius
+    shaderFilter: LayerShaderFilter
     valid: bool
     hasContent: bool
+    reusedShaderSource: bool
+    pendingShaderSource: Sdl3ShaderSourceSnapshot
 
   Sdl3ImageEventKind* = enum
     sieLoadStart,
@@ -177,6 +202,7 @@ type
   Sdl3Event* = object
     timestamp*: uint64
     pointer*: Option[PointerData]
+    pointerButtonsDown*: bool
     case kind*: Sdl3EventKind
     of sekQuit, sekExpose:
       discard
@@ -230,11 +256,18 @@ type
     shadowTextureCache: seq[Sdl3ShadowTextureCacheEntry]
     shadowTextureCacheIndex: Table[Hash, seq[int]]
     transformTextureCache: seq[Sdl3TransformTextureCacheEntry]
+    shaderSourceFontEngine: pointer
+    shaderSourceFonts: FontRegistry
+    shaderSourceDebugText: bool
+    shaderSourceHits, shaderSourceBuilds: uint64
+    imageCacheGeneration: uint64
 
     staticLayerTexture: pointer
     staticLayerWidth, staticLayerHeight: int
+    staticLayerPixelWidth, staticLayerPixelHeight: int
     staticLayerDamage: RetainedDamageTracker
     staticLayerDamageClip: Option[SDL_Rect]
+    staticLayerRetryRegions: seq[Rect]
     staticLayerBackground: Color
     staticLayerBackgroundInitialized: bool
     retainedLayerStatsValue: Sdl3RetainedLayerStats
@@ -275,6 +308,9 @@ type
     activeCursor: CursorKind
     gpuDirectCompositor: GpuDirectCompositor
     gpuDirectCompositionStats: Sdl3GpuDirectCompositionStats
+    gpuLayerColorFilter: Sdl3LayerColorFilterProc
+    gpuLayerBlur: Sdl3LayerBlurProc
+    gpuLayerShaderFilter: Sdl3LayerShaderFilterProc
 
 const DefaultWheelStepPixels* = 54.0'f32
 
@@ -290,16 +326,29 @@ proc cacheUsage*(target: Sdl3Renderer): Sdl3CacheUsage =
     shadowTextureBytes: target.shadowTextureCacheBytes,
     transformTextureBytes: target.transformTextureCacheBytes,
     rasterFullUploads: target.rasterFullUploads,
-    rasterPartialUploads: target.rasterPartialUploads
+    rasterPartialUploads: target.rasterPartialUploads,
+    shaderSourceHits: target.shaderSourceHits,
+    shaderSourceBuilds: target.shaderSourceBuilds
   )
+
+proc nativeSdl3Renderer*(target: Sdl3Renderer): pointer =
+  ## Borrowed SDL renderer for backend integration. Valid until close().
+  target.renderer
+
+proc invalidateStaticLayer(target: var Sdl3Renderer) =
+  target.staticLayerRetryRegions.setLen(0)
+  if not target.staticLayerTexture.isNil:
+    target.staticLayerDamage.reset(target.staticLayerWidth, target.staticLayerHeight)
 
 proc setGpuDirectCompositor*(
     target: var Sdl3Renderer;
     compositor: GpuDirectCompositor
 ) =
   ## Installs the backend-specific bridge used by pcDrawGpuDirectSurface.
+  ## The next layered frame repaints pixels produced by the prior compositor.
   ## The callback is invoked while the command's SDL clip and layer are active.
   target.gpuDirectCompositor = compositor
+  target.invalidateStaticLayer()
 
 proc setGpuDirectCompositor*(
     target: var Sdl3Renderer;
@@ -308,19 +357,42 @@ proc setGpuDirectCompositor*(
   ## Compatibility overload. Typed compositors should declare narrower
   ## capabilities with newGpuDirectCompositor().
   if compositor.isNil:
-    target.gpuDirectCompositor = GpuDirectCompositor()
+    target.setGpuDirectCompositor(GpuDirectCompositor())
     return
-  target.gpuDirectCompositor = newGpuDirectCompositor(
+  target.setGpuDirectCompositor(newGpuDirectCompositor(
     gpuDirectCompositeCapabilities(
       {gdctUnspecified, gdctWindow, gdctOffscreen},
       clipBoundsSupported = true,
       clipMaskSupported = true
     ),
     compositor
-  )
+  ))
 
 proc clearGpuDirectCompositor*(target: var Sdl3Renderer) =
-  target.gpuDirectCompositor = GpuDirectCompositor()
+  target.setGpuDirectCompositor(GpuDirectCompositor())
+
+proc setGpuLayerColorFilter*(
+    target: var Sdl3Renderer; filter: Sdl3LayerColorFilterProc
+) =
+  ## Install a filter while rendering is idle. Pass nil to use the CPU path.
+  target.gpuLayerColorFilter = filter
+
+proc setGpuLayerBlur*(target: var Sdl3Renderer; filter: Sdl3LayerBlurProc) =
+  ## Install a blur implementation while rendering is idle. Nil selects CPU blur.
+  target.gpuLayerBlur = filter
+
+proc invalidateShaderSources(target: var Sdl3Renderer) =
+  for entry in target.transformTextureCache.mitems:
+    entry.shaderSource = nil
+
+proc setGpuLayerShaderFilter*(target: var Sdl3Renderer; filter: Sdl3LayerShaderFilterProc) =
+  ## Set or clear the renderer's shader materials while rendering is idle.
+  target.gpuLayerShaderFilter = filter
+  target.invalidateShaderSources()
+  if filter.isNil:
+    target.shaderSourceFonts = FontRegistry()
+    target.shaderSourceFontEngine = nil
+  target.invalidateStaticLayer()
 
 proc gpuDirectCompositionStats*(
     target: Sdl3Renderer
@@ -337,6 +409,11 @@ proc gpuDirectCompositeContext(
     target: Sdl3Renderer;
     layers: openArray[Sdl3TransformLayer]
 ): GpuDirectCompositeContext
+
+proc drawGpuFallbackSurface(
+    target: var Sdl3Renderer;
+    command: PaintCommand
+): bool
 
 proc renderGpuDirectSurface(
     target: var Sdl3Renderer;
@@ -359,6 +436,8 @@ proc renderGpuDirectSurface(
     inc target.gpuDirectCompositionStats.unsupported
   of gdcsFailed:
     inc target.gpuDirectCompositionStats.failed
+  if status != gdcsPresented:
+    result = target.drawGpuFallbackSurface(command)
 
 proc indexKey(index: var Table[Hash, seq[int]]; key: string; entryIndex: int) =
   index.mgetOrPut(hash(key), @[]).add entryIndex
@@ -392,6 +471,18 @@ proc scrollDelta*(event: Sdl3Event; pixelsPerStep = DefaultWheelStepPixels): Vec
   # SDL reports positive vertical values away from the user. UI scroll
   # offsets grow toward the document end, so the coordinate is inverted once.
   vec2(-event.wheelX * pixelsPerStep, -event.wheelY * pixelsPerStep)
+
+proc mergeWheelEvent*(aggregate: var Sdl3Event; next: Sdl3Event): bool =
+  ## Wheel deltas can share one dispatch only while their hit position is stable.
+  ## A changed position may select a different nested scroll container.
+  if aggregate.kind != sekWheel or next.kind != sekWheel or
+      aggregate.wheelMouseX != next.wheelMouseX or
+      aggregate.wheelMouseY != next.wheelMouseY:
+    return false
+  aggregate.wheelX += next.wheelX
+  aggregate.wheelY += next.wheelY
+  aggregate.timestamp = next.timestamp
+  true
 
 proc pointerInputEvent*(event: Sdl3Event): Option[InputEvent] =
   ## Converts SDL pointer-family events without losing optional device axes.
@@ -461,6 +552,17 @@ proc pointerInputEvent*(event: Sdl3Event): Option[InputEvent] =
     var converted = result.get
     converted.timestamp = event.timestamp
     result = some(converted)
+
+proc canCoalesceHoverMotion*(
+    event: Sdl3Event;
+    state: InteractionState
+): bool =
+  ## Keep every active mouse and pen sample; only idle mouse hover is lossy.
+  event.kind == sekPointerMove and event.pointer.isSome and
+    event.pointer.get.device == pdkMouse and not event.pointerButtonsDown and
+    state.pressedTarget.isNone and state.pointerCaptureTarget.isNone and
+    state.dragTarget.isNone and state.scrollbarPointerTarget.isNone and
+    not state.keyboardDragging()
 
 proc sdlError(message: string): ref CatchableError =
   let err = $SDL3.getError()
@@ -534,6 +636,7 @@ proc destroyTransientTextTextures(target: var Sdl3Renderer) =
   target.transientTextTextures.setLen(0)
 
 proc destroyImageCache(target: var Sdl3Renderer) =
+  inc target.imageCacheGeneration
   for entry in target.imageCache:
     if not entry.texture.isNil:
       SDL3.destroyTexture(entry.texture)
@@ -541,7 +644,6 @@ proc destroyImageCache(target: var Sdl3Renderer) =
   target.imageCacheIndex.clear()
   target.imageCacheBytes = 0
   target.imageFailures.setLen(0)
-  target.reportedImageEventKeys.setLen(0)
 
 proc destroyRasterSurfaceCache(target: var Sdl3Renderer) =
   for entry in target.rasterSurfaceCache:
@@ -572,6 +674,8 @@ proc destroyTransformTextureCache(target: var Sdl3Renderer) =
       SDL3.destroyTexture(entry.texture)
   target.transformTextureCache.setLen(0)
   target.transformTextureCacheBytes = 0
+  target.shaderSourceFonts = FontRegistry()
+  target.shaderSourceFontEngine = nil
 
 proc destroyStaticLayer(target: var Sdl3Renderer) =
   if not target.staticLayerTexture.isNil:
@@ -579,9 +683,24 @@ proc destroyStaticLayer(target: var Sdl3Renderer) =
     target.staticLayerTexture = nil
   target.staticLayerWidth = 0
   target.staticLayerHeight = 0
+  target.staticLayerPixelWidth = 0
+  target.staticLayerPixelHeight = 0
   target.staticLayerDamage = RetainedDamageTracker()
   target.staticLayerDamageClip = none(SDL_Rect)
+  target.staticLayerRetryRegions.setLen(0)
   target.staticLayerBackgroundInitialized = false
+
+proc destroyRenderTargetCaches(target: var Sdl3Renderer) =
+  target.destroyRoundedTextureCache()
+  target.destroyTransformTextureCache()
+  target.destroyStaticLayer()
+
+proc destroyTextureCaches(target: var Sdl3Renderer) =
+  target.destroyRenderTargetCaches()
+  target.destroyTextCache()
+  target.destroyImageCache()
+  target.destroyRasterSurfaceCache()
+  target.destroyShadowTextureCache()
 
 proc destroyCursorCache(target: var Sdl3Renderer) =
   for cursor in CursorKind:
@@ -695,15 +814,13 @@ proc cancelNativeMouseCapture(target: var Sdl3Renderer) =
 
 proc close*(target: var Sdl3Renderer) =
   target.clearGpuDirectCompositor()
+  target.gpuLayerColorFilter = nil
+  target.gpuLayerBlur = nil
+  target.gpuLayerShaderFilter = nil
   target.cancelNativeMouseCapture()
   target.destroyCursorCache()
-  target.destroyTextCache()
-  target.destroyImageCache()
-  target.destroyRasterSurfaceCache()
-  target.destroyRoundedTextureCache()
-  target.destroyShadowTextureCache()
-  target.destroyTransformTextureCache()
-  target.destroyStaticLayer()
+  target.destroyTextureCaches()
+  target.reportedImageEventKeys.setLen(0)
   if not target.renderer.isNil:
     SDL3.destroyRenderer(target.renderer)
     target.renderer = nil
@@ -826,6 +943,8 @@ proc toSdlCursor(cursor: CursorKind): SDL_SystemCursor =
     SDL_SYSTEM_CURSOR_MOVE
   of ckNotAllowed:
     SDL_SYSTEM_CURSOR_NOT_ALLOWED
+  of ckEwResize:
+    SDL_SYSTEM_CURSOR_EW_RESIZE
   of ckAuto, ckDefault:
     SDL_SYSTEM_CURSOR_DEFAULT
 
@@ -1076,7 +1195,16 @@ proc pollEventFromRaw(
     of SDL_EVENT_QUIT, SDL_EVENT_WINDOW_CLOSE_REQUESTED:
       event = Sdl3Event(kind: sekQuit, timestamp: raw.common.timestamp)
       return true
-    of SDL_EVENT_WINDOW_EXPOSED:
+    of SDL_EVENT_RENDER_TARGETS_RESET, SDL_EVENT_RENDER_DEVICE_RESET:
+      if raw.render.windowID != SDL3.getWindowID(target.window):
+        continue
+      if SDL_EventType(raw.`type`) == SDL_EVENT_RENDER_DEVICE_RESET:
+        target.destroyTextureCaches()
+      else:
+        target.destroyRenderTargetCaches()
+      event = Sdl3Event(kind: sekExpose, timestamp: raw.render.timestamp)
+      return true
+    of SDL_EVENT_WINDOW_EXPOSED, SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
       event = Sdl3Event(kind: sekExpose, timestamp: raw.window.timestamp)
       return true
     of SDL_EVENT_WINDOW_RESIZED, SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
@@ -1127,6 +1255,7 @@ proc pollEventFromRaw(
         timestamp: raw.motion.timestamp,
         x: raw.motion.x.float32,
         y: raw.motion.y.float32,
+        pointerButtonsDown: raw.motion.state != 0'u32,
         pointer: some(PointerData(device: pdkMouse, primary: true))
       )
       return true
@@ -1529,7 +1658,9 @@ proc scaleTextStyle(style: ComputedTextStyle; scale: float32): ComputedTextStyle
 
 proc clearImageCache*(target: var Sdl3Renderer) =
   target.destroyImageCache()
+  target.reportedImageEventKeys.setLen(0)
   target.destroyRoundedTextureCache()
+  target.invalidateStaticLayer()
 
 proc assetRoots*(target: Sdl3Renderer): seq[string] =
   target.assetResolver.roots
@@ -1561,13 +1692,10 @@ proc takeImageEvents*(target: var Sdl3Renderer): seq[Sdl3ImageEvent] =
   target.imageEvents.setLen(0)
 
 proc roundedSpan(rect: Rect; radius, centerY: float32; x1, x2: var float32): bool
-proc renderTextureClipped(target: Sdl3Renderer; texture: pointer; src, dst: SDL_FRect)
-proc renderTextureClippedWith(
-    target: Sdl3Renderer;
-    texture: pointer;
-    src, dst: SDL_FRect;
-    clips: openArray[Sdl3ClipRegion]
-)
+proc clippedHorizontalSpan(
+    clips: openArray[Sdl3ClipRegion]; centerY: float32; x1, x2: var float32
+): bool
+proc renderTextureClipped(target: var Sdl3Renderer; texture: pointer; src, dst: SDL_FRect)
 
 proc clipRegion(command: PaintCommand): Sdl3ClipRegion =
   Sdl3ClipRegion(
@@ -1637,18 +1765,7 @@ proc effectiveLogicalClip(target: Sdl3Renderer): Option[Rect] =
   for index in 1 ..< target.clipStack.len:
     result = some(result.get.intersection(target.clipStack[index].rect))
 
-proc activeLayerBounds(
-    layers: openArray[Sdl3TransformLayer];
-    scale: float32
-): Option[Rect] =
-  for index in countdown(layers.high, 0):
-    if layers[index].valid:
-      return some(rect(
-        0,
-        0,
-        layers[index].pixelWidth.float32 / scale,
-        layers[index].pixelHeight.float32 / scale
-      ))
+proc gpuDirectPixelClip(renderer: pointer; clip: SDL_Rect): Option[GpuViewport]
 
 proc gpuDirectCompositeContext(
     target: Sdl3Renderer;
@@ -1656,11 +1773,12 @@ proc gpuDirectCompositeContext(
 ): GpuDirectCompositeContext =
   let scale = max(target.pixelScale(), 0.001'f32)
   let renderTarget = SDL3.getRenderTarget(target.renderer)
+  let viewport = target.windowSize()
   result = GpuDirectCompositeContext(
     targetKind:
       if renderTarget.isNil: gdctWindow
       else: gdctOffscreen,
-    targetBounds: rect(0, 0, target.windowSize().w, target.windowSize().h),
+    targetBounds: rect(0, 0, viewport.w, viewport.h),
     clipBounds: target.effectiveLogicalClip(),
     pixelScale: scale
   )
@@ -1670,17 +1788,36 @@ proc gpuDirectCompositeContext(
         bounds: clip.rect,
         radius: clip.radius
       ))
-  if not renderTarget.isNil:
-    let layerBounds = layers.activeLayerBounds(scale)
-    if layerBounds.isSome:
-      result.targetBounds = layerBounds.get
-    elif renderTarget == target.staticLayerTexture:
-      result.targetBounds = rect(
-        0,
-        0,
-        target.staticLayerWidth.float32 / scale,
-        target.staticLayerHeight.float32 / scale
-      )
+  if renderTarget.isNil:
+    let output = target.renderOutputSize()
+    if output.w > 0 and output.h > 0:
+      result.targetPixelWidth = output.w.uint32
+      result.targetPixelHeight = output.h.uint32
+  elif renderTarget == target.staticLayerTexture:
+    result.targetBounds = rect(0, 0, target.staticLayerWidth.float32,
+      target.staticLayerHeight.float32)
+    result.targetPixelWidth = target.staticLayerPixelWidth.uint32
+    result.targetPixelHeight = target.staticLayerPixelHeight.uint32
+    if target.staticLayerDamageClip.isSome:
+      let damage = target.staticLayerDamageClip.get
+      let bounds = rect(damage.x.float32, damage.y.float32,
+        damage.w.float32, damage.h.float32)
+      result.clipBounds = some(
+        if result.clipBounds.isSome: bounds.intersection(result.clipBounds.get)
+        else: bounds)
+  else:
+    for index in countdown(layers.high, 0):
+      let layer = layers[index]
+      if layer.valid:
+        result.targetBounds = rect(0, 0,
+          layer.pixelWidth.float32 / scale, layer.pixelHeight.float32 / scale)
+        result.targetPixelWidth = layer.pixelWidth.uint32
+        result.targetPixelHeight = layer.pixelHeight.uint32
+        break
+  if result.clipBounds.isSome and result.targetPixelWidth != 0:
+    let clip = target.effectiveClipBounds()
+    if clip.isSome:
+      result.clipPixelBounds = target.renderer.gpuDirectPixelClip(clip.get)
 
 proc translated(command: PaintCommand; offset: Vec2): PaintCommand =
   result = command
@@ -1743,13 +1880,26 @@ proc acquireTransformTexture(
     target: var Sdl3Renderer;
     width, height: int
 ): tuple[texture: pointer, index: int] =
+  var oldestSource = -1
   for index in 0 ..< target.transformTextureCache.len:
-    if not target.transformTextureCache[index].inUse and
-        target.transformTextureCache[index].width == width and
-        target.transformTextureCache[index].height == height:
-      target.transformTextureCache[index].inUse = true
-      target.transformTextureCache[index].lastUsed = target.frameId
-      return (target.transformTextureCache[index].texture, index)
+    let entry = target.transformTextureCache[index]
+    if entry.inUse or entry.width != width or entry.height != height:
+      continue
+    if entry.shaderSource.isNil:
+      oldestSource = index
+      break
+    if oldestSource < 0 or entry.lastUsed < target.transformTextureCache[oldestSource].lastUsed:
+      oldestSource = index
+
+  if oldestSource >= 0 and
+      (target.transformTextureCache[oldestSource].shaderSource.isNil or
+       target.transformTextureCache.len >= maxTransformTextures or
+       target.transformTextureCacheBytes + textureBytes(width, height) >
+         target.transformTextureCacheByteLimit):
+    target.transformTextureCache[oldestSource].shaderSource = nil
+    target.transformTextureCache[oldestSource].inUse = true
+    target.transformTextureCache[oldestSource].lastUsed = target.frameId
+    return (target.transformTextureCache[oldestSource].texture, oldestSource)
 
   let texture = SDL3.createTexture(
     target.renderer,
@@ -1777,7 +1927,7 @@ proc releaseTransformTexture(target: var Sdl3Renderer; index: int) =
     target.transformTextureCache[index].inUse = false
 
 proc evictTransformTextureCacheIfNeeded(target: var Sdl3Renderer) =
-  while target.transformTextureCache.len > 64 or
+  while target.transformTextureCache.len > maxTransformTextures or
       (target.transformTextureCache.len > 1 and
         target.transformTextureCacheBytes > target.transformTextureCacheByteLimit):
     var victim = -1
@@ -1804,7 +1954,8 @@ proc beginOffscreenLayer(
     opacity: float32;
     compositeMode: LayerCompositeMode;
     padding: float32;
-    layers: var seq[Sdl3TransformLayer]
+    layers: var seq[Sdl3TransformLayer];
+    sourceCommands: openArray[PaintCommand] = []
 ) =
   for existing in layers:
     if not existing.valid:
@@ -1823,7 +1974,22 @@ proc beginOffscreenLayer(
   let scale = target.pixelScale()
   let width = max(1, int(ceil(sourceBounds.w * scale)))
   let height = max(1, int(ceil(sourceBounds.h * scale)))
-  let acquired = target.acquireTransformTexture(width, height)
+  var sourceIndex = -1
+  if sourceCommands.len > 0:
+    for index, entry in target.transformTextureCache:
+      if not entry.inUse and entry.width == width and entry.height == height and
+          entry.shaderSource.matches(sourceCommands, sourceBounds, scale,
+            target.imageCacheGeneration):
+        sourceIndex = index
+        break
+  let reused = sourceIndex >= 0
+  let acquired =
+    if reused:
+      target.transformTextureCache[sourceIndex].inUse = true
+      target.transformTextureCache[sourceIndex].lastUsed = target.frameId
+      (texture: target.transformTextureCache[sourceIndex].texture, index: sourceIndex)
+    else:
+      target.acquireTransformTexture(width, height)
   let texture = acquired.texture
   var layer = Sdl3TransformLayer(
     texture: texture,
@@ -1836,21 +2002,34 @@ proc beginOffscreenLayer(
     textureCacheIndex: acquired.index,
     opacity: clamp(opacity, 0.0'f32, 1.0'f32),
     compositeMode: compositeMode,
-    valid: not texture.isNil
+    valid: not texture.isNil,
+    hasContent: reused,
+    reusedShaderSource: reused
   )
-  layers.add layer
-  if texture.isNil:
+  if not layer.valid or not SDL3.setRenderTarget(target.renderer, texture):
+    if acquired.index >= 0:
+      target.transformTextureCache[acquired.index].shaderSource = nil
+    target.releaseTransformTexture(acquired.index)
+    for existing in layers.mitems:
+      existing.pendingShaderSource = nil
+    layers.add Sdl3TransformLayer(valid: false)
     return
 
-  discard SDL3.setRenderTarget(target.renderer, texture)
-  discard SDL3.setRenderLogicalPresentation(
+  let logicalSet = SDL3.setRenderLogicalPresentation(
     target.renderer, 0, 0, SDL_LOGICAL_PRESENTATION_DISABLED
   )
-  discard SDL3.setRenderScale(target.renderer, cfloat(scale), cfloat(scale))
+  let scaleSet = SDL3.setRenderScale(target.renderer, cfloat(scale), cfloat(scale))
   target.clipStack.setLen(0)
   target.renderer.setClip(none(SDL_Rect))
-  discard SDL3.setRenderDrawColor(target.renderer, 0, 0, 0, 0)
-  discard SDL3.renderClear(target.renderer)
+  if reused:
+    inc target.shaderSourceHits
+  else:
+    discard SDL3.setRenderDrawColor(target.renderer, 0, 0, 0, 0)
+    if SDL3.renderClear(target.renderer) and logicalSet and scaleSet and
+        sourceCommands.len > 0:
+      layer.pendingShaderSource = shaderSourceSnapshot(
+        sourceCommands, sourceBounds, scale, target.imageCacheGeneration)
+  layers.add layer
 
 proc beginTransformLayer(
     target: var Sdl3Renderer;
@@ -1869,9 +2048,11 @@ proc beginTransformLayer(
 proc beginCompositeLayer(
     target: var Sdl3Renderer;
     command: PaintCommand;
-    layers: var seq[Sdl3TransformLayer]
+    layers: var seq[Sdl3TransformLayer];
+    sourceCommands: openArray[PaintCommand] = []
 ) =
-  if not command.layerColorFilter.isNil:
+  if command.layerBlurRadius != 0 or not command.layerColorFilter.isNil or
+      command.layerShaderFilter.material.len != 0:
     let scale = target.pixelScale().float64
     let width = (ceil(command.layerBounds.x.float64 + command.layerBounds.w.float64) -
       floor(command.layerBounds.x.float64)) * scale
@@ -1882,7 +2063,7 @@ proc beginCompositeLayer(
     let bytes = ceil(width) * ceil(height) * 16.0
     if width <= 0 or height <= 0 or
         bytes.classify in {fcNan, fcInf, fcNegInf} or
-        bytes > maxLayerColorFilterBytes.float64:
+        bytes > MaxFilteredLayerBytes.float64:
       layers.add Sdl3TransformLayer(valid: false)
       return
   target.beginOffscreenLayer(
@@ -1891,9 +2072,12 @@ proc beginCompositeLayer(
     command.layerOpacity,
     command.layerCompositeMode,
     0.0'f32,
-    layers
+    layers,
+    sourceCommands
   )
   layers[^1].colorFilter = command.layerColorFilter
+  layers[^1].blurRadius = command.layerBlurRadius
+  layers[^1].shaderFilter = command.layerShaderFilter
 
 proc markTransformContent(layers: var seq[Sdl3TransformLayer]) =
   for index in countdown(layers.high, 0):
@@ -1960,6 +2144,45 @@ proc resetLayerTexture(texture: pointer) =
   discard SDL3.setTextureAlphaModFloat(texture, 1)
   discard SDL3.setTextureBlendMode(texture, sdlBlendModeBlend)
 
+type Sdl3TargetScale = object
+  x, y: float32
+  drawX, drawY: cfloat
+  outputWidth, outputHeight, logicalWidth, logicalHeight: cint
+  presentation: SDL_RendererLogicalPresentation
+
+proc readTargetScale(renderer: pointer; view: var Sdl3TargetScale): bool =
+  if not SDL3.getRenderScale(renderer, addr view.drawX, addr view.drawY) or
+      not SDL3.getCurrentRenderOutputSize(renderer, addr view.outputWidth, addr view.outputHeight) or
+      not SDL3.getRenderLogicalPresentation(
+        renderer, addr view.logicalWidth, addr view.logicalHeight, addr view.presentation):
+    return false
+  view.x = view.drawX.float32
+  view.y = view.drawY.float32
+  # SDL's scale getter excludes logical presentation. CBSS uses stretch
+  # presentation on window-sized targets and explicit scale on nested layers.
+  if view.presentation != SDL_LOGICAL_PRESENTATION_DISABLED:
+    if view.logicalWidth <= 0 or view.logicalHeight <= 0:
+      return false
+    view.x *= view.outputWidth.float32 / view.logicalWidth.float32
+    view.y *= view.outputHeight.float32 / view.logicalHeight.float32
+  view.x > 0 and view.y > 0
+
+proc pixelScissor(bounds: SDL_Rect; view: Sdl3TargetScale): SDL_Rect =
+  # SDL rounds the clip rectangle's origin and size separately.
+  rect(bounds.x.float32 * view.x, bounds.y.float32 * view.y,
+    bounds.w.float32 * view.x, bounds.h.float32 * view.y).toSdlClip
+
+proc gpuDirectPixelClip(renderer: pointer; clip: SDL_Rect): Option[GpuViewport] =
+  var view: Sdl3TargetScale
+  if not renderer.readTargetScale(view):
+    return none(GpuViewport)
+  let pixels = intersect(clip.pixelScissor(view),
+    SDL_Rect(w: view.outputWidth, h: view.outputHeight))
+  if pixels.w <= 0 or pixels.h <= 0:
+    return some(GpuViewport())
+  some(GpuViewport(x: pixels.x.uint32, y: pixels.y.uint32,
+    width: pixels.w.uint32, height: pixels.h.uint32))
+
 proc applySoftwareLayerComposite(
     target: var Sdl3Renderer;
     texture: pointer;
@@ -1982,27 +2205,26 @@ proc applySoftwareLayerComposite(
   let logicalTop = floor(min(min(origin.y, right.y), min(down.y, fourth.y)))
   let logicalRight = ceil(max(max(origin.x, right.x), max(down.x, fourth.x)))
   let logicalBottom = ceil(max(max(origin.y, right.y), max(down.y, fourth.y)))
-  var scaleX = 1.0.cfloat
-  var scaleY = 1.0.cfloat
-  discard SDL3.getRenderScale(target.renderer, addr scaleX, addr scaleY)
-  let sx = max(0.001'f32, scaleX.float32)
-  let sy = max(0.001'f32, scaleY.float32)
-  var outputWidth, outputHeight: cint
-  if not SDL3.getCurrentRenderOutputSize(
-      target.renderer, addr outputWidth, addr outputHeight):
+  var view: Sdl3TargetScale
+  if not target.renderer.readTargetScale(view):
     return false
-  let x0 = clamp(floor(logicalLeft * sx).int, 0, outputWidth.int)
-  let y0 = clamp(floor(logicalTop * sy).int, 0, outputHeight.int)
-  let x1 = clamp(ceil(logicalRight * sx).int, 0, outputWidth.int)
-  let y1 = clamp(ceil(logicalBottom * sy).int, 0, outputHeight.int)
-  if x1 <= x0 or y1 <= y0:
-    return true
+  let sx = view.x
+  let sy = view.y
 
+  let x0 = clamp(floor(logicalLeft * sx), 0'f32, view.outputWidth.float32)
+  let y0 = clamp(floor(logicalTop * sy), 0'f32, view.outputHeight.float32)
+  let x1 = clamp(ceil(logicalRight * sx), 0'f32, view.outputWidth.float32)
+  let y1 = clamp(ceil(logicalBottom * sy), 0'f32, view.outputHeight.float32)
   var destinationRect = SDL_Rect(
     x: cint(x0), y: cint(y0), w: cint(x1 - x0), h: cint(y1 - y0)
   )
-  let width = x1 - x0
-  let height = y1 - y0
+  let clip = target.effectiveClipBounds()
+  if clip.isSome:
+    destinationRect = intersect(destinationRect, clip.get.pixelScissor(view))
+  let width = destinationRect.w.int
+  let height = destinationRect.h.int
+  if width <= 0 or height <= 0:
+    return true
   var textureWidth, textureHeight: cfloat
   if not SDL3.getTextureSize(
       texture, addr textureWidth, addr textureHeight):
@@ -2024,12 +2246,13 @@ proc applySoftwareLayerComposite(
   if not SDL3.setRenderTarget(target.renderer, texture):
     return false
   let sourceSurface = SDL3.renderReadPixels(target.renderer, nil)
-  discard SDL3.setRenderTarget(target.renderer, destinationTarget)
-  target.renderer.setClip(target.effectiveClipBounds())
+  let restored = SDL3.setRenderTarget(target.renderer, destinationTarget)
   if sourceSurface.isNil:
     return false
   defer:
     SDL3.destroySurface(sourceSurface)
+  if not restored:
+    return false
 
   let destinationSurface = SDL3.renderReadPixels(
     target.renderer, addr destinationRect
@@ -2055,8 +2278,8 @@ proc applySoftwareLayerComposite(
       pixels[pixelIndex + 3] = alpha
 
       let point = vec2(
-        (x0.float32 + x.float32 + 0.5'f32) / sx,
-        (y0.float32 + y.float32 + 0.5'f32) / sy
+        (destinationRect.x.float32 + x.float32 + 0.5'f32) / sx,
+        (destinationRect.y.float32 + y.float32 + 0.5'f32) / sy
       )
       var clipped = false
       for clip in target.clipStack:
@@ -2112,14 +2335,95 @@ proc applySoftwareLayerComposite(
   if not SDL3.updateTexture(
       combined, nil, unsafeAddr pixels[0], cint(width * 4)):
     return false
-  discard SDL3.setTextureBlendMode(combined, sdlBlendModeNone)
-  var destination = SDL_FRect(
-    x: cfloat(x0.float32 / sx),
-    y: cfloat(y0.float32 / sy),
-    w: cfloat(width.float32 / sx),
-    h: cfloat(height.float32 / sy)
-  )
+  if not SDL3.setTextureBlendMode(combined, sdlBlendModeNone):
+    return false
+  # Upload to the identical pixel region; scaling a readback would resample it.
+  let scaled = sx != 1.0'f32 or sy != 1.0'f32
+  defer:
+    if scaled:
+      discard SDL3.setRenderLogicalPresentation(
+        target.renderer, view.logicalWidth, view.logicalHeight, view.presentation)
+      discard SDL3.setRenderScale(target.renderer, view.drawX, view.drawY)
+      target.renderer.setClip(clip)
+  if scaled and (
+      not SDL3.setRenderLogicalPresentation(
+        target.renderer, 0, 0, SDL_LOGICAL_PRESENTATION_DISABLED) or
+      not SDL3.setRenderScale(target.renderer, 1, 1) or
+      not SDL3.setRenderClipRect(target.renderer, nil)):
+    return false
+  var destination = SDL_FRect(x: destinationRect.x.cfloat, y: destinationRect.y.cfloat,
+    w: width.cfloat, h: height.cfloat)
   result = SDL3.renderTexture(target.renderer, combined, nil, addr destination)
+
+iterator roundedPixelScissors(
+    clips: openArray[Sdl3ClipRegion];
+    clip: Option[SDL_Rect];
+    view: Sdl3TargetScale;
+    minimumY, maximumY: float32
+): SDL_Rect =
+  var limit = SDL_Rect(w: view.outputWidth, h: view.outputHeight)
+  if clip.isSome:
+    limit = intersect(limit, clip.get.pixelScissor(view))
+  if limit.w > 0 and limit.h > 0:
+    let firstRow = clamp(floor(minimumY * view.y), limit.y.float32,
+      (limit.y + limit.h).float32).cint
+    let endRow = clamp(ceil(maximumY * view.y), limit.y.float32,
+      (limit.y + limit.h).float32).cint
+    # Coalesce rows with the same pixel clip, including the flat middle.
+    var band: SDL_Rect
+    for row in firstRow .. endRow:
+      var left = limit.x.float32 / view.x
+      var right = (limit.x + limit.w).float32 / view.x
+      var next = SDL_Rect(y: row, h: 1)
+      let centerY = (row.float32 + 0.5'f32) / view.y
+      if row < endRow and clips.clippedHorizontalSpan(centerY, left, right):
+        next.x = ceil(left * view.x - 0.5'f32).cint
+        next.w = ceil(right * view.x - 0.5'f32).cint - next.x
+      if band.h > 0 and band.x == next.x and band.w == next.w:
+        inc band.h
+        continue
+      if band.w > 0:
+        yield band
+      band = next
+
+proc usePixelCoordinates(renderer: pointer; view: Sdl3TargetScale): bool =
+  (view.x == 1.0'f32 and view.y == 1.0'f32) or (
+    SDL3.setRenderLogicalPresentation(renderer, 0, 0, SDL_LOGICAL_PRESENTATION_DISABLED) and
+    SDL3.setRenderScale(renderer, 1, 1))
+
+proc restoreDrawCoordinates(renderer: pointer; view: Sdl3TargetScale; clip: Option[SDL_Rect]) =
+  if view.x != 1.0'f32 or view.y != 1.0'f32:
+    discard SDL3.setRenderLogicalPresentation(
+      renderer, view.logicalWidth, view.logicalHeight, view.presentation)
+    discard SDL3.setRenderScale(renderer, view.drawX, view.drawY)
+  renderer.setClip(clip)
+
+proc renderRoundedAffineTexture(
+    target: Sdl3Renderer;
+    texture: pointer;
+    source: var SDL_FRect;
+    origin, right, down: Vec2
+) =
+  let renderer = target.renderer
+  var view: Sdl3TargetScale
+  if not renderer.readTargetScale(view):
+    return
+  let clip = target.effectiveClipBounds()
+  defer: renderer.restoreDrawCoordinates(view, clip)
+  if not renderer.usePixelCoordinates(view):
+    return
+  let lastY = right.y + down.y - origin.y
+  let minimumY = min(min(origin.y, right.y), min(down.y, lastY))
+  let maximumY = max(max(origin.y, right.y), max(down.y, lastY))
+  var pixelOrigin = SDL_FPoint(x: cfloat(origin.x * view.x), y: cfloat(origin.y * view.y))
+  var pixelRight = SDL_FPoint(x: cfloat(right.x * view.x), y: cfloat(right.y * view.y))
+  var pixelDown = SDL_FPoint(x: cfloat(down.x * view.x), y: cfloat(down.y * view.y))
+  for scissor in roundedPixelScissors(target.clipStack, clip, view, minimumY, maximumY):
+    var band = scissor
+    if not SDL3.setRenderClipRect(renderer, addr band) or
+        not SDL3.renderTextureAffine(renderer, texture, addr source,
+          addr pixelOrigin, addr pixelRight, addr pixelDown):
+      return
 
 proc renderAffineLayer(
     target: var Sdl3Renderer;
@@ -2135,139 +2439,55 @@ proc renderAffineLayer(
       texture, source, origin, right, down, opacity, compositeMode
     )
     return
-  if not target.hasRoundedClip():
-    var sdlOrigin = SDL_FPoint(x: cfloat(origin.x), y: cfloat(origin.y))
-    var sdlRight = SDL_FPoint(x: cfloat(right.x), y: cfloat(right.y))
-    var sdlDown = SDL_FPoint(x: cfloat(down.x), y: cfloat(down.y))
-    let configured = texture.configureLayerTexture(
-      opacity, compositeMode, premultiplied
-    )
-    if configured:
-      discard SDL3.renderTextureAffine(
-        target.renderer, texture, addr source,
-        addr sdlOrigin, addr sdlRight, addr sdlDown
-      )
-    elif compositeMode == lcmDestinationIn:
+
+  defer: texture.resetLayerTexture()
+  if not texture.configureLayerTexture(opacity, compositeMode, premultiplied):
+    if compositeMode == lcmDestinationIn:
       discard target.applySoftwareLayerComposite(
         texture, source, origin, right, down, opacity, compositeMode
       )
-    texture.resetLayerTexture()
     return
-
-  let fourth = vec2(right.x + down.x - origin.x, right.y + down.y - origin.y)
-  let left = floor(min(min(origin.x, right.x), min(down.x, fourth.x))) - 1.0'f32
-  let top = floor(min(min(origin.y, right.y), min(down.y, fourth.y))) - 1.0'f32
-  let bounds = rect(
-    left,
-    top,
-    ceil(max(max(origin.x, right.x), max(down.x, fourth.x))) - left + 1.0'f32,
-    ceil(max(max(origin.y, right.y), max(down.y, fourth.y))) - top + 1.0'f32
-  )
-  let scale = target.pixelScale()
-  let width = max(1, int(ceil(bounds.w * scale)))
-  let height = max(1, int(ceil(bounds.h * scale)))
-  let clipped = target.acquireTransformTexture(width, height)
-  let clippedTexture = clipped.texture
-  if clippedTexture.isNil:
+  if target.hasRoundedClip():
+    target.renderRoundedAffineTexture(texture, source, origin, right, down)
+  else:
     var sdlOrigin = SDL_FPoint(x: cfloat(origin.x), y: cfloat(origin.y))
     var sdlRight = SDL_FPoint(x: cfloat(right.x), y: cfloat(right.y))
     var sdlDown = SDL_FPoint(x: cfloat(down.x), y: cfloat(down.y))
-    let configured = texture.configureLayerTexture(
-      opacity, compositeMode, premultiplied
-    )
-    if configured:
-      discard SDL3.renderTextureAffine(
-        target.renderer, texture, addr source,
-        addr sdlOrigin, addr sdlRight, addr sdlDown
-      )
-    elif compositeMode == lcmDestinationIn:
-      discard target.applySoftwareLayerComposite(
-        texture, source, origin, right, down, opacity, compositeMode
-      )
-    texture.resetLayerTexture()
-    return
-
-  let previousTarget = SDL3.getRenderTarget(target.renderer)
-  discard SDL3.setRenderTarget(target.renderer, clippedTexture)
-  discard SDL3.setRenderLogicalPresentation(
-    target.renderer, 0, 0, SDL_LOGICAL_PRESENTATION_DISABLED
-  )
-  discard SDL3.setRenderScale(target.renderer, cfloat(scale), cfloat(scale))
-  target.renderer.setClip(none(SDL_Rect))
-  discard SDL3.setRenderDrawColor(target.renderer, 0, 0, 0, 0)
-  discard SDL3.renderClear(target.renderer)
-
-  var localOrigin = SDL_FPoint(
-    x: cfloat(origin.x - bounds.x), y: cfloat(origin.y - bounds.y)
-  )
-  var localRight = SDL_FPoint(
-    x: cfloat(right.x - bounds.x), y: cfloat(right.y - bounds.y)
-  )
-  var localDown = SDL_FPoint(
-    x: cfloat(down.x - bounds.x), y: cfloat(down.y - bounds.y)
-  )
-  discard texture.configureLayerTexture(
-    1.0'f32, lcmSourceOver, premultiplied
-  )
-  discard SDL3.renderTextureAffine(
-    target.renderer, texture, addr source,
-    addr localOrigin, addr localRight, addr localDown
-  )
-  texture.resetLayerTexture()
-
-  discard SDL3.setRenderTarget(target.renderer, previousTarget)
-  target.renderer.setClip(target.effectiveClipBounds())
-  var clippedSource = SDL_FRect(
-    x: 0, y: 0, w: cfloat(width), h: cfloat(height)
-  )
-  var destination = bounds.toSdl
-  let configured = clippedTexture.configureLayerTexture(
-    opacity, compositeMode, premultiplied
-  )
-  if configured:
-    target.renderTextureClippedWith(
-      clippedTexture, clippedSource, destination, target.clipStack
-    )
-  elif compositeMode == lcmDestinationIn:
-    discard target.applySoftwareLayerComposite(
-      clippedTexture, clippedSource,
-      vec2(bounds.x, bounds.y),
-      vec2(bounds.x + bounds.w, bounds.y),
-      vec2(bounds.x, bounds.y + bounds.h),
-      opacity, compositeMode
-    )
-  clippedTexture.resetLayerTexture()
-  target.releaseTransformTexture(clipped.index)
+    discard SDL3.renderTextureAffine(target.renderer, texture, addr source,
+      addr sdlOrigin, addr sdlRight, addr sdlDown)
 
 proc filteredLayerTexture(
     target: var Sdl3Renderer;
     layer: Sdl3TransformLayer
 ): pointer =
   # Called while the isolated layer is still the current render target.
-  let surface = SDL3.renderReadPixels(target.renderer, nil)
-  if surface.isNil:
-    return nil
-  defer: SDL3.destroySurface(surface)
   var pixels = newSeq[uint8](layer.pixelWidth * layer.pixelHeight * 4)
-  for y in 0 ..< layer.pixelHeight:
-    for x in 0 ..< layer.pixelWidth:
-      var red, green, blue, alpha: uint8
-      if not SDL3.readSurfacePixel(
-          surface, cint(x), cint(y), addr red, addr green, addr blue, addr alpha):
-        return nil
-      # Render-target RGB is premultiplied. Convert to straight sRGB for the
-      # shared matrix, then use the encoding expected by the layer compositor.
-      let divisor = max(1.0'f32, alpha.float32)
+  block:
+    let surface = SDL3.renderReadPixels(target.renderer, nil)
+    if surface.isNil:
+      return nil
+    defer: SDL3.destroySurface(surface)
+    for y in 0 ..< layer.pixelHeight:
+      for x in 0 ..< layer.pixelWidth:
+        let offset = (y * layer.pixelWidth + x) * 4
+        if not SDL3.readSurfacePixel(surface, cint(x), cint(y),
+            addr pixels[offset], addr pixels[offset + 1],
+            addr pixels[offset + 2], addr pixels[offset + 3]):
+          return nil
+  if layer.blurRadius != 0:
+    pixels.blurPremultipliedRgba8(layer.pixelWidth, layer.pixelHeight, layer.blurRadius)
+  else:
+    for offset in countup(0, pixels.high, 4):
+      # The matrix consumes straight sRGB. Restore premultiplied RGB before
+      # composing the result with the parent.
+      let alpha = pixels[offset + 3].float32
+      let divisor = max(1.0'f32, alpha)
       let filtered = layer.colorFilter.applyLayerColorFilter(rgba(
-        red.float32 / divisor, green.float32 / divisor, blue.float32 / divisor,
-        alpha.float32 / 255.0'f32
-      ))
-      let multiplier = alpha.float32
-      let offset = (y * layer.pixelWidth + x) * 4
-      pixels[offset] = uint8(clamp(round(filtered.r * multiplier).int, 0, 255))
-      pixels[offset + 1] = uint8(clamp(round(filtered.g * multiplier).int, 0, 255))
-      pixels[offset + 2] = uint8(clamp(round(filtered.b * multiplier).int, 0, 255))
-      pixels[offset + 3] = alpha
+        pixels[offset].float32 / divisor, pixels[offset + 1].float32 / divisor,
+        pixels[offset + 2].float32 / divisor, alpha / 255.0'f32))
+      pixels[offset] = uint8(clamp(round(filtered.r * alpha).int, 0, 255))
+      pixels[offset + 1] = uint8(clamp(round(filtered.g * alpha).int, 0, 255))
+      pixels[offset + 2] = uint8(clamp(round(filtered.b * alpha).int, 0, 255))
   result = SDL3.createTexture(
     target.renderer, SDL_PIXELFORMAT_RGBA32, sdlTextureAccessTarget,
     cint(layer.pixelWidth), cint(layer.pixelHeight)
@@ -2279,6 +2499,59 @@ proc filteredLayerTexture(
     return nil
   discard SDL3.setTextureScaleMode(result, SDL_SCALEMODE_LINEAR)
 
+proc gpuFilteredLayerTexture(
+    target: var Sdl3Renderer; layer: Sdl3TransformLayer
+): tuple[texture: pointer, index: int] =
+  result = (nil, -1)
+  let blur = layer.blurRadius != 0
+  let shader = layer.shaderFilter.material.len != 0
+  if (shader and target.gpuLayerShaderFilter.isNil) or
+      (not shader and blur and target.gpuLayerBlur.isNil) or
+      (not shader and not blur and target.gpuLayerColorFilter.isNil):
+    return
+  let destination = target.acquireTransformTexture(layer.pixelWidth, layer.pixelHeight)
+  if destination.texture.isNil:
+    return
+  defer:
+    if result.texture.isNil:
+      target.releaseTransformTexture(destination.index)
+  let applied =
+    if shader: target.gpuLayerShaderFilter(target.renderer, destination.texture, layer.shaderFilter)
+    elif blur: target.gpuLayerBlur(target.renderer, destination.texture, layer.blurRadius)
+    else: target.gpuLayerColorFilter(target.renderer, destination.texture, layer.colorFilter)
+  if applied:
+    result = destination
+
+proc shaderSourceResourcesReady(
+    target: Sdl3Renderer; snapshot: Sdl3ShaderSourceSnapshot
+): bool =
+  if snapshot.usesImages and snapshot.imageGeneration != target.imageCacheGeneration:
+    return false
+  for index, command in snapshot.commands:
+    case command.kind
+    of pcDrawImage:
+      var ready = false
+      for index in target.imageCacheIndex.getOrDefault(hash(command.imageSource)):
+        if target.imageCache[index].source == command.imageSource:
+          ready = true
+          break
+      if not ready:
+        return false
+    of pcDrawRasterSurface:
+      let raster = snapshot.rasters[index]
+      if raster.id == 0:
+        continue
+      var ready = false
+      for entry in target.rasterSurfaceCache:
+        if entry.surfaceId == raster.id and entry.revision == raster.revision:
+          ready = true
+          break
+      if not ready:
+        return false
+    else:
+      discard
+  true
+
 proc endTransformLayer(
     target: var Sdl3Renderer;
     layers: var seq[Sdl3TransformLayer]
@@ -2288,20 +2561,36 @@ proc endTransformLayer(
   let layer = layers.pop()
   if not layer.valid:
     return
+  if layer.hasContent and not layer.pendingShaderSource.isNil and
+      SDL3.getRenderTarget(target.renderer) == layer.texture and
+      target.shaderSourceResourcesReady(layer.pendingShaderSource):
+    target.transformTextureCache[layer.textureCacheIndex].shaderSource =
+      layer.pendingShaderSource
+    inc target.shaderSourceBuilds
 
-  let filtered =
-    if layer.colorFilter.isNil: nil
-    else: target.filteredLayerTexture(layer)
+  var filtered: pointer
+  var filteredCacheIndex = -1
+  let cpuFilter = layer.blurRadius != 0 or not layer.colorFilter.isNil
+  let usesShader = layer.shaderFilter.material.len != 0
+  let paintsLayer = layer.hasContent or layer.compositeMode in {lcmCopy, lcmDestinationIn}
   defer:
-    if not filtered.isNil:
+    if filteredCacheIndex >= 0:
+      target.releaseTransformTexture(filteredCacheIndex)
+    elif not filtered.isNil:
       SDL3.destroyTexture(filtered)
     target.releaseTransformTexture(layer.textureCacheIndex)
-  discard SDL3.setRenderTarget(target.renderer, layer.previousTarget)
-  target.clipStack = layer.previousClips
-  target.renderer.setClip(target.effectiveClipBounds())
-  if not layer.colorFilter.isNil and filtered.isNil:
+  try:
+    if paintsLayer and (cpuFilter or usesShader):
+      (filtered, filteredCacheIndex) = target.gpuFilteredLayerTexture(layer)
+      if filtered.isNil and cpuFilter:
+        filtered = target.filteredLayerTexture(layer)
+  finally:
+    discard SDL3.setRenderTarget(target.renderer, layer.previousTarget)
+    target.clipStack = layer.previousClips
+    target.renderer.setClip(target.effectiveClipBounds())
+  if cpuFilter and filtered.isNil:
     return
-  if layer.hasContent or layer.compositeMode in {lcmCopy, lcmDestinationIn}:
+  if paintsLayer:
     let destinationOffset = layers.activeTransformOffset()
     let topLeft = layer.transform.transformPoint(
       vec2(layer.sourceBounds.x, layer.sourceBounds.y)
@@ -2346,7 +2635,7 @@ proc clippedHorizontalSpan(clips: openArray[Sdl3ClipRegion]; centerY: float32; x
 proc clippedHorizontalSpan(target: Sdl3Renderer; centerY: float32; x1, x2: var float32): bool =
   target.clipStack.clippedHorizontalSpan(centerY, x1, x2)
 
-proc drawTextTexture(target: Sdl3Renderer; command: PaintCommand; entry: Sdl3TextCacheEntry) =
+proc drawTextTexture(target: var Sdl3Renderer; command: PaintCommand; entry: Sdl3TextCacheEntry) =
   let scale =
     if entry.scale > 0: entry.scale
     else: 1.0'f32
@@ -2412,10 +2701,13 @@ proc roundedSpan(rect: Rect; radius, centerY: float32; x1, x2: var float32): boo
   x2 = rect.x + rect.w - inset
   x2 > x1
 
-proc fillHorizontal(target: Sdl3Renderer; x1, x2, y: float32; color: Color) =
-  var left = x1
-  var right = x2
-  if not target.clippedHorizontalSpan(y + 0.5'f32, left, right):
+proc fillHorizontalSpan(
+    renderer: pointer;
+    left, right, y: float32;
+    color: Color;
+    height = 1.0'f32
+) =
+  if right <= left:
     return
   let startPixel = int(floor(left))
   let endPixel = int(floor(right))
@@ -2425,44 +2717,89 @@ proc fillHorizontal(target: Sdl3Renderer; x1, x2, y: float32; color: Color) =
   if startPixel == endPixel:
     let coverage = min(1.0'f32, max(0.0'f32, right - left))
     if coverage > 0.001'f32:
-      target.renderer.setColor(color, coverage)
-      var edge = SDL_FRect(x: cfloat(startPixel.float32), y: cfloat(y), w: cfloat(1.0'f32), h: cfloat(1.0'f32))
-      discard SDL3.renderFillRect(target.renderer, addr edge)
+      renderer.setColor(color, coverage)
+      var edge = SDL_FRect(x: cfloat(startPixel.float32), y: cfloat(y), w: cfloat(1.0'f32), h: height)
+      discard SDL3.renderFillRect(renderer, addr edge)
     return
 
   if mainRight > mainLeft:
-    target.renderer.setColor(color)
-    var line = SDL_FRect(x: cfloat(mainLeft), y: cfloat(y), w: cfloat(mainRight - mainLeft), h: cfloat(1.0'f32))
-    discard SDL3.renderFillRect(target.renderer, addr line)
+    renderer.setColor(color)
+    var line = SDL_FRect(x: cfloat(mainLeft), y: cfloat(y), w: cfloat(mainRight - mainLeft), h: height)
+    discard SDL3.renderFillRect(renderer, addr line)
 
   let leftCoverage = min(1.0'f32, max(0.0'f32, ceil(left) - left))
   if leftCoverage > 0.001'f32:
-    target.renderer.setColor(color, leftCoverage)
-    var edge = SDL_FRect(x: cfloat(startPixel.float32), y: cfloat(y), w: cfloat(1.0'f32), h: cfloat(1.0'f32))
-    discard SDL3.renderFillRect(target.renderer, addr edge)
+    renderer.setColor(color, leftCoverage)
+    var edge = SDL_FRect(x: cfloat(startPixel.float32), y: cfloat(y), w: cfloat(1.0'f32), h: height)
+    discard SDL3.renderFillRect(renderer, addr edge)
 
   let rightCoverage = min(1.0'f32, max(0.0'f32, right - floor(right)))
   if rightCoverage > 0.001'f32 and endPixel != startPixel:
-    target.renderer.setColor(color, rightCoverage)
-    var edge = SDL_FRect(x: cfloat(endPixel.float32), y: cfloat(y), w: cfloat(1.0'f32), h: cfloat(1.0'f32))
-    discard SDL3.renderFillRect(target.renderer, addr edge)
+    renderer.setColor(color, rightCoverage)
+    var edge = SDL_FRect(x: cfloat(endPixel.float32), y: cfloat(y), w: cfloat(1.0'f32), h: height)
+    discard SDL3.renderFillRect(renderer, addr edge)
 
 proc fillRoundedRect(target: Sdl3Renderer; rect: Rect; radius: float32; color: Color) =
   if rect.w <= 0 or rect.h <= 0:
     return
+  let renderer = target.renderer
   let r = rect.clampedRadius(radius)
   if r <= 0.001'f32 and not target.hasRoundedClip():
-    target.renderer.setColor(color)
+    renderer.setColor(color)
     var sdlRect = rect.toSdl
-    discard SDL3.renderFillRect(target.renderer, addr sdlRect)
+    discard SDL3.renderFillRect(renderer, addr sdlRect)
     return
-  let yStart = int(floor(rect.y))
-  let yEnd = int(ceil(rect.y + rect.h)) - 1
-  for y in yStart .. yEnd:
-    let centerY = y.float32 + 0.5'f32
-    var x1, x2: float32
-    if roundedSpan(rect, r, centerY, x1, x2):
-      target.fillHorizontal(x1, x2, y.float32, color)
+
+  var view: Sdl3TargetScale
+  if not renderer.readTargetScale(view):
+    return
+  let clip = target.effectiveClipBounds()
+  defer: renderer.restoreDrawCoordinates(view, clip)
+  if not renderer.usePixelCoordinates(view):
+    return
+
+  if r <= 0.001'f32:
+    # Preserve SDL's software rectangle rounding. Accelerated targets use
+    # half-open pixel coverage so flipping a texture target cannot add a row.
+    renderer.setColor(color)
+    var destination = SDL_FRect(x: cfloat(rect.x * view.x), y: cfloat(rect.y * view.y),
+      w: cfloat(rect.w * view.x), h: cfloat(rect.h * view.y))
+    if target.supportsPremultipliedBlend():
+      let right = ceil((rect.x + rect.w) * view.x - 0.5'f32)
+      let bottom = ceil((rect.y + rect.h) * view.y - 0.5'f32)
+      destination.x = ceil(destination.x - 0.5'f32)
+      destination.y = ceil(destination.y - 0.5'f32)
+      destination.w = right - destination.x
+      destination.h = bottom - destination.y
+      if destination.w <= 0 or destination.h <= 0:
+        return
+    for scissor in roundedPixelScissors(target.clipStack, clip, view, rect.y, rect.y + rect.h):
+      var band = scissor
+      if not SDL3.setRenderClipRect(renderer, addr band) or
+          not SDL3.renderFillRect(renderer, addr destination):
+        return
+    return
+
+  # Apply the inherited clip in physical pixels and keep coverage on the
+  # shape's own curved edges. Paint the constant middle of a band at once.
+  if not SDL3.setRenderClipRect(renderer, nil):
+    return
+  let middleStart = ceil((rect.y + r) * view.y - 0.5'f32)
+  let middleEnd = ceil((rect.y + rect.h - r) * view.y - 0.5'f32)
+  for band in roundedPixelScissors(target.clipStack, clip, view, rect.y, rect.y + rect.h):
+    let bottom = band.y + band.h
+    var row = band.y
+    while row < bottom:
+      let centerY = (row.float32 + 0.5'f32) / view.y
+      var x1, x2: float32
+      var height = 1.cint
+      if roundedSpan(rect, r, centerY, x1, x2):
+        if row.float32 >= middleStart and row.float32 < middleEnd:
+          height = min(bottom.float32, middleEnd).cint - row
+        let left = max(x1 * view.x, band.x.float32)
+        let right = min(x2 * view.x, (band.x + band.w).float32)
+        renderer.fillHorizontalSpan(left, right, row.float32, color, height.float32)
+      row += height
 
 proc cacheFloat(value: float32): string =
   $(round(value * 100.0'f32) / 100.0'f32)
@@ -2671,6 +3008,142 @@ proc firstRepeatedTile(anchor, extent, visibleStart: float32): float32 =
 proc repeatedGradientCoordinate(value, start, extent: float32): float32 =
   start + (value - start) - floor((value - start) / extent) * extent
 
+proc drawWrappedGradientTiles(
+    target: Sdl3Renderer;
+    texture: pointer;
+    source, destination: SDL_FRect;
+    tileScale: cfloat;
+    view: Sdl3TargetScale;
+    clip: Option[SDL_Rect]
+): bool =
+  let renderer = target.renderer
+  let pixelLeft = destination.x * view.x
+  let pixelTop = destination.y * view.y
+  let pixelRight = (destination.x + destination.w) * view.x
+  let pixelBottom = (destination.y + destination.h) * view.y
+  if pixelRight <= pixelLeft or pixelBottom <= pixelTop:
+    return true
+  # Use the same half-open coverage on the window and texture targets. A
+  # fractional edge through a pixel center can rasterize differently when
+  # OpenGL flips the target. Adjust UVs to keep the original sample phase.
+  let left = ceil(pixelLeft - 0.5'f32)
+  let top = ceil(pixelTop - 0.5'f32)
+  let right = ceil(pixelRight - 0.5'f32)
+  let bottom = ceil(pixelBottom - 0.5'f32)
+  if right <= left or bottom <= top:
+    return true
+  let u = destination.w / (source.w * tileScale)
+  let v = destination.h / (source.h * tileScale)
+  let u0 = ((left - pixelLeft) / (pixelRight - pixelLeft)) * u
+  let u1 = ((right - pixelLeft) / (pixelRight - pixelLeft)) * u
+  let v0 = ((top - pixelTop) / (pixelBottom - pixelTop)) * v
+  let v1 = ((bottom - pixelTop) / (pixelBottom - pixelTop)) * v
+
+  var previousU, previousV: SDL_TextureAddressMode
+  if not SDL3.getRenderTextureAddressMode(renderer, addr previousU, addr previousV):
+    return false
+  defer:
+    discard SDL3.setRenderTextureAddressMode(renderer, previousU, previousV)
+    renderer.restoreDrawCoordinates(view, clip)
+  if not renderer.usePixelCoordinates(view) or
+      not SDL3.setRenderTextureAddressMode(
+        renderer, SDL_TEXTURE_ADDRESS_WRAP, SDL_TEXTURE_ADDRESS_WRAP):
+    return false
+
+  # Match SDL_RenderTextureTiled's full-texture wrap. Every band uses the
+  # same quad and UVs so the filter and tile origin survive clipping.
+  var xy = [left, top, right, top, right, bottom, left, bottom]
+  var uv = [u0, v0, u1, v0, u1, v1, u0, v1]
+  var color = SDL_FColor(r: 1, g: 1, b: 1, a: 1)
+  var indices = [0.cint, 1, 2, 0, 2, 3]
+  let stride = cint(2 * sizeof(cfloat))
+  template drawQuad(): bool =
+    SDL3.renderGeometryRaw(renderer, texture, addr xy[0], stride,
+      addr color, 0, addr uv[0], stride, 4, addr indices[0], 6, cint(sizeof(cint)))
+  if not target.hasRoundedClip():
+    renderer.setClip(if clip.isSome: some(clip.get.pixelScissor(view)) else: clip)
+    return drawQuad()
+
+  for scissor in roundedPixelScissors(target.clipStack, clip, view,
+      destination.y, destination.y + destination.h):
+    var band = scissor
+    if not SDL3.setRenderClipRect(renderer, addr band) or not drawQuad():
+      return result
+    result = true
+  return true
+
+proc drawGradientTiles(
+    target: var Sdl3Renderer;
+    texture: pointer;
+    source, destination: var SDL_FRect;
+    tileScale: cfloat
+): bool =
+  let renderer = target.renderer
+  var view: Sdl3TargetScale
+  if not renderer.readTargetScale(view):
+    return false
+  let clip = target.effectiveClipBounds()
+  if target.supportsPremultipliedBlend() and SDL3.getBooleanProperty(
+      SDL3.getRendererProperties(renderer), "SDL.renderer.texture_wrapping", false) and
+      target.drawWrappedGradientTiles(texture, source, destination, tileScale, view, clip):
+    return true
+  if not target.hasRoundedClip():
+    return SDL3.renderTextureTiled(renderer, texture, addr source, tileScale, addr destination)
+  var limit = SDL_Rect(w: view.outputWidth, h: view.outputHeight)
+  if clip.isSome:
+    limit = intersect(limit, clip.get.pixelScissor(view))
+  if limit.w <= 0 or limit.h <= 0:
+    return true
+
+  # Keep the destination origin and scale used by SDL's regular tiled draw.
+  # The scratch target only needs to reach the visible clip's far edge.
+  let width = int(limit.x + limit.w)
+  let height = int(limit.y + limit.h)
+  if textureBytes(width, height) > target.transformTextureCacheByteLimit:
+    return false
+  let scratch = target.acquireTransformTexture(width, height)
+  if scratch.texture.isNil:
+    return false
+  defer: target.releaseTransformTexture(scratch.index)
+
+  var drawColor: SDL_FColor
+  if not SDL3.getRenderDrawColorFloat(renderer, addr drawColor.r,
+      addr drawColor.g, addr drawColor.b, addr drawColor.a):
+    return false
+  defer: discard SDL3.setRenderDrawColorFloat(
+    renderer, drawColor.r, drawColor.g, drawColor.b, drawColor.a)
+  let previousTarget = SDL3.getRenderTarget(renderer)
+  let prepared = SDL3.setRenderTarget(renderer, scratch.texture) and
+    SDL3.setRenderLogicalPresentation(renderer, 0, 0, SDL_LOGICAL_PRESENTATION_DISABLED) and
+    SDL3.setRenderScale(renderer, view.x.cfloat, view.y.cfloat) and
+    SDL3.setRenderDrawColor(renderer, 0, 0, 0, 0) and
+    SDL3.renderClear(renderer) and
+    SDL3.setTextureBlendMode(texture, sdlBlendModeNone)
+  var painted = false
+  if prepared:
+    renderer.setClip(clip)
+    painted = SDL3.renderTextureTiled(renderer, texture, addr source,
+      tileScale, addr destination)
+    discard SDL3.setTextureBlendMode(texture, sdlBlendModeBlend)
+  if not SDL3.setRenderTarget(renderer, previousTarget):
+    return true
+  if not painted:
+    return false
+
+  # Copy each output pixel once with its original alpha. The saved scissor
+  # includes retained damage as well as the logical clip stack.
+  defer: renderer.restoreDrawCoordinates(view, clip)
+  if not renderer.usePixelCoordinates(view) or not SDL3.setRenderClipRect(renderer, nil):
+    return false
+  for band in roundedPixelScissors(target.clipStack, clip, view,
+      destination.y, destination.y + destination.h):
+    var pixels = SDL_FRect(x: band.x.cfloat, y: band.y.cfloat,
+      w: band.w.cfloat, h: band.h.cfloat)
+    if not SDL3.renderTexture(renderer, scratch.texture, addr pixels, addr pixels):
+      return result
+    result = true
+  return true
+
 proc fillLinearGradientPatternPixels(
     target: Sdl3Renderer;
     tileRect, paintRect: Rect;
@@ -2781,11 +3254,12 @@ proc fillLinearGradientPattern(
     bounds: clipRect.toSdlClip
   )
   target.renderer.setClip(target.effectiveClipBounds())
+  defer:
+    target.clipStack.setLen(clipDepth)
+    target.renderer.setClip(target.effectiveClipBounds())
 
   if gradient.stops.len == 1:
     target.fillRoundedRect(paintRect, 0, gradient.stops[0].color)
-    target.clipStack.setLen(clipDepth)
-    target.renderer.setClip(target.effectiveClipBounds())
     return
 
   if repeat != bgNoRepeat:
@@ -2810,36 +3284,10 @@ proc fillLinearGradientPattern(
         w: cfloat(paintRect.x + paintRect.w - firstX),
         h: cfloat(paintRect.y + paintRect.h - firstY)
       )
-      if target.hasRoundedClip():
-        let yStart = int(floor(paintRect.y))
-        let yEnd = int(ceil(paintRect.y + paintRect.h)) - 1
-        for row in yStart .. yEnd:
-          let centerY = row.float32 + 0.5'f32
-          var left = paintRect.x
-          var right = paintRect.x + paintRect.w
-          if not target.clippedHorizontalSpan(centerY, left, right):
-            continue
-          target.renderer.setClip(some(rect(
-            left, row.float32, max(0.0'f32, right - left), 1
-          ).toSdlClip))
-          discard SDL3.renderTextureTiled(
-            target.renderer,
-            textureEntry.get.texture,
-            addr source,
-            cfloat(1.0'f32 / max(0.001'f32, scale)),
-            addr destination
-          )
-      else:
-        discard SDL3.renderTextureTiled(
-          target.renderer,
-          textureEntry.get.texture,
-          addr source,
-          cfloat(1.0'f32 / max(0.001'f32, scale)),
-          addr destination
-        )
-      target.clipStack.setLen(clipDepth)
-      target.renderer.setClip(target.effectiveClipBounds())
-      return
+      let tileScale = cfloat(1.0'f32 / max(0.001'f32, scale))
+      if target.drawGradientTiles(textureEntry.get.texture,
+          source, destination, tileScale):
+        return
 
   if repeat == bgNoRepeat:
     target.fillLinearGradient(tileRect, gradient, 0)
@@ -2848,27 +3296,35 @@ proc fillLinearGradientPattern(
       tileRect, paintRect, gradient, repeat
     )
 
-  target.clipStack.setLen(clipDepth)
-  target.renderer.setClip(target.effectiveClipBounds())
+proc fillBorderSpan(
+    renderer: pointer;
+    left, right, holeLeft, holeRight, y, height: float32;
+    color: Color
+) =
+  let gapLeft = max(left, holeLeft)
+  let gapRight = min(right, holeRight)
+  if gapRight <= gapLeft:
+    renderer.fillHorizontalSpan(left, right, y, color, height)
+    return
+
+  let gapPixel = floor(gapLeft)
+  if gapPixel == floor(gapRight):
+    # Both sides of a subpixel hole can touch the same pixel. Sum their
+    # coverage before blending so the border applies source-over once.
+    let coverage = min(right, gapPixel + 1.0'f32) - max(left, gapPixel) -
+      (gapRight - gapLeft)
+    renderer.fillHorizontalSpan(left, gapPixel, y, color, height)
+    renderer.fillHorizontalSpan(gapPixel, gapPixel + coverage, y, color, height)
+    renderer.fillHorizontalSpan(gapPixel + 1.0'f32, right, y, color, height)
+  else:
+    renderer.fillHorizontalSpan(left, gapLeft, y, color, height)
+    renderer.fillHorizontalSpan(gapRight, right, y, color, height)
 
 proc strokeRoundedRect(target: Sdl3Renderer; rect: Rect; radius, width: float32; color: Color) =
   if rect.w <= 0 or rect.h <= 0:
     return
   let strokeWidth = max(1.0'f32, width)
   let outerRadius = rect.clampedRadius(radius)
-  if outerRadius <= 0.001'f32 and not target.hasRoundedClip():
-    target.renderer.setColor(color)
-    let lines = max(1, int(round(strokeWidth)))
-    for offset in 0 ..< lines:
-      var sdlRect = Rect(
-        x: rect.x + offset.float32,
-        y: rect.y + offset.float32,
-        w: max(0.0'f32, rect.w - offset.float32 * 2.0'f32),
-        h: max(0.0'f32, rect.h - offset.float32 * 2.0'f32)
-      ).toSdl
-      discard SDL3.renderRect(target.renderer, addr sdlRect)
-    return
-
   let inner = Rect(
     x: rect.x + strokeWidth,
     y: rect.y + strokeWidth,
@@ -2879,20 +3335,40 @@ proc strokeRoundedRect(target: Sdl3Renderer; rect: Rect; radius, width: float32;
     target.fillRoundedRect(rect, outerRadius, color)
     return
 
+  let renderer = target.renderer
+  var view: Sdl3TargetScale
+  if not renderer.readTargetScale(view):
+    return
+  let clip = target.effectiveClipBounds()
+  defer: renderer.restoreDrawCoordinates(view, clip)
+  if not renderer.usePixelCoordinates(view) or
+      not SDL3.setRenderClipRect(renderer, nil):
+    return
+
   let innerRadius = max(0.0'f32, outerRadius - strokeWidth)
-  let yStart = int(floor(rect.y))
-  let yEnd = int(ceil(rect.y + rect.h)) - 1
-  for y in yStart .. yEnd:
-    let centerY = y.float32 + 0.5'f32
-    var ox1, ox2: float32
-    if not roundedSpan(rect, outerRadius, centerY, ox1, ox2):
-      continue
-    var ix1, ix2: float32
-    if roundedSpan(inner, innerRadius, centerY, ix1, ix2):
-      target.fillHorizontal(ox1, min(ix1, ox2), y.float32, color)
-      target.fillHorizontal(max(ix2, ox1), ox2, y.float32, color)
-    else:
-      target.fillHorizontal(ox1, ox2, y.float32, color)
+  let middleTop = max(rect.y + outerRadius, inner.y + innerRadius)
+  let middleBottom = min(rect.y + rect.h - outerRadius, inner.y + inner.h - innerRadius)
+  let middleStart = ceil(middleTop * view.y - 0.5'f32)
+  let middleEnd = ceil(middleBottom * view.y - 0.5'f32)
+  for band in roundedPixelScissors(target.clipStack, clip, view, rect.y, rect.y + rect.h):
+    let bottom = band.y + band.h
+    var row = band.y
+    while row < bottom:
+      let centerY = (row.float32 + 0.5'f32) / view.y
+      var outerLeft, outerRight: float32
+      var height = 1.cint
+      if roundedSpan(rect, outerRadius, centerY, outerLeft, outerRight):
+        let left = max(outerLeft * view.x, band.x.float32)
+        let right = min(outerRight * view.x, (band.x + band.w).float32)
+        var innerLeft, innerRight: float32
+        if roundedSpan(inner, innerRadius, centerY, innerLeft, innerRight):
+          if row.float32 >= middleStart and row.float32 < middleEnd:
+            height = min(bottom.float32, middleEnd).cint - row
+          renderer.fillBorderSpan(left, right, innerLeft * view.x, innerRight * view.x,
+            row.float32, height.float32, color)
+        else:
+          renderer.fillHorizontalSpan(left, right, row.float32, color)
+      row += height
 
 proc renderFillPath(target: Sdl3Renderer; command: PaintCommand)
 
@@ -2906,44 +3382,58 @@ proc renderStrokePath(target: Sdl3Renderer; command: PaintCommand) =
   ))
 
 proc renderFillPath(target: Sdl3Renderer; command: PaintCommand) =
-  let tolerance = 0.25'f32 / max(1.0'f32, target.pixelScale())
-  let contours = command.fillPathValue.flattened(tolerance)
+  let renderer = target.renderer
+  var view: Sdl3TargetScale
+  if not renderer.readTargetScale(view):
+    return
+  # Flatten and sample the path in the pixels that receive coverage.
+  let contours =
+    if view.x == 1.0'f32 and view.y == 1.0'f32:
+      command.fillPathValue.flattened()
+    else:
+      command.fillPathValue.transformed(scaleAffine2D(view.x, view.y)).flattened()
   if contours.len == 0:
     return
-  var bounds = command.fillPathValue.bounds(tolerance)
-  let clip = target.effectiveLogicalClip()
-  if clip.isSome:
-    bounds = bounds.intersection(clip.get)
-  let xStart = int(floor(bounds.x))
-  let xEnd = int(ceil(bounds.x + bounds.w))
-  let yStart = int(floor(bounds.y))
-  let yEnd = int(ceil(bounds.y + bounds.h))
+  let bounds = contours.bounds()
+  let clip = target.effectiveClipBounds()
+  defer: renderer.restoreDrawCoordinates(view, clip)
+  if not renderer.usePixelCoordinates(view) or
+      not SDL3.setRenderClipRect(renderer, nil):
+    return
+
+  let left = floor(bounds.x)
+  let right = ceil(bounds.x + bounds.w)
   var rowCoverage: seq[uint8]
   var fillScratch: PathFillScratch
-  for y in yStart ..< yEnd:
-    contours.fillPathCoverageRow(
-      y, xStart, xEnd, command.fillPathRule, rowCoverage, fillScratch
-    )
-    var runStart = xStart
-    var runCoverage = 0
-    for x in xStart .. xEnd:
-      let coverage =
-        if x < xEnd: pathCoverageCount(rowCoverage[x - xStart])
-        else: 0
-      if coverage != runCoverage:
-        if runCoverage > 0 and x > runStart:
-          let alpha = command.fillPathColor.a * runCoverage.float32 * 0.25'f32
-          target.fillHorizontal(
-            runStart.float32, x.float32, y.float32 + 0.5'f32,
-            rgba(
-              command.fillPathColor.r,
-              command.fillPathColor.g,
-              command.fillPathColor.b,
-              alpha
-            )
-          )
-        runStart = x
-        runCoverage = coverage
+  for band in roundedPixelScissors(target.clipStack, clip, view,
+      bounds.y / view.y, (bounds.y + bounds.h) / view.y):
+    let bandLeft = band.x.float32
+    let bandRight = (band.x + band.w).float32
+    let xStart = max(left, bandLeft)
+    let xEnd = min(right, bandRight)
+    if xStart >= xEnd:
+      continue
+    let first = xStart.int
+    let limit = xEnd.int
+    for y in band.y.int ..< (band.y + band.h).int:
+      contours.fillPathCoverageRow(
+        y, first, limit, command.fillPathRule, rowCoverage, fillScratch
+      )
+      var runStart = first
+      var runCoverage = 0
+      for x in first .. limit:
+        let coverage =
+          if x < limit: pathCoverageCount(rowCoverage[x - first])
+          else: 0
+        if coverage != runCoverage:
+          if runCoverage > 0:
+            renderer.setColor(command.fillPathColor, runCoverage.float32 * 0.25'f32)
+            var span = SDL_FRect(x: runStart.cfloat, y: y.cfloat,
+              w: (x - runStart).cfloat, h: 1)
+            if not SDL3.renderFillRect(renderer, addr span):
+              return
+          runStart = x
+          runCoverage = coverage
 
 proc shadowRect(command: PaintCommand; grow: float32): Rect =
   Rect(
@@ -3290,22 +3780,112 @@ proc roundedTextureCacheKey(
     result.add ","
     result.add roundedCacheFloat(clip.radius)
 
-proc localClipStack(clips: openArray[Sdl3ClipRegion]; dst: SDL_FRect): seq[Sdl3ClipRegion] =
-  for clip in clips:
-    let localRect = Rect(
-      x: clip.rect.x - dst.x.float32,
-      y: clip.rect.y - dst.y.float32,
-      w: clip.rect.w,
-      h: clip.rect.h
-    )
-    result.add Sdl3ClipRegion(
-      rect: localRect,
-      radius: clip.radius,
-      bounds: localRect.toSdlClip
-    )
+proc checkedTextureSize(width, height: float64): tuple[width, height: int] =
+  if width >= 1 and width <= high(cint).float64 and
+      height >= 1 and height <= high(cint).float64:
+    result = (int(width), int(height))
+
+proc renderRoundedTexture(
+    renderer, texture: pointer;
+    src, dst: SDL_FRect;
+    clips: openArray[Sdl3ClipRegion];
+    view: Sdl3TargetScale;
+    clip: Option[SDL_Rect]
+) =
+  defer: renderer.restoreDrawCoordinates(view, clip)
+  if not renderer.usePixelCoordinates(view):
+    return
+
+  # Draw the original texture mapping inside each scissor. Cropping source
+  # rows separately changes interpolation and can leave gaps at fractional scales.
+  var source = src
+  var destination = SDL_FRect(x: cfloat(dst.x * view.x), y: cfloat(dst.y * view.y),
+    w: cfloat(dst.w * view.x), h: cfloat(dst.h * view.y))
+  for scissor in roundedPixelScissors(clips, clip, view, dst.y, dst.y + dst.h):
+    var band = scissor
+    if not SDL3.setRenderClipRect(renderer, addr band) or
+        not SDL3.renderTexture(renderer, texture, addr source, addr destination):
+      return
+
+proc renderScaledSoftwareRoundedTexture(
+    target: var Sdl3Renderer;
+    texture: pointer;
+    src, dst: SDL_FRect;
+    clips: openArray[Sdl3ClipRegion];
+    view: Sdl3TargetScale;
+    clip: Option[SDL_Rect]
+): bool =
+  let renderer = target.renderer
+  # SDL's software copy truncates the destination origin and size separately.
+  let (width, height) = checkedTextureSize(
+    trunc(dst.w * view.x).float64, trunc(dst.h * view.y).float64)
+  if width == 0 or textureBytes(width, height) > target.transformTextureCacheByteLimit:
+    return false
+  let left = trunc(dst.x * view.x)
+  let top = trunc(dst.y * view.y)
+  if left >= view.outputWidth.float32 or left + width.float32 <= 0 or
+      top >= view.outputHeight.float32 or top + height.float32 <= 0:
+    return true
+
+  var sourceWidth, sourceHeight: cfloat
+  var color: SDL_FColor
+  var blend: SDL_BlendMode
+  if not SDL3.getTextureSize(texture, addr sourceWidth, addr sourceHeight) or
+      src.x < 0 or src.y < 0 or src.x + src.w > sourceWidth or src.y + src.h > sourceHeight or
+      not SDL3.getTextureColorModFloat(texture, addr color.r, addr color.g, addr color.b) or
+      not SDL3.getTextureAlphaModFloat(texture, addr color.a) or
+      not SDL3.getTextureBlendMode(texture, addr blend):
+    return false
+  let scratch = target.acquireTransformTexture(width, height)
+  if scratch.texture.isNil:
+    return false
+  defer: target.releaseTransformTexture(scratch.index)
+
+  let originalTarget = SDL3.getRenderTarget(renderer)
+  var source = src
+  let sampled = SDL3.setRenderTarget(renderer, scratch.texture) and
+    SDL3.setRenderLogicalPresentation(renderer, 0, 0, SDL_LOGICAL_PRESENTATION_DISABLED) and
+    SDL3.setRenderScale(renderer, 1, 1) and
+    SDL3.setRenderClipRect(renderer, nil) and
+    SDL3.setTextureColorModFloat(texture, 1, 1, 1) and
+    SDL3.setTextureAlphaModFloat(texture, 1) and
+    SDL3.setTextureBlendMode(texture, sdlBlendModeNone) and
+    SDL3.renderTexture(renderer, texture, addr source, nil)
+  discard SDL3.setTextureBlendMode(texture, blend)
+  discard SDL3.setTextureColorModFloat(texture, color.r, color.g, color.b)
+  discard SDL3.setTextureAlphaModFloat(texture, color.a)
+  if not SDL3.setRenderTarget(renderer, originalTarget):
+    return true
+  if not sampled:
+    return false
+
+  defer:
+    scratch.texture.resetLayerTexture()
+    renderer.restoreDrawCoordinates(view, clip)
+  if not SDL3.setTextureBlendMode(scratch.texture, blend) or
+      not SDL3.setTextureColorModFloat(scratch.texture, color.r, color.g, color.b) or
+      not SDL3.setTextureAlphaModFloat(scratch.texture, color.a) or
+      not renderer.usePixelCoordinates(view) or not SDL3.setRenderClipRect(renderer, nil):
+    return false
+
+  # Copy disjoint bands at 1:1, preserving both the saved scissor and alpha.
+  let destination = SDL_Rect(x: left.cint, y: top.cint, w: width.cint, h: height.cint)
+  for scissor in roundedPixelScissors(clips, clip, view, dst.y, dst.y + dst.h):
+    let band = intersect(scissor, destination)
+    if band.w <= 0 or band.h <= 0:
+      continue
+    var destBand = SDL_FRect(x: band.x.cfloat, y: band.y.cfloat,
+      w: band.w.cfloat, h: band.h.cfloat)
+    var sourceBand = destBand
+    sourceBand.x -= left
+    sourceBand.y -= top
+    if not SDL3.renderTexture(renderer, scratch.texture, addr sourceBand, addr destBand):
+      return result
+    result = true
+  return true
 
 proc renderTextureClippedWith(
-    target: Sdl3Renderer;
+    target: var Sdl3Renderer;
     texture: pointer;
     src, dst: SDL_FRect;
     clips: openArray[Sdl3ClipRegion]
@@ -3316,6 +3896,22 @@ proc renderTextureClippedWith(
     var srcRect = src
     var dstRect = dst
     discard SDL3.renderTexture(target.renderer, texture, addr srcRect, addr dstRect)
+    return
+  let renderer = target.renderer
+  var view: Sdl3TargetScale
+  if not renderer.readTargetScale(view):
+    return
+  var clip = none(SDL_Rect)
+  if SDL3.renderClipEnabled(renderer):
+    var bounds: SDL_Rect
+    if not SDL3.getRenderClipRect(renderer, addr bounds):
+      return
+    clip = some(bounds)
+  if target.supportsPremultipliedBlend() or (
+      trunc(src.w) == trunc(dst.w * view.x) and trunc(src.h) == trunc(dst.h * view.y)):
+    renderer.renderRoundedTexture(texture, src, dst, clips, view, clip)
+    return
+  if target.renderScaledSoftwareRoundedTexture(texture, src, dst, clips, view, clip):
     return
 
   let yStart = int(floor(dst.y.float32))
@@ -3340,7 +3936,7 @@ proc renderTextureClippedWith(
     var dstSlice = SDL_FRect(x: cfloat(left), y: cfloat(visibleTop), w: cfloat(right - left), h: cfloat(visibleBottom - visibleTop))
     discard SDL3.renderTexture(target.renderer, texture, addr srcSlice, addr dstSlice)
 
-proc renderTextureClipped(target: Sdl3Renderer; texture: pointer; src, dst: SDL_FRect) =
+proc renderTextureClipped(target: var Sdl3Renderer; texture: pointer; src, dst: SDL_FRect) =
   target.renderTextureClippedWith(texture, src, dst, target.clipStack)
 
 proc findRoundedTextureCache(
@@ -3376,16 +3972,85 @@ proc evictRoundedTextureCacheIfNeeded(target: var Sdl3Renderer) =
     target.roundedTextureCache.delete(victim)
     target.rebuildRoundedTextureCacheIndex()
 
+proc maskRoundedTexture(
+    renderer: pointer;
+    dst: SDL_FRect;
+    clips: openArray[Sdl3ClipRegion];
+    width, height: int
+): bool =
+  var previousBlendMode: SDL_BlendMode
+  if not SDL3.getRenderDrawBlendMode(renderer, addr previousBlendMode) or
+      not SDL3.setRenderDrawColor(renderer, 0, 0, 0, 0) or
+      not SDL3.setRenderDrawBlendMode(renderer, sdlBlendModeNone):
+    return false
+  defer: discard SDL3.setRenderDrawBlendMode(renderer, previousBlendMode)
+  for row in 0 ..< height:
+    let centerY = dst.y.float32 +
+      ((row.float32 + 0.5'f32) / height.float32) * dst.h.float32
+    var left = dst.x.float32
+    var right = left + dst.w.float32
+    var spans: array[2, SDL_FRect]
+    var count = 0
+    if clips.clippedHorizontalSpan(centerY, left, right):
+      let first = ceil(((left - dst.x) / dst.w) * width.float32 - 0.5'f32).float32
+      let last = ceil(((right - dst.x) / dst.w) * width.float32 - 0.5'f32).float32
+      if first > 0:
+        spans[count] = SDL_FRect(y: row.cfloat, w: first, h: 1)
+        inc count
+      if last < width.float32:
+        spans[count] = SDL_FRect(x: last, y: row.cfloat, w: width.float32 - last, h: 1)
+        inc count
+    else:
+      spans[0] = SDL_FRect(y: row.cfloat, w: width.cfloat, h: 1)
+      count = 1
+    if count > 0 and not SDL3.renderFillRects(renderer, addr spans[0], count.cint):
+      return false
+  true
+
+proc paintRoundedTexture(
+    target: Sdl3Renderer;
+    texture, sourceTexture: pointer;
+    src, dst: SDL_FRect;
+    clips: openArray[Sdl3ClipRegion];
+    width, height: int;
+    sampleArea: ptr SDL_FRect = nil
+): bool =
+  let renderer = target.renderer
+  let previousTarget = SDL3.getRenderTarget(renderer)
+  let prepared = SDL3.setRenderTarget(renderer, texture) and
+    SDL3.setRenderLogicalPresentation(renderer, 0, 0, SDL_LOGICAL_PRESENTATION_DISABLED) and
+    SDL3.setRenderScale(renderer, 1, 1) and
+    SDL3.setRenderClipRect(renderer, nil) and
+    (sampleArea.isNil or (SDL3.setRenderDrawColor(renderer, 0, 0, 0, 0) and
+      SDL3.renderClear(renderer))) and
+    SDL3.setTextureColorModFloat(sourceTexture, 1, 1, 1) and
+    SDL3.setTextureAlphaModFloat(sourceTexture, 1) and
+    SDL3.setTextureBlendMode(sourceTexture, sdlBlendModeNone)
+  var painted = false
+  if prepared:
+    # Scale straight RGBA once, then erase outside the mask in whole pixels.
+    # Fractional source and destination slices can round differently per row.
+    var source = src
+    painted = SDL3.renderTexture(renderer, sourceTexture, addr source, sampleArea) and
+      renderer.maskRoundedTexture(dst, clips, width, height)
+    discard SDL3.setTextureBlendMode(sourceTexture, sdlBlendModeBlend)
+  let restored = SDL3.setRenderTarget(renderer, previousTarget)
+  target.renderer.setClip(target.effectiveClipBounds())
+  painted and restored
+
 proc createRoundedImageTexture(
     target: var Sdl3Renderer;
     key: string;
     sourceTexture: pointer;
     src, dst: SDL_FRect;
     clips: openArray[Sdl3ClipRegion];
+    scale: float32;
     scaleMode: SDL_ScaleMode
 ): Option[Sdl3RoundedTextureCacheEntry] =
-  let width = max(1, int(ceil(dst.w.float32)))
-  let height = max(1, int(ceil(dst.h.float32)))
+  let (width, height) = checkedTextureSize(
+    ceil(dst.w.float64 * scale.float64), ceil(dst.h.float64 * scale.float64))
+  if width == 0 or textureBytes(width, height) > target.roundedTextureCacheByteLimit:
+    return none(Sdl3RoundedTextureCacheEntry)
   let texture = SDL3.createTexture(
     target.renderer,
     SDL_PIXELFORMAT_RGBA32,
@@ -3399,26 +4064,9 @@ proc createRoundedImageTexture(
   discard SDL3.setTextureBlendMode(texture, sdlBlendModeBlend)
   discard SDL3.setTextureScaleMode(texture, scaleMode)
 
-  let previousTarget = SDL3.getRenderTarget(target.renderer)
-  discard SDL3.setRenderTarget(target.renderer, texture)
-  discard SDL3.setRenderLogicalPresentation(
-    target.renderer,
-    cint(width),
-    cint(height),
-    SDL_LOGICAL_PRESENTATION_STRETCH
-  )
-  target.renderer.setClip(none(SDL_Rect))
-  discard SDL3.setRenderDrawColor(target.renderer, 0, 0, 0, 0)
-  discard SDL3.renderClear(target.renderer)
-
-  discard SDL3.setTextureAlphaModFloat(sourceTexture, 1.0)
-  let localClips = localClipStack(clips, dst)
-  var localDst = SDL_FRect(x: 0, y: 0, w: cfloat(dst.w.float32), h: cfloat(dst.h.float32))
-  target.renderTextureClippedWith(sourceTexture, src, localDst, localClips)
-
-  discard SDL3.setRenderTarget(target.renderer, previousTarget)
-  target.updateLogicalPresentation()
-  target.renderer.setClip(target.effectiveClipBounds())
+  if not target.paintRoundedTexture(texture, sourceTexture, src, dst, clips, width, height):
+    SDL3.destroyTexture(texture)
+    return none(Sdl3RoundedTextureCacheEntry)
 
   let entry = Sdl3RoundedTextureCacheEntry(
     key: key,
@@ -3459,15 +4107,15 @@ proc drawImageTexture(
   let scaleMode = sdlImageScaleMode(command.imageStyle.imageRendering)
   discard SDL3.setTextureScaleMode(texture, scaleMode)
   let alpha = max(0.0'f32, min(1.0'f32, command.imageOpacity))
-  discard SDL3.setTextureAlphaModFloat(texture, cfloat(alpha))
   var rects = command.imageFitRects(entry.get.width, entry.get.height)
   if rects.src.w <= 0 or rects.src.h <= 0 or rects.dst.w <= 0 or rects.dst.h <= 0:
     return
 
   if roundedImageClips.hasRoundedClip():
+    let scale = target.pixelScale()
     let key = roundedTextureCacheKey(
       command.imageSource, rects.src, rects.dst, roundedImageClips,
-      target.pixelScale(), scaleMode
+      scale, scaleMode
     )
     let cached = target.findRoundedTextureCache(key)
     let rounded =
@@ -3475,7 +4123,7 @@ proc drawImageTexture(
         cached
       else:
         target.createRoundedImageTexture(
-          key, texture, rects.src, rects.dst, roundedImageClips, scaleMode
+          key, texture, rects.src, rects.dst, roundedImageClips, scale, scaleMode
         )
     if rounded.isSome:
       let roundedEntry = rounded.get
@@ -3485,6 +4133,7 @@ proc drawImageTexture(
       discard SDL3.renderTexture(target.renderer, roundedEntry.texture, nil, addr dst)
       return
 
+  discard SDL3.setTextureAlphaModFloat(texture, cfloat(alpha))
   target.renderTextureClipped(texture, rects.src, rects.dst)
 
 proc evictRasterSurfaceCacheIfNeeded(target: var Sdl3Renderer) =
@@ -3509,15 +4158,13 @@ proc uploadRasterSurface(
     target: var Sdl3Renderer;
     texture: pointer;
     surface: RasterSurface;
-    partial: bool
+    regions: openArray[RasterRegion] = []
 ): bool =
   let pixels = surface.pixels
   if pixels.len == 0:
     return false
-  if partial:
-    if surface.dirtyRegionCount == 0:
-      return false
-    for region in surface.dirtyRegions:
+  if regions.len > 0:
+    for region in regions:
       var updateRect = SDL_Rect(
         x: cint(region.x),
         y: cint(region.y),
@@ -3565,14 +4212,11 @@ proc rasterSurfaceTexture(
       target.rasterSurfaceCache.delete(entryIndex)
       entryIndex = -1
     elif entry.revision != surface.revision:
-      let consecutive = entry.revision < high(uint64) and
-        entry.revision + 1 == surface.revision
-      if consecutive:
-        if not target.uploadRasterSurface(entry.texture, surface, true):
-          if not target.uploadRasterSurface(entry.texture, surface, false):
-            return none(pointer)
-      elif not target.uploadRasterSurface(entry.texture, surface, false):
-        return none(pointer)
+      var regions: seq[RasterRegion]
+      discard surface.collectDirtyRegionsSince(entry.revision, regions)
+      if not target.uploadRasterSurface(entry.texture, surface, regions):
+        if regions.len == 0 or not target.uploadRasterSurface(entry.texture, surface):
+          return none(pointer)
       entry.revision = surface.revision
       entry.lastUsed = target.frameId
       target.rasterSurfaceCache[entryIndex] = entry
@@ -3592,7 +4236,7 @@ proc rasterSurfaceTexture(
     return none(pointer)
   discard SDL3.setTextureBlendMode(texture, sdlBlendModeBlend)
   discard SDL3.setTextureScaleMode(texture, SDL_SCALEMODE_LINEAR)
-  if not target.uploadRasterSurface(texture, surface, false):
+  if not target.uploadRasterSurface(texture, surface):
     SDL3.destroyTexture(texture)
     return none(pointer)
   target.rasterSurfaceCache.add Sdl3RasterSurfaceCacheEntry(
@@ -3607,6 +4251,61 @@ proc rasterSurfaceTexture(
   target.evictRasterSurfaceCacheIfNeeded()
   some(texture)
 
+proc modulateRasterTexture(texture: pointer; command: PaintCommand) =
+  discard SDL3.setTextureColorModFloat(texture,
+    cfloat(command.rasterTint.r), cfloat(command.rasterTint.g),
+    cfloat(command.rasterTint.b))
+  discard SDL3.setTextureAlphaModFloat(
+    texture,
+    cfloat(clamp(command.rasterOpacity * command.rasterTint.a,
+      0.0'f32, 1.0'f32))
+  )
+
+proc drawRoundedRasterTexture(
+    target: var Sdl3Renderer;
+    texture: pointer;
+    src, dst: SDL_FRect;
+    clips: openArray[Sdl3ClipRegion];
+    command: PaintCommand
+): bool =
+  var view: Sdl3TargetScale
+  if not target.renderer.readTargetScale(view):
+    return false
+  let pixelX = dst.x.float32 * view.x
+  let pixelY = dst.y.float32 * view.y
+  let pixelW = dst.w.float32 * view.x
+  let pixelH = dst.h.float32 * view.y
+  # Match SDL's software blit, which truncates the position and size.
+  # Hardware draws at fractional coordinates within the enclosing pixel box.
+  let software = not target.supportsPremultipliedBlend()
+  let left = if software: trunc(pixelX) else: floor(pixelX)
+  let top = if software: trunc(pixelY) else: floor(pixelY)
+  let (width, height) =
+    if software:
+      checkedTextureSize(floor(pixelW).float64, floor(pixelH).float64)
+    else:
+      checkedTextureSize((ceil(pixelX + pixelW) - left).float64,
+        (ceil(pixelY + pixelH) - top).float64)
+  if width == 0 or textureBytes(width, height) > target.transformTextureCacheByteLimit:
+    return false
+  let scratch = target.acquireTransformTexture(width, height)
+  if scratch.texture.isNil:
+    return false
+  defer: target.releaseTransformTexture(scratch.index)
+  let logicalBounds = SDL_FRect(x: cfloat(left / view.x), y: cfloat(top / view.y),
+    w: cfloat(width.float32 / view.x), h: cfloat(height.float32 / view.y))
+  var sampleArea = SDL_FRect(x: cfloat(pixelX - left), y: cfloat(pixelY - top),
+    w: pixelW.cfloat, h: pixelH.cfloat)
+  let sample = if software or (sampleArea.x == 0 and sampleArea.y == 0 and
+      pixelW == width.float32 and pixelH == height.float32): nil else: addr sampleArea
+  if not target.paintRoundedTexture(scratch.texture, texture, src, logicalBounds,
+      clips, width, height, sample):
+    return false
+  scratch.texture.modulateRasterTexture(command)
+  defer: scratch.texture.resetLayerTexture()
+  var destination = if software: dst else: logicalBounds
+  SDL3.renderTexture(target.renderer, scratch.texture, nil, addr destination)
+
 proc drawRasterSurfaceTexture(
     target: var Sdl3Renderer;
     command: PaintCommand;
@@ -3615,22 +4314,35 @@ proc drawRasterSurfaceTexture(
   let texture = target.rasterSurfaceTexture(command.rasterSurface)
   if texture.isNone or command.rasterRect.isEmpty:
     return
-  discard SDL3.setTextureAlphaModFloat(
-    texture.get,
-    cfloat(clamp(command.rasterOpacity, 0.0'f32, 1.0'f32))
+  defer: target.evictRasterSurfaceCacheIfNeeded()
+  let source = SDL_FRect(
+    x: cfloat(command.rasterSourceRegion.x),
+    y: cfloat(command.rasterSourceRegion.y),
+    w: cfloat(command.rasterSourceRegion.width),
+    h: cfloat(command.rasterSourceRegion.height)
   )
-  var source = SDL_FRect(
-    x: 0,
-    y: 0,
-    w: cfloat(command.rasterSurface.width),
-    h: cfloat(command.rasterSurface.height)
-  )
-  var destination = command.rasterRect.toSdl
-  target.renderTextureClippedWith(
-    texture.get, source, destination,
-    if roundedClips.len > 0: roundedClips else: target.clipStack
-  )
-  target.evictRasterSurfaceCacheIfNeeded()
+  let destination = command.rasterRect.toSdl
+  if roundedClips.len > 0:
+    if target.drawRoundedRasterTexture(texture.get, source, destination, roundedClips, command):
+      return
+  elif target.hasRoundedClip():
+    if target.drawRoundedRasterTexture(texture.get, source, destination, target.clipStack, command):
+      return
+  texture.get.modulateRasterTexture(command)
+  target.renderTextureClippedWith(texture.get, source, destination,
+    if roundedClips.len > 0: roundedClips else: target.clipStack)
+
+proc drawGpuFallbackSurface(
+    target: var Sdl3Renderer;
+    command: PaintCommand
+): bool =
+  if command.gpuFallbackSurface.isNil or command.gpuSurfaceRect.isEmpty:
+    return false
+  target.drawRasterSurfaceTexture(drawRasterSurface(
+    command.owner.get(NodeId(0)), command.gpuFallbackSurface,
+    command.gpuSurfaceRect, command.gpuSurfaceOpacity
+  ))
+  true
 
 proc evictTextCacheIfNeeded(target: var Sdl3Renderer) =
   let limit =
@@ -3668,7 +4380,19 @@ proc evictImageCacheIfNeeded(target: var Sdl3Renderer) =
       int(target.imageCache[victim].height)
     )
     target.imageCache.delete(victim)
+    inc target.imageCacheGeneration
     target.rebuildImageCacheIndex()
+
+proc renderCommandPass(
+    target: var Sdl3Renderer;
+    commands: openArray[PaintCommand];
+    cosmic: CosmicTextEngine;
+    fonts: FontRegistry;
+    dynamicOnly = false;
+    skipDynamic = false;
+    dynamicNodes: openArray[NodeId] = [];
+    debugText: static bool = false
+)
 
 proc render*(target: var Sdl3Renderer; commands: openArray[PaintCommand]; clearColor = rgb(1, 1, 1)) =
   inc target.frameId
@@ -3676,76 +4400,7 @@ proc render*(target: var Sdl3Renderer; commands: openArray[PaintCommand]; clearC
   target.updateLogicalPresentation()
   target.renderer.setColor(clearColor)
   discard SDL3.renderClear(target.renderer)
-  target.clipStack.setLen(0)
-  target.renderer.setClip(none(SDL_Rect))
-
-  var transformLayers: seq[Sdl3TransformLayer]
-  for sourcePrepared in prepareRenderPlan(commands):
-    let sourceCommand = sourcePrepared.command
-    if sourceCommand.kind == pcPushTransform:
-      target.beginTransformLayer(sourceCommand, transformLayers)
-      continue
-    if sourceCommand.kind == pcPushLayer:
-      target.beginCompositeLayer(sourceCommand, transformLayers)
-      continue
-    if sourceCommand.kind == pcPopTransform:
-      target.endTransformLayer(transformLayers)
-      continue
-    if sourceCommand.kind == pcPopLayer:
-      target.endTransformLayer(transformLayers)
-      continue
-    if transformLayers.renderingSuppressed():
-      continue
-    let prepared = sourcePrepared.localPreparedCommand(transformLayers)
-    let command = prepared.command
-    case command.kind
-    of pcPushTransform, pcPopTransform, pcPushLayer, pcPopLayer:
-      discard # Handled before localization.
-    of pcPushClip:
-      target.clipStack.add command.clipRegion()
-      target.renderer.setClip(target.effectiveClipBounds())
-    of pcPopClip:
-      if target.clipStack.len > 0:
-        target.clipStack.setLen(target.clipStack.len - 1)
-      target.renderer.setClip(target.effectiveClipBounds())
-    of pcBoxShadow:
-      transformLayers.markTransformContent()
-      target.renderBoxShadow(command)
-    of pcFillRect:
-      transformLayers.markTransformContent()
-      target.fillRoundedRect(command.rect, command.radius, command.color)
-    of pcFillLinearGradient:
-      transformLayers.markTransformContent()
-      target.fillLinearGradientPattern(
-        command.gradientRect, command.gradientPaintRect,
-        command.gradientClipRect,
-        command.gradient, command.gradientRepeat, command.gradientRadius
-      )
-    of pcStrokeRect:
-      transformLayers.markTransformContent()
-      target.strokeRoundedRect(command.strokeRect, command.strokeRadius, command.strokeWidth, command.strokeColor)
-    of pcFillPath:
-      transformLayers.markTransformContent()
-      target.renderFillPath(command)
-    of pcStrokePath:
-      transformLayers.markTransformContent()
-      target.renderStrokePath(command)
-    of pcDrawText:
-      transformLayers.markTransformContent()
-      target.renderer.drawDebugText(command)
-    of pcDrawImage:
-      transformLayers.markTransformContent()
-      target.drawImageTexture(command, prepared.roundedImageClipStack)
-      target.evictImageCacheIfNeeded()
-    of pcDrawRasterSurface:
-      transformLayers.markTransformContent()
-      target.drawRasterSurfaceTexture(command, prepared.roundedImageClipStack)
-    of pcDrawGpuDirectSurface:
-      if target.renderGpuDirectSurface(command, transformLayers):
-        transformLayers.markTransformContent()
-
-  target.closeTransformLayers(transformLayers)
-
+  target.renderCommandPass(commands, CosmicTextEngine(), FontRegistry(), debugText = true)
   target.captureCurrentFrame()
   discard SDL3.renderPresent(target.renderer)
   target.destroyTransientTextTextures()
@@ -3888,76 +4543,7 @@ proc render*(
   target.updateLogicalPresentation()
   target.renderer.setColor(clearColor)
   discard SDL3.renderClear(target.renderer)
-  target.clipStack.setLen(0)
-  target.renderer.setClip(none(SDL_Rect))
-
-  var transformLayers: seq[Sdl3TransformLayer]
-  for sourcePrepared in prepareRenderPlan(commands):
-    let sourceCommand = sourcePrepared.command
-    if sourceCommand.kind == pcPushTransform:
-      target.beginTransformLayer(sourceCommand, transformLayers)
-      continue
-    if sourceCommand.kind == pcPushLayer:
-      target.beginCompositeLayer(sourceCommand, transformLayers)
-      continue
-    if sourceCommand.kind == pcPopTransform:
-      target.endTransformLayer(transformLayers)
-      continue
-    if sourceCommand.kind == pcPopLayer:
-      target.endTransformLayer(transformLayers)
-      continue
-    if transformLayers.renderingSuppressed():
-      continue
-    let prepared = sourcePrepared.localPreparedCommand(transformLayers)
-    let command = prepared.command
-    case command.kind
-    of pcPushTransform, pcPopTransform, pcPushLayer, pcPopLayer:
-      discard # Handled before localization.
-    of pcPushClip:
-      target.clipStack.add command.clipRegion()
-      target.renderer.setClip(target.effectiveClipBounds())
-    of pcPopClip:
-      if target.clipStack.len > 0:
-        target.clipStack.setLen(target.clipStack.len - 1)
-      target.renderer.setClip(target.effectiveClipBounds())
-    of pcBoxShadow:
-      transformLayers.markTransformContent()
-      target.renderBoxShadow(command)
-    of pcFillRect:
-      transformLayers.markTransformContent()
-      target.fillRoundedRect(command.rect, command.radius, command.color)
-    of pcFillLinearGradient:
-      transformLayers.markTransformContent()
-      target.fillLinearGradientPattern(
-        command.gradientRect, command.gradientPaintRect,
-        command.gradientClipRect,
-        command.gradient, command.gradientRepeat, command.gradientRadius
-      )
-    of pcStrokeRect:
-      transformLayers.markTransformContent()
-      target.strokeRoundedRect(command.strokeRect, command.strokeRadius, command.strokeWidth, command.strokeColor)
-    of pcFillPath:
-      transformLayers.markTransformContent()
-      target.renderFillPath(command)
-    of pcStrokePath:
-      transformLayers.markTransformContent()
-      target.renderStrokePath(command)
-    of pcDrawText:
-      transformLayers.markTransformContent()
-      target.drawCosmicText(command, cosmic, fonts)
-    of pcDrawImage:
-      transformLayers.markTransformContent()
-      target.drawImageTexture(command, prepared.roundedImageClipStack)
-      target.evictImageCacheIfNeeded()
-    of pcDrawRasterSurface:
-      transformLayers.markTransformContent()
-      target.drawRasterSurfaceTexture(command, prepared.roundedImageClipStack)
-    of pcDrawGpuDirectSurface:
-      if target.renderGpuDirectSurface(command, transformLayers):
-        transformLayers.markTransformContent()
-
-  target.closeTransformLayers(transformLayers)
-
+  target.renderCommandPass(commands, cosmic, fonts)
   target.captureCurrentFrame()
   discard SDL3.renderPresent(target.renderer)
   target.destroyTransientTextTextures()
@@ -3970,14 +4556,12 @@ proc renderPreparedCommand(
     dynamicOnly: bool;
     skipDynamic: bool;
     dynamicNodeMask: openArray[bool];
-    transformLayers: var seq[Sdl3TransformLayer]
+    transformLayers: var seq[Sdl3TransformLayer];
+    debugText: static bool
 ) =
   let sourceCommand = prepared.command
   if sourceCommand.kind == pcPushTransform:
     target.beginTransformLayer(sourceCommand, transformLayers)
-    return
-  if sourceCommand.kind == pcPushLayer:
-    target.beginCompositeLayer(sourceCommand, transformLayers)
     return
   if sourceCommand.kind == pcPopTransform:
     target.endTransformLayer(transformLayers)
@@ -4039,7 +4623,10 @@ proc renderPreparedCommand(
   of pcDrawText:
     if drawCommand:
       transformLayers.markTransformContent()
-      target.drawCosmicText(command, cosmic, fonts)
+      when debugText:
+        target.renderer.drawDebugText(command)
+      else:
+        target.drawCosmicText(command, cosmic, fonts)
   of pcDrawImage:
     if drawCommand:
       transformLayers.markTransformContent()
@@ -4060,9 +4647,9 @@ proc renderCommandPass(
     commands: openArray[PaintCommand];
     cosmic: CosmicTextEngine;
     fonts: FontRegistry;
-    dynamicOnly = false;
-    skipDynamic = false;
-    dynamicNodes: openArray[NodeId] = []
+    dynamicOnly, skipDynamic: bool;
+    dynamicNodes: openArray[NodeId];
+    debugText: static bool
 ) =
   target.clipStack.setLen(0)
   target.renderer.setClip(target.effectiveClipBounds())
@@ -4073,21 +4660,58 @@ proc renderCommandPass(
   for node in dynamicNodes:
     if node.nodeIndex >= 0:
       dynamicNodeMask[node.nodeIndex] = true
+
+  # A partitioned replay may contain only a subset of a group's source paint.
+  let canReuseShaderSources = not target.gpuLayerShaderFilter.isNil and
+    not dynamicOnly and (not skipDynamic or dynamicNodes.len == 0)
+  if canReuseShaderSources and
+      (target.shaderSourceFontEngine != cosmic.handle or
+       target.shaderSourceFonts != fonts or target.shaderSourceDebugText != debugText):
+    target.invalidateShaderSources()
+    target.shaderSourceFontEngine = cosmic.handle
+    target.shaderSourceFonts = fonts
+    target.shaderSourceDebugText = debugText
+
+  let prepared = prepareRenderPlan(commands)
   var transformLayers: seq[Sdl3TransformLayer]
-  for prepared in prepareRenderPlan(commands):
-    target.renderPreparedCommand(
-      prepared, cosmic, fonts, dynamicOnly, skipDynamic, dynamicNodeMask,
-      transformLayers
-    )
+  var index = 0
+  while index < prepared.len:
+    let command = prepared[index].command
+    if command.kind == pcPushLayer:
+      let closeIndex =
+        if canReuseShaderSources and command.layerShaderFilter.material.len != 0 and
+            not transformLayers.renderingSuppressed():
+          shaderSourceEnd(commands, index + 1)
+        else: -1
+      if closeIndex >= 0:
+        target.beginCompositeLayer(command, transformLayers,
+          commands.toOpenArray(index + 1, closeIndex - 1))
+        if transformLayers[^1].reusedShaderSource:
+          # The closing command still filters and composites the cached input.
+          index = closeIndex
+          continue
+      else:
+        target.beginCompositeLayer(command, transformLayers)
+    else:
+      target.renderPreparedCommand(prepared[index], cosmic, fonts, dynamicOnly,
+        skipDynamic, dynamicNodeMask, transformLayers, debugText)
+    inc index
   target.closeTransformLayers(transformLayers)
 
 proc ensureStaticLayer(target: var Sdl3Renderer): bool =
-  let output = target.windowSize()
-  let width = int(max(1.0'f32, round(output.w)))
-  let height = int(max(1.0'f32, round(output.h)))
+  let viewport = target.windowSize()
+  let output = target.renderOutputSize()
+  if viewport.w <= 0 or viewport.h <= 0 or output.w <= 0 or output.h <= 0:
+    return false
+  let width = int(viewport.w)
+  let height = int(viewport.h)
+  let pixelWidth = int(output.w)
+  let pixelHeight = int(output.h)
   if not target.staticLayerTexture.isNil and
       target.staticLayerWidth == width and
-      target.staticLayerHeight == height:
+      target.staticLayerHeight == height and
+      target.staticLayerPixelWidth == pixelWidth and
+      target.staticLayerPixelHeight == pixelHeight:
     return true
 
   target.destroyStaticLayer()
@@ -4095,14 +4719,16 @@ proc ensureStaticLayer(target: var Sdl3Renderer): bool =
     target.renderer,
     SDL_PIXELFORMAT_RGBA32,
     sdlTextureAccessTarget,
-    cint(width),
-    cint(height)
+    cint(pixelWidth),
+    cint(pixelHeight)
   )
   if target.staticLayerTexture.isNil:
     return false
   discard SDL3.setTextureBlendMode(target.staticLayerTexture, sdlBlendModeBlend)
   target.staticLayerWidth = width
   target.staticLayerHeight = height
+  target.staticLayerPixelWidth = pixelWidth
+  target.staticLayerPixelHeight = pixelHeight
   target.staticLayerDamage = initRetainedDamageTracker(
     width, height, DefaultDirtyTileSize
   )
@@ -4164,6 +4790,14 @@ proc boundedDamageRegions(
     bottom = max(bottom, regions[index].y + regions[index].h)
   @[rect(left, top, right - left, bottom - top)]
 
+proc staticRegionPixelAligned(target: Sdl3Renderer; region: Rect): bool =
+  proc aligned(edge: float32; logicalExtent, pixelExtent: int): bool =
+    (edge.int64 * pixelExtent.int64) mod logicalExtent.int64 == 0
+  aligned(region.x, target.staticLayerWidth, target.staticLayerPixelWidth) and
+    aligned(region.x + region.w, target.staticLayerWidth, target.staticLayerPixelWidth) and
+    aligned(region.y, target.staticLayerHeight, target.staticLayerPixelHeight) and
+    aligned(region.y + region.h, target.staticLayerHeight, target.staticLayerPixelHeight)
+
 proc updateStaticLayer(
     target: var Sdl3Renderer;
     commands: openArray[PaintCommand];
@@ -4176,10 +4810,21 @@ proc updateStaticLayer(
   let backgroundChanged =
     target.staticLayerBackgroundInitialized and
       target.staticLayerBackground != clearColor
-  let damage = target.staticLayerDamage.plan(
+  var damage = target.staticLayerDamage.plan(
     retainedCommands,
-    forceFullRepaint = backgroundChanged
+    forceFullRepaint = backgroundChanged,
+    repaintRegions = target.staticLayerRetryRegions
   )
+  target.staticLayerRetryRegions.setLen(0)
+  # SDL scissors round clip origins and sizes separately. Replay the whole
+  # target when a tile edge falls between pixels to keep SDL and GPU paint
+  # from clearing or compositing different pixels at a damage boundary.
+  if not damage.fullRepaint and
+      damage.regions.anyIt(not target.staticRegionPixelAligned(it)):
+    damage.fullRepaint = true
+    damage.dirtyTiles = damage.totalTiles
+    damage.regions = @[rect(0, 0,
+      target.staticLayerWidth.float32, target.staticLayerHeight.float32)]
   target.retainedLayerStatsValue.lastDirtyTiles = damage.dirtyTiles
   target.retainedLayerStatsValue.totalTiles = damage.totalTiles
   if damage.regions.len == 0:
@@ -4198,6 +4843,7 @@ proc updateStaticLayer(
 
   let previousTarget = SDL3.getRenderTarget(target.renderer)
   discard SDL3.setRenderTarget(target.renderer, target.staticLayerTexture)
+  target.updateLogicalPresentation()
   defer:
     target.staticLayerDamageClip = none(SDL_Rect)
     target.renderer.setClip(none(SDL_Rect))
@@ -4205,6 +4851,7 @@ proc updateStaticLayer(
 
   for region in regions:
     target.clearStaticDamageRegion(region, clearColor)
+    let previousRetries = target.gpuDirectCompositionStats.retry
     target.renderCommandPass(
       commands,
       cosmic,
@@ -4213,6 +4860,8 @@ proc updateStaticLayer(
       skipDynamic = true,
       dynamicNodes = dynamicNodes
     )
+    if target.gpuDirectCompositionStats.retry != previousRetries:
+      target.staticLayerRetryRegions.add region
   target.staticLayerBackground = clearColor
   target.staticLayerBackgroundInitialized = true
 
@@ -4226,6 +4875,8 @@ proc renderLayered*(
     dynamicNodes: openArray[NodeId] = [];
     dynamicCommands: openArray[PaintCommand] = []
 ) =
+  ## A transient compositor retry leaves the affected retained regions dirty
+  ## for the next call, including when `rebuildStatic` is false.
   if not target.ensureStaticLayer():
     target.render(commands, cosmic, fonts, clearColor)
     return
@@ -4234,7 +4885,8 @@ proc renderLayered*(
   target.resetGpuDirectCompositionStats()
   target.updateLogicalPresentation()
 
-  if rebuildStatic or not target.staticLayerDamage.isInitialized or
+  if rebuildStatic or target.staticLayerRetryRegions.len > 0 or
+      not target.staticLayerDamage.isInitialized or
       not target.staticLayerBackgroundInitialized or
       target.staticLayerBackground != clearColor:
     target.updateStaticLayer(
@@ -4246,15 +4898,9 @@ proc renderLayered*(
 
   target.renderer.setColor(clearColor)
   discard SDL3.renderClear(target.renderer)
-  var src = SDL_FRect(
-    x: 0,
-    y: 0,
-    w: cfloat(target.staticLayerWidth),
-    h: cfloat(target.staticLayerHeight)
-  )
-  let logical = target.windowSize()
-  var dst = SDL_FRect(x: 0, y: 0, w: cfloat(logical.w), h: cfloat(logical.h))
-  discard SDL3.renderTexture(target.renderer, target.staticLayerTexture, addr src, addr dst)
+  var dst = SDL_FRect(x: 0, y: 0, w: cfloat(target.staticLayerWidth),
+    h: cfloat(target.staticLayerHeight))
+  discard SDL3.renderTexture(target.renderer, target.staticLayerTexture, nil, addr dst)
   if dynamicCommands.len > 0:
     target.renderCommandPass(dynamicCommands, cosmic, fonts)
   else:

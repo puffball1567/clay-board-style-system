@@ -223,6 +223,7 @@ proc cursor*(value: CursorKind; sourceOrder = 0): Declaration =
     of ckCrosshair: "crosshair"
     of ckMove: "move"
     of ckNotAllowed: "not-allowed"
+    of ckEwResize: "ew-resize"
   decl("cursor", keyword(authored), sourceOrder)
 
 proc userSelect*(value: UserSelect; sourceOrder = 0): Declaration =

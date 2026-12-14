@@ -1,6 +1,6 @@
 import std/os
 
-version       = "0.7.2"
+version       = "0.8.0"
 author        = "Clay Board Style System contributors"
 description   = "A CSS-inspired primitive engine for native GUI toolkits"
 license       = "Apache-2.0"
@@ -55,6 +55,7 @@ task test, "Run the test suite":
   exec "nim c -r --mm:arc --path:src --nimcache:/tmp/clay_board_style_system_property_support_nimcache --out:/tmp/clay_board_style_system_property_support tools/check_property_support.nim"
   exec "nim c -r --mm:arc --path:src --nimcache:/tmp/clay_board_style_system_event_generator_nimcache --out:/tmp/clay_board_style_system_event_generator tools/generate_events.nim --check"
   exec "nim c -r --mm:arc --path:src --nimcache:/tmp/clay_board_style_system_driver_contract_generator_nimcache --out:/tmp/clay_board_style_system_driver_contract_generator tools/generate_driver_contract.nim --check"
+  exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
   exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
   exec "nim c -r --mm:arc --nimcache:/tmp/clay_board_style_system_test_runner_nimcache --out:/tmp/clay_board_style_system_test_runner tools/run_tests.nim"
 
@@ -94,7 +95,7 @@ task checkBgfxAdapter, "Run the optional bgfxim GPU adapter contract":
   mkDir(taskRoot)
   let sdl3PlatformTest =
     when defined(linux):
-      " -d:cbssTestSdl3PlatformData"
+      " -d:cbssTestSdl3PlatformData --passC:-Ivendor/sdl3/include/SDL3"
     else:
       ""
   for memoryModel in ["arc", "orc"]:
@@ -174,7 +175,7 @@ task runBgfxHostDemo, "Build and run the optional visible bgfx GPU-host demo":
   else:
     echo "The current visible bgfx host demo runner targets Linux SDL3."
 
-task runV07GpuShowcase, "Build and run the five-scene Version 0.7 GPU showcase":
+proc runGpuShowcase(kind: string) =
   when defined(linux):
     let bgfximPath = getEnv("CBSS_BGFXIM_PATH")
     let bgfxPath = getEnv("CBSS_BGFX_PATH")
@@ -192,9 +193,15 @@ task runV07GpuShowcase, "Build and run the five-scene Version 0.7 GPU showcase":
         ValueError,
         "CBSS_SHADERC must point to the official bgfx shaderc executable"
       )
-    exec "examples/run_bgfx_host_demo.sh \"" & bgfximPath & "\" \"" & bgfxPath & "\" \"" & bxPath & "\" \"" & bimgPath & "\" showcase"
+    exec "examples/run_bgfx_host_demo.sh \"" & bgfximPath & "\" \"" & bgfxPath & "\" \"" & bxPath & "\" \"" & bimgPath & "\" " & kind
   else:
-    echo "The current visible Version 0.7 GPU showcase runner targets Linux SDL3."
+    echo "The GPU showcase runner targets Linux SDL3."
+
+task runV07GpuShowcase, "Build and run the five-scene Version 0.7 GPU showcase":
+  runGpuShowcase("showcase")
+
+task v08GpuStudio, "Run CBSS Studio using bgfx for Color Lab on Linux EGL":
+  runGpuShowcase("studio")
 
 task checkExplicitEventOutcomes, "Reject implicit boolean outcomes in first-party event handlers":
   exec "nim check --mm:arc -d:cbssStrictEventOutcomes --path:src --nimcache:/tmp/clay_board_style_system_strict_events_public src/clay_board_style_system.nim"
@@ -208,6 +215,7 @@ task checkExplicitEventOutcomes, "Reject implicit boolean outcomes in first-part
   exec "nim check --mm:arc -d:cbssStrictEventOutcomes --path:src --nimcache:/tmp/clay_board_style_system_strict_events_door_button -d:cbssSdl3LinkMode=bundled -d:cbssRuntimeRoot=vendor/sdl3 examples/door_button_canvas_demo.nim"
   exec "nim check --mm:arc -d:cbssStrictEventOutcomes --path:src --nimcache:/tmp/clay_board_style_system_strict_events_declarative_motion -d:cbssSdl3LinkMode=bundled -d:cbssRuntimeRoot=vendor/sdl3 examples/declarative_motion_demo.nim"
   exec "nim check --mm:arc -d:cbssStrictEventOutcomes --path:src --nimcache:/tmp/clay_board_style_system_strict_events_orchestration -d:cbssSdl3LinkMode=bundled -d:cbssRuntimeRoot=vendor/sdl3 examples/orchestration_demo.nim"
+  exec "nim check --mm:arc -d:cbssStrictEventOutcomes --path:src --nimcache:/tmp/clay_board_style_system_strict_events_first_form -d:cbssSdl3LinkMode=bundled -d:cbssRuntimeRoot=vendor/sdl3 examples/first_form.nim"
   exec "nim check --mm:arc -d:cbssStrictEventOutcomes --path:src --nimcache:/tmp/clay_board_style_system_strict_events_validation -d:cbssSdl3LinkMode=bundled -d:cbssRuntimeRoot=vendor/sdl3 examples/validation_demo.nim"
   exec "nim check --mm:arc -d:cbssStrictEventOutcomes --path:src --nimcache:/tmp/clay_board_style_system_strict_events_cue_motion_graphics -d:cbssSdl3LinkMode=bundled -d:cbssRuntimeRoot=vendor/sdl3 examples/cue_motion_graphics_demo.nim"
   exec "nim check --mm:arc -d:cbssStrictEventOutcomes --path:src --nimcache:/tmp/clay_board_style_system_strict_events_cue_geometry_motion -d:cbssSdl3LinkMode=bundled -d:cbssRuntimeRoot=vendor/sdl3 examples/cue_geometry_motion_demo.nim"
@@ -218,6 +226,7 @@ task checkExplicitEventOutcomes, "Reject implicit boolean outcomes in first-part
   exec "nim check --mm:arc -d:cbssStrictEventOutcomes --path:src --nimcache:/tmp/clay_board_style_system_strict_events_widget_lifecycle tests/memory/widget_lifecycle.nim"
 
 task testOrc, "Run the test suite under ORC":
+  exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
   exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
   exec "nim c -r --mm:orc --nimcache:/tmp/clay_board_style_system_orc_test_runner_nimcache --out:/tmp/clay_board_style_system_orc_test_runner tools/run_tests.nim --memory:orc"
 
@@ -588,6 +597,11 @@ task renderDemo, "Render the demo to a PPM image":
 task componentDemo, "Run the typed component authoring demo":
   exec "nim c -r --mm:arc --path:src --nimcache:/tmp/clay_board_style_system_component_demo_nimcache --out:/tmp/clay_board_style_system_component_demo examples/component_demo.nim"
 
+task firstForm, "Run the SDL3 name badge form and Canvas quickstart":
+  exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
+  exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
+  exec "env LD_LIBRARY_PATH=native/cosmic_text_bridge/target/release:native/image_bridge/target/release nim c -r --mm:arc --path:src --nimcache:nimcache/first_form --out:nimcache/first_form_demo examples/first_form.nim"
+
 task buildSdl3Demo, "Build the SDL3 demo":
   exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
   exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
@@ -662,6 +676,11 @@ task luxuryHotelDemo, "Run the luxury hotel concierge application demo":
   exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
   exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
   exec "env LD_LIBRARY_PATH=native/cosmic_text_bridge/target/release:native/image_bridge/target/release nim c -r --mm:arc --path:src --nimcache:/tmp/clay_board_style_system_luxury_hotel_demo_nimcache --out:/tmp/clay_board_style_system_luxury_hotel_demo examples/luxury_hotel_demo.nim"
+
+task v08Studio, "Explore color filters, pixel editing and animated curves":
+  exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
+  exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
+  exec "env LD_LIBRARY_PATH=native/cosmic_text_bridge/target/release:native/image_bridge/target/release nim c -r -d:release --mm:arc --path:src --nimcache:nimcache/v08_studio --out:nimcache/v08_studio_demo examples/v08_studio_demo.nim"
 
 task v07DesignShowcase, "Run the five-scene Version 0.7 design showcase":
   exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"

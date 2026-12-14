@@ -163,11 +163,7 @@ Nim Canvas layers accept an optional immutable `colorFilter`. The same filter
 can be shared by multiple retained layers and by low-level `pushLayer` commands:
 
 ```nim
-let invert = colorMatrixFilter([
-  -1.0'f32, 0, 0, 1,
-  0.0'f32, -1, 0, 1,
-  0.0'f32, 0, -1, 1
-])
+let invert = invertColorFilter(1)
 drawing.beginLayer(rect(0, 0, 240, 160), colorFilter = invert)
 drawing.fillRect(rect(20, 20, 80, 60), rgb(1, 0, 0))
 drawing.endLayer()
@@ -178,22 +174,27 @@ produces one output channel from straight, encoded sRGB input; output RGB is
 clamped to `[0, 1]`. Alpha and geometric coverage remain unchanged, so color
 offsets cannot fill transparent holes. The filter applies once to the completed
 layer, before layer opacity and composition. Nested filters apply inside out.
+`brightnessColorFilter`, `contrastColorFilter`, and `saturationColorFilter`
+accept finite amounts from 0 to 4. `grayscaleColorFilter`,
+`invertColorFilter`, and `sepiaColorFilter` accept amounts from 0 to 1.
+`hueRotateColorFilter` accepts a finite angle in degrees, including negative
+angles and full turns. All seven create the same immutable matrix type,
+preserve alpha, and return the identity for their no-op amount or angle.
+Sepia and hue rotation use the [W3C Filter Effects color matrices](https://www.w3.org/TR/filter-effects-1/#feColorMatrixElement).
 Coefficients must be finite and are copied at construction. A nil filter or
 the identity matrix adds no filtering work. `colorMatrixCoefficients` returns
 a value copy for inspection, and retained caches compare coefficient values
 rather than allocation identity.
 
-PPM evaluates the shared matrix during layer composition. SDL3 reads only the
-bounded isolated target, transforms its pixels, and uploads a temporary texture;
-this is a CPU filter path even on accelerated SDL renderers. The target,
+PPM evaluates the shared matrix during layer composition. SDL3's CPU path reads only
+the bounded isolated target, transforms its pixels, and uploads a temporary texture.
+Linux EGL/OpenGL applications can opt in to a shared GPU color matrix. The target,
 readback, editable pixels, and upload are budgeted at 64 MiB per filtered layer.
 Oversized or unavailable filtered targets suppress that scope. Unchanged
 retained layers reuse their cached pixels; a changed matrix invalidates the
 layer's retained command scope.
 
-This establishes RGB matrix filters for Nim Canvas and paint commands. Spatial
-filters such as blur, alpha-changing matrices, and GPU shader filtering remain
-separate follow-up capabilities. C ABI
+The RGB matrix is available to Nim Canvas and paint commands. C ABI
 `0x00010027` exposes copied matrices through Canvas and Custom Paint layer
 functions, with a matching paint-command accessor. ABI `0x00010028` also
 connects foreign RGB filter providers to ordinary Style declarations. Existing
@@ -203,6 +204,13 @@ C layer entry points retain their signatures and create unfiltered layers; see
 Ordinary Style declarations can use these matrices through typed
 [Custom Paint filter providers](custom-paint.md#style-color-filters), with
 bounded subtree isolation and paint-only invalidation.
+
+Low-level Nim paint can also use `pushBlurLayer(bounds, radius)` and
+`popLayer()`. The blur uses a separable binomial Gaussian with clamped edges.
+The integer radius is measured in isolated layer pixels and ranges from 0 to
+16. Blur spreads premultiplied color and alpha together inside the layer.
+A change within the blur invalidates the enclosing blur
+layer so retained redraws include neighboring pixels. [Style blur](custom-paint.md#style-gaussian-blur)
 
 Every effective mutation increments the Canvas revision. A frame callback may
 replace only the Canvas commands without rebuilding or resolving the

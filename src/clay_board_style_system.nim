@@ -35,7 +35,7 @@ import clay_board_style_system/hit/hit_test
 import clay_board_style_system/input/events
 import clay_board_style_system/input/pointer
 import clay_board_style_system/paint/[custom_paint_registry,
-    dirty_tiles, gpu_direct_compositor, gpu_host_compositor, layer_color_filter, paint, paint_command,
+    dirty_tiles, gpu_direct_compositor, gpu_host_compositor, layer_blur, layer_color_filter, paint, paint_command,
     path_geometry, retained_damage]
 import clay_board_style_system/runtime/[accessibility, button, checkbox,
     animation_clock, canvas, component, declarative_keyframes,
@@ -46,7 +46,9 @@ import clay_board_style_system/runtime/[accessibility, button, checkbox,
     gpu_canvas, gpu_canvas_ui, gpu_direct_surface, gpu_direct_surface_ui,
     gpu_display_surface, gpu_display_surface_ui,
     gpu_raster_texture,
-    invalidation, label, link, navigation, navigation_focus,
+    invalidation, drag_preview, drop_indicator, drop_reorder,
+    keyboard_drag, label, link,
+    navigation, navigation_focus,
     navigation_transition, navigation_screen_host, platform_links, progress,
     providers, radio, render_surface, select_box, signal, slider, state_runtime,
     stream_binding, switch, text_input, textarea, ui_root, validation,
@@ -102,6 +104,7 @@ export pointer
 export paint
 export paint_command
 export layer_color_filter
+export LayerBlurRadius, MaxLayerBlurRadius
 export path_geometry
 export custom_paint_registry
 export dirty_tiles
@@ -136,6 +139,10 @@ export gpu_display_surface_ui
 export gpu_raster_texture
 export image
 export invalidation
+export drag_preview
+export drop_indicator
+export drop_reorder
+export keyboard_drag
 export label
 export link
 export navigation

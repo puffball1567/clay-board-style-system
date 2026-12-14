@@ -1,8 +1,8 @@
-import std/[algorithm, hashes, math, options, sets, tables]
+import std/[algorithm, hashes, math, options, sets, strutils, tables]
 
 import ../craft/[pack, style, style_slots]
 import ../core/[color, declaration, geometry, node, raster_surface, rule,
-    selector, style_value, custom_paint]
+    selector, style_value, custom_paint, custom_paint_parameter]
 import ../core/style_resolver
 import ../input/events
 import ../layout/layout
@@ -11,6 +11,8 @@ import ../layout/scroll_state
 import ../paint/paint
 import ../paint/paint_command
 import ../paint/custom_paint_registry
+import ../paint/layer_blur
+import ../paint/layer_color_filter
 import ../text/[font_registry, text_engine]
 import ./animation_clock
 import ./canvas
@@ -22,6 +24,11 @@ import ./motion_lifecycle
 import ./render_surface
 
 type
+  ShaderParameterAnimation = object
+    registration: CustomPaintRegistration
+    owner: NodeId
+    name: string
+
   DisabledSetter* = proc(disabled: bool) {.closure.}
   FieldsetRegister* = proc(setter: DisabledSetter) {.closure.}
   ClipboardTextProvider* = proc(): string {.closure.}
@@ -100,9 +107,13 @@ type
     keyframes: DeclarativeKeyframeRuntime
     transitions: DeclarativeTransitionRuntime
     animationOwners: Table[AnimationId, NodeId]
+    shaderAnimations: Table[AnimationId, ShaderParameterAnimation]
     pendingInvalidation: InvalidationState
     pendingInvalidationRoots: seq[NodeId]
     eventActionPool: seq[EventActionQueue]
+    styledDragSource: Option[NodeId]
+    styledDragTarget: Option[NodeId]
+    styledDropAcceptedTarget: Option[NodeId]
     focusRequestPending*: bool
     focusRequestTarget*: Option[NodeId]
     pointerRequestPending: bool
@@ -162,9 +173,13 @@ proc initUiRoot*(): UiRoot =
     keyframes: initDeclarativeKeyframeRuntime(),
     transitions: initDeclarativeTransitionRuntime(),
     animationOwners: initTable[AnimationId, NodeId](),
+    shaderAnimations: initTable[AnimationId, ShaderParameterAnimation](),
     pendingInvalidation: initInvalidationState(),
     pendingInvalidationRoots: @[],
     eventActionPool: @[],
+    styledDragSource: none(NodeId),
+    styledDragTarget: none(NodeId),
+    styledDropAcceptedTarget: none(NodeId),
     focusRequestPending: false,
     focusRequestTarget: none(NodeId),
     pointerRequestPending: false,
@@ -246,12 +261,65 @@ proc applyEventActions(root: UiRoot; snapshot: EventActionSnapshot) =
     root.frameRequestPending = true
     root.invalidate(ddAnimation)
 
+proc setDragVisualState(
+    root: UiRoot;
+    current: var Option[NodeId];
+    next: Option[NodeId];
+    state: ElementState
+) =
+  if current == next:
+    return
+  if current.isSome and root.tree.isValid(current.get):
+    root.tree.removeState(current.get, state)
+    root.invalidate(current.get, {ddStyle})
+  current = none(NodeId)
+  if next.isSome and root.tree.isValid(next.get):
+    root.tree.addState(next.get, state)
+    root.invalidate(next.get, {ddStyle})
+    current = next
+
+proc updateDragVisualState(root: UiRoot; dispatch: DispatchResult) =
+  case dispatch.event.kind
+  of iekDragStart:
+    root.setDragVisualState(
+      root.styledDropAcceptedTarget, none(NodeId), esDropAccepted
+    )
+    root.setDragVisualState(root.styledDragTarget, none(NodeId), esDragOver)
+    root.setDragVisualState(root.styledDragSource, dispatch.target, esDragging)
+  of iekDragEnter, iekDragOver:
+    if root.styledDragSource.isSome:
+      if root.styledDragTarget != dispatch.target:
+        root.setDragVisualState(
+          root.styledDropAcceptedTarget, none(NodeId), esDropAccepted
+        )
+      root.setDragVisualState(root.styledDragTarget, dispatch.target, esDragOver)
+  of iekDragLeave, iekDragExit:
+    if root.styledDragTarget == dispatch.target:
+      root.setDragVisualState(
+        root.styledDropAcceptedTarget, none(NodeId), esDropAccepted
+      )
+      root.setDragVisualState(root.styledDragTarget, none(NodeId), esDragOver)
+  of iekDrop:
+    root.setDragVisualState(
+      root.styledDropAcceptedTarget, none(NodeId), esDropAccepted
+    )
+    root.setDragVisualState(root.styledDragTarget, none(NodeId), esDragOver)
+  of iekDragEnd:
+    root.setDragVisualState(
+      root.styledDropAcceptedTarget, none(NodeId), esDropAccepted
+    )
+    root.setDragVisualState(root.styledDragTarget, none(NodeId), esDragOver)
+    root.setDragVisualState(root.styledDragSource, none(NodeId), esDragging)
+  else:
+    discard
+
 proc dispatchEvent*(
     root: UiRoot;
     dispatch: DispatchResult
 ): EventOutcome =
   if root.isNil:
     return ignoredEvent()
+  root.updateDragVisualState(dispatch)
   let scope = root.acquireEventActions()
   let scopedDispatch = dispatch.withEventActions(
     scope.actions,
@@ -275,6 +343,32 @@ proc dispatchEvents*(
   for dispatch in dispatches:
     result.mergeOutcome(root.dispatchEvent(dispatch))
 
+proc syncDropAcceptance*(root: UiRoot; state: InteractionState) =
+  ## Reflect the target's decision after its drag-over handler has run.
+  if root.isNil:
+    return
+  let accepted =
+    if root.styledDragSource.isSome and root.styledDragTarget.isSome and
+        state.dragTarget == root.styledDragSource and
+        state.dragOverTarget == root.styledDragTarget and
+        state.dropOperation.isSome:
+      root.styledDragTarget
+    else:
+      none(NodeId)
+  root.setDragVisualState(
+    root.styledDropAcceptedTarget, accepted, esDropAccepted
+  )
+
+proc dispatchEvents*(
+    root: UiRoot;
+    state: var InteractionState;
+    dispatches: openArray[DispatchResult]
+): EventOutcome =
+  for dispatch in dispatches:
+    result.mergeOutcome(root.dispatchEvent(dispatch))
+    if dispatch.event.kind == iekDragOver:
+      root.syncDropAcceptance(state)
+
 proc handleEvent*(root: UiRoot; dispatch: DispatchResult): bool =
   root.dispatchEvent(dispatch).handled
 
@@ -283,6 +377,13 @@ proc handleEvents*(
     dispatches: openArray[DispatchResult]
 ): bool =
   root.dispatchEvents(dispatches).handled
+
+proc handleEvents*(
+    root: UiRoot;
+    state: var InteractionState;
+    dispatches: openArray[DispatchResult]
+): bool =
+  root.dispatchEvents(state, dispatches).handled
 
 proc takeFrameRequest*(root: UiRoot): bool =
   if root.isNil:
@@ -380,6 +481,7 @@ proc startOwnedAnimation*(
 
 proc cancelOwnedAnimation*(root: UiRoot; id: AnimationId): bool {.discardable.} =
   root.animationOwners.del(id)
+  root.shaderAnimations.del(id)
   root.animations.cancelAnimation(id)
 
 proc tickOwnedAnimations*(
@@ -389,7 +491,9 @@ proc tickOwnedAnimations*(
 ): int {.discardable.} =
   var stale: seq[AnimationId]
   for id, owner in root.animationOwners.pairs:
-    if not root.tree.isValid(owner):
+    if not root.tree.isValid(owner) or (id in root.shaderAnimations and
+        not root.customPaints.hasCustomPaintShaderFilterRegistration(
+          root.shaderAnimations.getOrDefault(id).registration)):
       stale.add id
   for id in stale:
     discard root.cancelOwnedAnimation(id)
@@ -401,6 +505,7 @@ proc tickOwnedAnimations*(
       completed.add id
   for id in completed:
     root.animationOwners.del(id)
+    root.shaderAnimations.del(id)
 
 proc scheduleOwnedAnimations*(
     root: UiRoot;
@@ -925,6 +1030,26 @@ proc clearInteractionTargets(
     interaction: var InteractionState;
     removed: HashSet[NodeId]
 ) =
+  if root.styledDragSource.isSome and root.styledDragSource.get in removed:
+    root.styledDragSource = none(NodeId)
+    if root.styledDropAcceptedTarget.isSome:
+      if root.styledDropAcceptedTarget.get in removed:
+        root.styledDropAcceptedTarget = none(NodeId)
+      else:
+        root.setDragVisualState(
+          root.styledDropAcceptedTarget, none(NodeId), esDropAccepted
+        )
+    if root.styledDragTarget.isSome:
+      if root.styledDragTarget.get in removed:
+        root.styledDragTarget = none(NodeId)
+      else:
+        root.setDragVisualState(
+          root.styledDragTarget, none(NodeId), esDragOver
+        )
+  elif root.styledDragTarget.isSome and root.styledDragTarget.get in removed:
+    root.styledDragTarget = none(NodeId)
+    root.styledDropAcceptedTarget = none(NodeId)
+
   if interaction.focusedTarget.isSome and
       interaction.focusedTarget.get in removed:
     let focused = interaction.focusedTarget.get
@@ -935,10 +1060,29 @@ proc clearInteractionTargets(
     if field.isSome and field.get in removed:
       field = none(NodeId)
 
+  if interaction.keyboardDragging and interaction.dragTarget.isSome and
+      interaction.dragTarget.get in removed:
+    for dispatch in interaction.cancelKeyboardDrag():
+      if dispatch.target.isSome and dispatch.target.get notin removed:
+        discard root.events.handle(root.tree, dispatch)
+
+  if (interaction.dragTarget.isSome and
+      interaction.dragTarget.get in removed) or
+      (interaction.dragAutoScrollTarget.isSome and
+      interaction.dragAutoScrollTarget.get in removed):
+    for dispatch in interaction.finishDragAutoScroll(root.scroll):
+      if dispatch.target.isSome and dispatch.target.get notin removed:
+        discard root.events.handle(root.tree, dispatch)
+
   if interaction.pressedTarget.isSome and
       interaction.pressedTarget.get in removed:
     interaction.pressedTarget = none(NodeId)
     interaction.pointerDownPosition = none(Vec2)
+    interaction.pressedButton = none(int)
+    interaction.clearDragTransfer()
+  if interaction.dragOverTarget.isSome and
+      interaction.dragOverTarget.get in removed:
+    discard interaction.declineDropOperation(interaction.dragOverTarget.get)
   clearTarget(interaction.hoveredTarget)
   clearTarget(interaction.pointerCaptureTarget)
   clearTarget(interaction.lastClickTarget)
@@ -1395,6 +1539,118 @@ proc registerCustomPaintFilter*(
     replace = false
 ): bool {.discardable.} =
   root.registerCustomPaintFilterTracked(material, callback, replace).isSome
+
+proc registerCustomPaintBlurTracked*(
+    root: UiRoot;
+    material: string;
+    radius: LayerBlurRadius;
+    replace = false
+): Option[CustomPaintRegistration] =
+  if root.isNil:
+    raise newException(ValueError, "custom paint UiRoot cannot be nil")
+  result = root.customPaints.registerCustomPaintBlurTracked(material, radius, replace)
+  if result.isSome:
+    discard root.invalidateCustomPaintMaterial(material)
+
+proc registerCustomPaintBlur*(
+    root: UiRoot;
+    material: string;
+    radius: LayerBlurRadius;
+    replace = false
+): bool {.discardable.} =
+  ## Register a bounded Gaussian blur for an existing Style filter declaration.
+  root.registerCustomPaintBlurTracked(material, radius, replace).isSome
+
+proc registerCustomPaintShaderFilterTracked*(
+    root: UiRoot;
+    material: string;
+    fallback: LayerColorFilter = nil;
+    replace = false;
+    effectOutset = 0.0'f32
+): Option[CustomPaintRegistration] =
+  if root.isNil:
+    raise newException(ValueError, "custom paint UiRoot cannot be nil")
+  result = root.customPaints.registerCustomPaintShaderFilterTracked(
+    material, fallback, replace, effectOutset)
+  if result.isSome:
+    discard root.invalidateCustomPaintMaterial(material)
+
+proc registerCustomPaintShaderFilter*(
+    root: UiRoot;
+    material: string;
+    fallback: LayerColorFilter = nil;
+    replace = false;
+    effectOutset = 0.0'f32
+): bool {.discardable.} =
+  ## Refer to a renderer-registered shader with a CPU matrix or identity fallback.
+  ## The optional outset expands the effect on every side in logical pixels.
+  root.registerCustomPaintShaderFilterTracked(material, fallback, replace, effectOutset).isSome
+
+proc shaderAnimation(
+    root: UiRoot;
+    owner: NodeId;
+    registration: CustomPaintRegistration;
+    name: string
+): Option[AnimationId] =
+  for id, track in root.shaderAnimations.pairs:
+    if track.owner == owner and track.registration == registration and track.name == name:
+      return some(id)
+
+proc animateCustomPaintShaderFloat*(
+    root: UiRoot;
+    owner: NodeHandle;
+    registration: CustomPaintRegistration;
+    name: string;
+    fromValue, toValue: float32;
+    durationSeconds, nowSeconds: float64;
+    timing = linearTiming();
+    essentialMotion = false
+): AnimationId =
+  ## Animate a float uniform on one Style shader consumer using the owned clock.
+  ## The final value remains until cleared. Cancellation keeps the last sample.
+  if root.isNil or owner.root != root or not root.tree.isValid(owner.id):
+    raise newException(ValueError, "shader animation owner is not active in this UiRoot")
+  let registry = root.customPaints
+  if not registry.hasCustomPaintShaderFilterRegistration(registration):
+    raise newException(ValueError, "shader animation requires an active shader filter registration")
+  if not name.startsWith("u_"):
+    raise newException(ValueError, "shader animation requires a uniform name starting with u_")
+  let initial = customPaintFloat(name, fromValue)
+  discard customPaintFloat(name, toValue)
+  let previous = root.shaderAnimation(owner.id, registration, name)
+  let ownerId = owner.id
+  let spec = animationSpec(durationSeconds, timing = timing,
+    dirtyDomains = {ddPaint}, essentialMotion = essentialMotion,
+    onSample = proc(sample: AnimationSample) =
+      let progress = clamp(sample.progress, 0.0, 1.0)
+      let value = fromValue.float64 + (toValue.float64 - fromValue.float64) * progress
+      discard registry.setCustomPaintShaderParameter(registration, ownerId,
+        customPaintFloat(name, value)))
+  result = root.startOwnedAnimation(owner, spec, nowSeconds)
+  if not registry.setCustomPaintShaderParameter(registration, ownerId, initial):
+    discard root.cancelOwnedAnimation(result)
+    raise newException(ValueError, "shader animation parameter limit exceeded")
+  if previous.isSome:
+    discard root.cancelOwnedAnimation(previous.get)
+  root.shaderAnimations[result] = ShaderParameterAnimation(
+    registration: registration, owner: ownerId, name: name)
+  root.invalidate(ddPaint)
+
+proc clearCustomPaintShaderFloat*(
+    root: UiRoot;
+    owner: NodeHandle;
+    registration: CustomPaintRegistration;
+    name: string
+): bool {.discardable.} =
+  ## Stop this uniform animation and restore its authored Style or default value.
+  if root.isNil or owner.root != root or not root.tree.isValid(owner.id):
+    return false
+  let current = root.shaderAnimation(owner.id, registration, name)
+  if current.isSome:
+    discard root.cancelOwnedAnimation(current.get)
+  result = root.customPaints.clearCustomPaintShaderParameter(registration, owner.id, name)
+  if result:
+    root.invalidate(ddPaint)
 
 proc unregisterCustomPaintMaterial*(
     root: UiRoot;

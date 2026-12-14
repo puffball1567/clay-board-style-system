@@ -3,6 +3,7 @@ import std/[algorithm, options, sets, tables]
 import ../core/[custom_paint, custom_paint_parameter, geometry, node]
 import ./paint_command
 import ./layer_color_filter
+import ./layer_blur
 
 const
   maxCustomPaintDiagnostics* = 256
@@ -35,6 +36,9 @@ type
     status*: CustomPaintResolutionStatus
     commands*: seq[PaintCommand]
     colorFilter*: LayerColorFilter
+    blurRadius*: LayerBlurRadius
+    shaderFilter*: LayerShaderFilter
+    shaderEffectOutset*: float32
 
   CustomPaintMaterialProc* = proc(
     request: CustomPaintRequest
@@ -51,6 +55,11 @@ type
   CustomPaintMaterialEntry = object
     callback: CustomPaintMaterialProc
     filterCallback: CustomPaintFilterProc
+    blurRadius: LayerBlurRadius
+    shaderFilter: bool
+    shaderFallback: LayerColorFilter
+    shaderEffectOutset: float32
+    shaderParameters: ref Table[NodeId, CustomPaintParameters]
     stages: set[CustomPaintStage]
     generation: uint64
 
@@ -154,6 +163,27 @@ proc registerCustomPaintFilter*(
 ): bool {.discardable.} =
   registry.registerCustomPaintFilterTracked(material, callback, replace).isSome
 
+proc registerCustomPaintBlurTracked*(
+    registry: CustomPaintRegistry;
+    material: string;
+    radius: LayerBlurRadius;
+    replace = false
+): Option[CustomPaintRegistration] =
+  registry.registerEntry(material,
+    CustomPaintMaterialEntry(blurRadius: radius, stages: {cpsFilter}), replace)
+
+proc registerCustomPaintShaderFilterTracked*(
+    registry: CustomPaintRegistry;
+    material: string;
+    fallback: LayerColorFilter = nil;
+    replace = false;
+    effectOutset = 0.0'f32
+): Option[CustomPaintRegistration] =
+  validateLayerShaderEffectOutset(effectOutset)
+  registry.registerEntry(material, CustomPaintMaterialEntry(
+    shaderFilter: true, shaderFallback: fallback, shaderEffectOutset: effectOutset,
+    stages: {cpsFilter}), replace)
+
 proc registerCustomPaintMaterial*(
     registry: CustomPaintRegistry;
     material: string;
@@ -201,6 +231,53 @@ proc hasCustomPaintRegistration*(
   registry.materials.getOrDefault(registration.material).generation ==
     registration.generation
 
+proc hasCustomPaintShaderFilterRegistration*(
+    registry: CustomPaintRegistry; registration: CustomPaintRegistration
+): bool =
+  if not registry.hasCustomPaintRegistration(registration):
+    return false
+  registry.materials.getOrDefault(registration.material).shaderFilter
+
+proc setCustomPaintShaderParameter*(
+    registry: CustomPaintRegistry;
+    registration: CustomPaintRegistration;
+    owner: NodeId;
+    parameter: CustomPaintParameter
+): bool =
+  if not registry.hasCustomPaintShaderFilterRegistration(registration):
+    return false
+  registry.materials.withValue(registration.material, entry):
+    if entry[].shaderParameters.isNil:
+      new(entry[].shaderParameters)
+    let previous = entry[].shaderParameters[].getOrDefault(owner)
+    let updated = overlayCustomPaintParameters(previous, customPaintParameters([parameter]))
+    if updated.ok:
+      entry[].shaderParameters[][owner] = updated.parameters
+      return true
+  false
+
+proc clearCustomPaintShaderParameter*(
+    registry: CustomPaintRegistry;
+    registration: CustomPaintRegistration;
+    owner: NodeId;
+    name: string
+): bool =
+  if not registry.hasCustomPaintShaderFilterRegistration(registration):
+    return false
+  registry.materials.withValue(registration.material, entry):
+    if entry[].shaderParameters.isNil:
+      return false
+    let previous = entry[].shaderParameters[].getOrDefault(owner)
+    let updated = previous.withoutCustomPaintParameter(name)
+    if previous == updated:
+      return false
+    if updated.isNil:
+      entry[].shaderParameters[].del(owner)
+    else:
+      entry[].shaderParameters[][owner] = updated
+    return true
+  false
+
 proc noteConsumer(registry: CustomPaintRegistry; material: string; owner: NodeId) =
   if registry.isNil:
     return
@@ -236,6 +313,10 @@ proc removeCustomPaintConsumers*(
 ) =
   if registry.isNil or removed.len == 0:
     return
+  for entry in registry.materials.mvalues:
+    if not entry.shaderParameters.isNil:
+      for owner in removed:
+        entry.shaderParameters[].del(owner)
   var emptyMaterials: seq[string]
   for material, owners in registry.consumers.mpairs:
     if owners.isNil:
@@ -307,9 +388,22 @@ proc resolveCustomPaint*(
     return CustomPaintResolution(status: cprsUnsupportedStage)
 
   if request.stage == cpsFilter:
-    return CustomPaintResolution(
-      status: cprsResolved, colorFilter: entry.filterCallback(request)
-    )
+    if entry.shaderFilter:
+      let overrides =
+        if entry.shaderParameters.isNil: nil
+        else: entry.shaderParameters[].getOrDefault(request.owner)
+      let merged = overlayCustomPaintParameters(request.parameters,
+        overrides)
+      if not merged.ok:
+        registry.addDiagnostic(request, cprsInvalidRequest, "custom paint shader parameter limit exceeded")
+        return CustomPaintResolution(status: cprsResolved, colorFilter: entry.shaderFallback)
+      return CustomPaintResolution(status: cprsResolved,
+        colorFilter: entry.shaderFallback,
+        shaderEffectOutset: entry.shaderEffectOutset,
+        shaderFilter: LayerShaderFilter(material: request.material, parameters: merged.parameters))
+    if entry.filterCallback.isNil:
+      return CustomPaintResolution(status: cprsResolved, blurRadius: entry.blurRadius)
+    return CustomPaintResolution(status: cprsResolved, colorFilter: entry.filterCallback(request))
   let commands = entry.callback(request)
   if commands.len > maxCustomPaintCommands:
     registry.addDiagnostic(

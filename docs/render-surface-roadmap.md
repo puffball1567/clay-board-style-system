@@ -209,8 +209,9 @@ The deterministic CPU reference backend now implements this contract for
 bounded retained commands. A fixed-size, allocation-bounded tile grid maps old
 and new visual bounds through transforms and clips, merges adjacent tile runs,
 and replays only dirty regions into the existing raster image. Published
-`RasterSurface` source dirt is scaled into its destination rather than
-invalidating the full image placement. Scope or text-bound changes that cannot
+`RasterSurface` changes are scaled into their destination across up to eight
+recent publications. Expired history repaints the raster's full placement.
+Scope or text-bound changes that cannot
 yet be bounded conservatively fall back to a full repaint. SDL3 now consumes
 the same planner in its retained static texture: unchanged commands perform no
 texture update, bounded changes clear and replay only affected tiles, and
@@ -221,6 +222,15 @@ uses at most eight disjoint passes and conservatively unions larger region
 sets. Command comparison still scans the retained command sequence, so this
 closes bounded backend pixel work rather than the later indexed `O(dirty)`
 authoring goal.
+
+At unit, uneven fractional, and doubled output scales, SDL3 uses output-pixel
+coverage for solid backgrounds, borders and outlines, and Canvas path
+fills and strokes. Rounded clips preserve texture sampling for affine layers,
+text, gradients, and shadows. The gradient, solid background, border, and path
+tests compare a one-tile repaint with a full redraw. The focused SDL3 OpenGL
+tests run under ARC and ORC in Linux Mesa CI. See the
+[GPU surface test matrix](gpu-surface-test-matrix.md) for the tested cases and
+the AMD Renoir results.
 
 No rasterizer-internal type or owning object crosses the C ABI. Foreign callers
 select CBSS capabilities and policies through CBSS-owned versioned API, while
@@ -346,13 +356,11 @@ closure for the standard CPU/SDL 2D profile and the target's full profile.
 
 ## Phase 3: bgfx GPU Canvas Capability
 
-Status: `In progress; GpuHost ownership, budget accounting, mapped static and
-dynamic Texture with checked partial updates, Buffer, owned color RenderTarget,
-precompiled Shader, typed Uniform and
-Sampler resources, sampled-texture and compute storage-image bindings,
-dependency-safe Graphics and Compute Pipeline resources, bounded Draw/Dispatch
-submission, typed texture copy, asynchronous readback, and the optional bgfxim
-lifecycle adapter are implemented`
+Status: `The optional bgfx host and 2D GPU Canvas path are implemented.
+Direct and hybrid display, mixed SDL layers, and Style filters have Linux
+X11/EGL/OpenGL pixel coverage under ARC and ORC. Production qualification
+continues across additional drivers, physical device loss, and sustained
+GPU-memory pressure.`
 
 bgfx provides portable graphics and compute primitives across the GPU APIs
 selected for each target. CBSS exposes it as an optional capability of the
@@ -399,7 +407,11 @@ The first public part of this contract is implemented as `gpuVisualLayer`.
 component owner. CBSS fixes the layer to the owner's bounds, removes it from
 pointer and accessibility targeting, preserves component-owned semantics, and
 invalidates only the visual layer when a completed GPU frame is published.
-Mask and post-process stages remain later work.
+The Style material path also supports GPU-produced alpha masks through
+readback or hybrid display and post-processing of explicit raster or GPU
+inputs. The opt-in SDL EGL/OpenGL path also applies an RGB matrix, Gaussian
+blur, or a packaged fragment shader to an ordinary Style subtree through
+shared textures.
 
 Version 0.7 visual acceptance includes multiple independent scenes rather than
 one backend probe:
@@ -423,13 +435,15 @@ renderer for ordinary CBSS UI.
 
 The first implementation slices provide a versioned backend-neutral `GpuHost`,
 owned and borrowed attachment, ordered frame tokens, resize and device-loss
-state, and generation-checked resource namespaces with explicit budgets. The
-`cbssGpuBgfx` adapter uses `bgfxim` for the corresponding bgfx lifecycle and
-rejects a second attached bgfx host. Backend-neutral Texture, static/dynamic
-Buffer, owned single-color RenderTarget, precompiled Shader, and typed Graphics
-and Compute Pipeline descriptors now map to real bgfx resources with bounded
-updates and deterministic destruction. Pipelines retain same-namespace,
-stage-correct shader dependencies and prevent early stage destruction.
+state, and generation-checked resource namespaces with explicit budgets.
+Namespace IDs are unique across hosts in a process so each host resolves only
+its own resources and readbacks. The `cbssGpuBgfx` adapter uses `bgfxim` for
+the corresponding bgfx lifecycle and rejects a second attached bgfx host.
+Backend-neutral Texture, static/dynamic Buffer, owned single-color RenderTarget,
+precompiled Shader, and typed Graphics and Compute Pipeline descriptors now map
+to real bgfx resources with bounded updates and deterministic destruction.
+Pipelines retain same-namespace, stage-correct shader dependencies and prevent
+early stage destruction.
 Typed graphics passes and compute dispatches validate target bounds, scissors,
 color formats, layouts, buffer ranges, pipeline kind, namespace, generation,
 work budget, and a host-reserved view-ID range before reaching bgfx. Batched
@@ -454,8 +468,8 @@ duplicating input or semantic ownership. The backend-neutral direct
 Texture/RenderTarget queue, retention, paint command, and readback fallback are
 also implemented. `GpuRasterTexture` provides the opposite CPU-to-GPU boundary:
 it keeps one dynamic Texture mapped to a retained `RasterSurface`, uploads
-consecutive dirty revisions by region, and falls back to one full upload when a
-consumer skips revisions or exceeds its configured region bound. Dynamic
+the merged changes from up to eight recent revisions, and uses a full upload
+when its history expires or the configured region limit is exceeded. Dynamic
 vertex, index, storage-buffer, and texture updates accept synchronously consumed
 borrowed byte spans, allowing staging-buffer slices to cross the host boundary
 without a second application-side allocation. Portable
@@ -479,8 +493,15 @@ antialiased mask pipeline, and submits inside the presentation owner's active
 frame. GPU-native renderers can direct that pass into a compositor-owned typed
 offscreen `RenderTarget`; foreign, stale, mismatched, or feedback targets fail
 before backend submission. Rounded-mask overflow fails closed instead of
-truncating the clip stack. SDL texture-backed offscreen interop and visible
-real-GPU conformance remain release gates below.
+truncating the clip stack. An opt-in hybrid display path now retains both direct
+presentation and bounded readback, so SDL texture-backed offscreen layers can
+draw the completed raster copy when direct composition is unsupported. The
+opt-in Linux EGL/OpenGL compositor draws directly into SDL layers through a
+shared texture and GPU fences. Mesa pixel tests cover ordered paint, clipping,
+fallback, and layer reuse. Draws fully outside the SDL output-pixel clip skip
+shared-context synchronization and frame submission. The mixed-layer fixture
+also passed on AMD Renoir under ARC and ORC. The release gate still requires
+broader driver coverage.
 An owned bgfx adapter now
 recreates its runtime from the latest validated host configuration before
 namespace restoration. A borrowed adapter continues to fail closed because
@@ -493,8 +514,12 @@ policy without treating human-readable backend errors as control flow.
 
 ### Typed Shader Custom Style Painting
 
-Status: `Typed authoring and underlay/overlay/mask composition implemented;
-filter composition remains Version 0.7 work`
+Status: `Typed authoring, underlay/overlay/mask composition, and Style-owned
+RGB matrix and Gaussian blur filters are implemented. SDL EGL/OpenGL can also
+run packaged fragment filters over ordinary UI subtrees, including up to four
+additional sampled inputs, owned float animations, and declared effect
+outsets. SDL reuses the unfiltered texture across uniform-only frames for
+eligible subtrees.`
 
 The primary intended use of shaders in ordinary CBSS UI is not to reimplement
 the layout engine, text stack, or every control on the GPU. CBSS first resolves
@@ -539,20 +564,11 @@ a second style system and does not require application code to manage a GPU
 pipeline.
 
 ```nim
-proc liquidButtonStyle*(): UiStyle =
-  let liquid = gpuPaint(
-    shader = shaderResource("liquid-button"),
-    fallback = linearGradient(...),
-    effectOutset = px(8)
-  )
-
-  uiStyle([
-    customPaint(liquid, stage = cpsOverlay),
-    borderRadius(10),
-    overflow("visible")
-  ])
-
-button.applyStyle(liquidButtonStyle())
+discard ui.registerCustomPaintShaderFilter("panel-halo", effectOutset = 8)
+let panelStyle = uiStyle([
+  customPaint("panel-halo", cpsFilter),
+  decl("border-radius", px(10))
+])
 ```
 
 Custom paint declarations participate in the existing Style merge, component
@@ -615,10 +631,19 @@ emits deterministic bgfx source at build time and its compiled
 artifact uses the same retained Pipeline contract as low-level GPU submission.
 A build-only wrapper invokes the official `shaderc` without shell evaluation,
 and bounded checksummed packages retain unique target variants for runtime
-selection. Retained-layer filter composition, production mapping from
-typed parameters to backend bindings, visual-shape hit testing, and arbitrary
-scene picking remain later layers on the same contract. See
-[Custom Paint](custom-paint.md) for the current public API and failure rules.
+selection. RGB matrix and Gaussian blur filters compose over Style-owned visual
+groups on the CPU or through opt-in SDL EGL/OpenGL texture sharing. The same
+shared-texture path runs packaged Fragment filters over the layer and up to
+four registered material textures, and maps typed Style parameters to its
+vec4 uniforms. Owned float animations sample the existing clock and schedule
+paint-only invalidation, with a final value and no deadline after completion.
+SDL retains bounded, replayable sources across uniform-only frames under the
+[Style shader reuse rules](gpu-direct-surfaces.md#sdl-opengl-style-shader-filters).
+Style shader filters can declare a symmetric logical-pixel outset for output
+outside the source clip.
+Retained GPU filter chains process explicit Canvas, Motion Scene, raster, and
+GPU inputs. Visual-shape hit testing and arbitrary scene picking remain open.
+See [Custom Paint](custom-paint.md) for the current public API and failure rules.
 
 This bounded Custom Style path is the scope of the design above. It ends at
 declaratively attaching packaged shader paint to an ordinary CPU-defined CBSS

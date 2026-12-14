@@ -12,6 +12,91 @@ proc swapRedGreen(): LayerColorFilter =
   colorMatrixFilter([0.0'f32, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0])
 
 suite "retained layer color filters":
+  test "blur samples across a partial repaint while preserving the outside":
+    let commands = [
+      pushBlurLayer(rect(1, 1, 5, 5), 1, opacity = 0.5),
+      fillRect(rect(3, 3, 1, 1), rgb(1, 0, 0)), popLayer()]
+    let transparent = rgba(0, 0, 0, 0)
+    let full = render(commands, 7, 7, transparent)
+    check full.pixel(3, 3) == [255'u8, 0, 0, 32]
+    check full.pixel(4, 3) == [255'u8, 0, 0, 16]
+    check full.pixel(4, 4) == [255'u8, 0, 0, 8]
+    check full.pixel(5, 4) == [0'u8, 0, 0, 0]
+    var partial = initRasterImage(7, 7, rgb(0, 0, 1))
+    partial.renderInto(commands, rect(4, 3, 1, 1), transparent)
+    check partial.pixel(4, 3) == full.pixel(4, 3)
+    check partial.pixel(3, 3) == [0'u8, 0, 255, 255]
+
+  test "named color filters preserve alpha and share the matrix contract":
+    let input = rgba(0.25, 0.5, 0.75, 0.4)
+    for identity in [
+        brightnessColorFilter(1), contrastColorFilter(1),
+        saturationColorFilter(1), grayscaleColorFilter(0),
+        invertColorFilter(0), sepiaColorFilter(0),
+        hueRotateColorFilter(0), hueRotateColorFilter(360),
+        hueRotateColorFilter(-360)]:
+      check identity.isNil
+    check brightnessColorFilter(2).applyLayerColorFilter(input) ==
+      rgba(0.5, 1, 1, 0.4)
+    check contrastColorFilter(0).applyLayerColorFilter(input) ==
+      rgba(0.5, 0.5, 0.5, 0.4)
+    let desaturated = saturationColorFilter(0).applyLayerColorFilter(input)
+    check abs(desaturated.r - 0.4649) < 0.0001
+    check abs(desaturated.g - desaturated.r) < 0.0001
+    check abs(desaturated.b - desaturated.r) < 0.0001
+    check sameLayerColorFilter(
+      grayscaleColorFilter(1), saturationColorFilter(0))
+    check invertColorFilter(1).applyLayerColorFilter(input) ==
+      rgba(0.75, 0.5, 0.25, 0.4)
+    for invalid in [NaN.float32, Inf.float32, NegInf.float32, -0.1'f32]:
+      expect ValueError:
+        discard brightnessColorFilter(invalid)
+      expect ValueError:
+        discard grayscaleColorFilter(invalid)
+    expect ValueError:
+      discard contrastColorFilter(4.1)
+    expect ValueError:
+      discard saturationColorFilter(4.1)
+    expect ValueError:
+      discard grayscaleColorFilter(1.1)
+    expect ValueError:
+      discard invertColorFilter(1.1)
+
+  test "sepia and hue rotation share the layer matrix path":
+    let translucentRed = rgba(1, 0, 0, 0.4)
+    let sepia = sepiaColorFilter(1).applyLayerColorFilter(translucentRed)
+    check abs(sepia.r - 0.393) < 0.0001
+    check abs(sepia.g - 0.349) < 0.0001
+    check abs(sepia.b - 0.272) < 0.0001
+    check sepia.a == translucentRed.a
+    let halfSepia = sepiaColorFilter(0.5).applyLayerColorFilter(translucentRed)
+    check abs(halfSepia.r - 0.6965) < 0.0001
+    check abs(halfSepia.g - 0.1745) < 0.0001
+    check abs(halfSepia.b - 0.136) < 0.0001
+    let rotated = hueRotateColorFilter(90).applyLayerColorFilter(translucentRed)
+    check rotated.r < 0.0001
+    check abs(rotated.g - 0.356) < 0.0001
+    check rotated.b == 0
+    check rotated.a == translucentRed.a
+    check sameLayerColorFilter(hueRotateColorFilter(30),
+      hueRotateColorFilter(390))
+    let image = render([
+      pushLayer(rect(0, 0, 1, 1), colorFilter = sepiaColorFilter(1)),
+      fillRect(rect(0, 0, 1, 1), rgb(1, 0, 0)), popLayer(),
+      pushLayer(rect(1, 0, 1, 1), colorFilter = hueRotateColorFilter(90)),
+      fillRect(rect(1, 0, 1, 1), rgb(1, 0, 0)), popLayer()
+    ], 2, 1)
+    check image.pixel(0, 0) == [100'u8, 89, 69, 255]
+    check image.pixel(1, 0) == [0'u8, 91, 0, 255]
+    for invalid in [NaN.float32, Inf.float32, NegInf.float32]:
+      expect ValueError:
+        discard sepiaColorFilter(invalid)
+      expect ValueError:
+        discard hueRotateColorFilter(invalid)
+    for invalid in [-0.1'f32, 1.1'f32]:
+      expect ValueError:
+        discard sepiaColorFilter(invalid)
+
   test "matrices are copied, finite, and evaluated before channel clamping":
     var matrix = identityColorMatrix
     matrix[0] = -1
