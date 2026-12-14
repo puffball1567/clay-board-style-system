@@ -55,6 +55,15 @@ proc durationMs*(clip: SpriteClip): int64 =
     raise newException(ValueError, "a sprite clip is required")
   clip.ends[^1]
 
+proc sampleLoop*(clip: SpriteClip; elapsedMs: int64): tuple[
+    index: int, sourceRegion: RasterRegion, remainingMs: int64] =
+  ## Sample a repeating clip without allocating a player or changing a scene.
+  if elapsedMs < 0:
+    raise newException(ValueError, "negative sprite sample time")
+  let position = elapsedMs mod clip.durationMs
+  let index = clip.ends.upperBound(position)
+  (index, clip.regions[index], clip.ends[index] - position)
+
 proc motionSpriteTrack*(target: MotionObjectId; clip: SpriteClip): MotionSpriteTrack =
   ## Use a clip alongside position, color, and other tracks on a shared timeline.
   let total = clip.durationMs.float64
@@ -136,13 +145,12 @@ proc sample(player: SpritePlayer; scheduler: var FrameScheduler;
     iteration = player.iterations.int64 - 1
     index = player.clip.regions.high
   else:
-    let position = elapsed mod duration
-    index = player.clip.ends.upperBound(position)
+    let frame = player.clip.sampleLoop(elapsed)
+    index = frame.index
     if pausing:
       player.status = spsPaused
     else:
-      let remaining = player.clip.ends[index] - position
-      scheduler.requestDeadline((player.lastMs.float64 + remaining.float64) / 1000.0)
+      scheduler.requestDeadline((player.lastMs.float64 + frame.remainingMs.float64) / 1000.0)
 
   let entry = SpriteFrameEvent(index: index, iteration: iteration,
     sourceRegion: player.clip.regions[index])

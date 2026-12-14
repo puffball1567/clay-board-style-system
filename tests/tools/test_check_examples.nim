@@ -21,4 +21,5 @@ suite "example contract discovery":
     check "examples/v07_gpu_showcase_demo.nim" notin examples
     check "examples/v07_design_showcase_demo.nim" in examples
     check "examples/v08_studio_demo.nim" in examples
+    check "examples/tiled_map_demo.nim" in examples
     check "examples/studio/gpu_filter.nim" notin examples

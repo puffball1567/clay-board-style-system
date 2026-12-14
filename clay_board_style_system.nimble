@@ -259,6 +259,7 @@ task testMotionAsan, "Run retained runtime tests under AddressSanitizer":
       ("motion_scene", "tests/runtime/test_motion_scene.nim"),
       ("motion_scene_timeline", "tests/runtime/test_motion_scene_timeline.nim"),
       ("sprite_animation", "tests/runtime/test_sprite_animation.nim"),
+      ("tiled_map", "tests/runtime/test_tiled_map.nim"),
       ("command", "tests/runtime/test_command.nim"),
       ("cue", "tests/runtime/test_cue.nim"),
       ("cue_canvas", "tests/runtime/test_cue_canvas.nim"),
@@ -310,6 +311,7 @@ task testUbsan, "Run numeric, layout, transform, and motion tests under Undefine
       ("motion_scene", "tests/runtime/test_motion_scene.nim"),
       ("motion_scene_timeline", "tests/runtime/test_motion_scene_timeline.nim"),
       ("sprite_animation", "tests/runtime/test_sprite_animation.nim"),
+      ("tiled_map", "tests/runtime/test_tiled_map.nim"),
       ("validation", "tests/runtime/test_validation.nim")
     ]:
       let testName = test[0]
@@ -337,6 +339,7 @@ task testLsan, "Run retained lifecycle tests under LeakSanitizer on Linux":
         ("motion_scene", "tests/runtime/test_motion_scene.nim"),
         ("motion_scene_timeline", "tests/runtime/test_motion_scene_timeline.nim"),
         ("sprite_animation", "tests/runtime/test_sprite_animation.nim"),
+        ("tiled_map", "tests/runtime/test_tiled_map.nim"),
         ("command", "tests/runtime/test_command.nim"),
         ("cue", "tests/runtime/test_cue.nim"),
         ("cue_canvas", "tests/runtime/test_cue_canvas.nim"),
@@ -679,6 +682,11 @@ task luxuryHotelDemo, "Run the luxury hotel concierge application demo":
   exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
   exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
   exec "env LD_LIBRARY_PATH=native/cosmic_text_bridge/target/release:native/image_bridge/target/release nim c -r --mm:arc --path:src --nimcache:/tmp/clay_board_style_system_luxury_hotel_demo_nimcache --out:/tmp/clay_board_style_system_luxury_hotel_demo examples/luxury_hotel_demo.nim"
+
+task tiledGarden, "Explore a Tiled map with animated water and two layers":
+  exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
+  exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
+  exec "env LD_LIBRARY_PATH=native/cosmic_text_bridge/target/release:native/image_bridge/target/release nim c -r -d:release --mm:arc --path:src --nimcache:nimcache/tiled_garden --out:nimcache/tiled_map_demo examples/tiled_map_demo.nim"
 
 task v08Studio, "Explore color filters, pixel editing and animated curves":
   exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"

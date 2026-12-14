@@ -12,6 +12,9 @@ release. Before 1.0, minor releases may contain public API changes.
 - Motion Scene sprites now support per-frame durations, finite and continuous
   playback, pause and resume, and optional frame-entry events. The opt-in
   player schedules wake-ups at frame boundaries.
+- Canvas can display finite orthogonal Tiled JSON maps using application-owned
+  atlases. The new garden demo shows animated water, layer toggling, zoom and
+  scrolling. Only visible animated tiles request frame deadlines.
 
 ## [0.8.0] - 2026-12-14
 
