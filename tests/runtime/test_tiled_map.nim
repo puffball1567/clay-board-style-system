@@ -1,7 +1,7 @@
 import std/[json, options, strutils, unittest]
 import clay_board_style_system
-import clay_board_style_system/backends/ppm/raster
-import clay_board_style_system/runtime/[tiled_map, tiled_map_canvas]
+import clay_board_style_system/backends/ppm/[raster, retained_canvas]
+import clay_board_style_system/runtime/[tiled_map, tiled_map_cache, tiled_map_canvas]
 
 proc atlas(w, h: int; red: openArray[int]): RasterSurface =
   result = newRasterSurface(w, h)
@@ -72,6 +72,11 @@ suite "Tiled orthogonal maps":
       let canvas = newCanvas2D()
       canvas.drawTiledMap(m, tiledViewport(rect(0, 0, 2, 2)))
       check canvas.pixels(2, 2) == expected[i]
+      canvas.clear()
+      let cache = newTiledMapCache(m)
+      canvas.drawTiledMap(cache, tiledViewport(rect(0, 0, 2, 2)))
+      check cache.stats.cachedLayers == 1
+      check canvas.pixels(2, 2) == expected[i]
 
   test "non-square diagonal tiles stay within the original destination":
     let doc = document()
@@ -81,7 +86,12 @@ suite "Tiled orthogonal maps":
     doc["tilesets"][0]["tilecount"] = %1
     doc["layers"][0]["data"] = %*[536870913, 0, 0]
     let canvas = newCanvas2D()
-    canvas.drawTiledMap(load(doc), tiledViewport(rect(1, 0, 4, 2), zoom = 2))
+    let m = load(doc)
+    let view = tiledViewport(rect(1, 0, 4, 2), zoom = 2)
+    canvas.drawTiledMap(m, view)
+    let cached = newCanvas2D()
+    cached.drawTiledMap(newTiledMapCache(m), view)
+    check cached.pixels(6, 2) == canvas.pixels(6, 2)
     canvas.fillRect(rect(5, 0, 1, 1), rgb(1, 0, 0))
     check canvas.pixels(6, 2) == @[0, 40, 40, 40, 40, 255, 0, 200, 200, 200, 200, 0]
 
@@ -212,5 +222,135 @@ suite "Tiled orthogonal maps":
     expect ValueError: canvas.drawTiledMap(m, tiledViewport(rect(0, 0, n.float32, 1)))
     check canvas.revision == before and canvas.commands.len == 0
     check canvas.drawTiledMap(m, tiledViewport(rect(0, 0, 4, 1))).drawnTiles == 0
+
+
+suite "retained Tiled layers":
+  test "a frame change damages only the animated cell beside unrelated UI":
+    let doc = document()
+    doc["tilesets"][0]["tiles"] = %*[{"id": 0, "animation": [
+      {"tileid": 0, "duration": 80}, {"tileid": 1, "duration": 120}]}]
+    doc["layers"].add %*{"type": "tilelayer", "width": 3, "height": 1,
+      "opacity": 0.5, "data": [2, 2, 0]}
+    let m = load(doc)
+    let cache = newTiledMapCache(m)
+    let view = tiledViewport(rect(2, 0, 6, 2), zoom = 2)
+    let target = newRetainedRasterCanvas(12, 2, rgb(0, 0, 0), tileSize = 2)
+    let bounds = rect(0, 0, 12, 2)
+    let canvas = newCanvas2D()
+    let direct = newCanvas2D()
+    for t in [0'i64, 79, 80, 280, 400]:
+      canvas.clear()
+      direct.clear()
+      let draw = canvas.drawTiledMap(cache, view, t)
+      check draw == direct.drawTiledMap(m, view, t)
+      check cache.stats.cachedLayers == 2
+      check cache.stats.pixelBytes == 96
+      check canvas.commands.len == 2
+      for c in [canvas, direct]:
+        c.fillRect(rect(8, 0, 4, 2), rgb(0, 1, 0))
+      let plan = target.update(canvas.paintCommands(NodeId(0), bounds))
+      let expected = render(direct.paintCommands(NodeId(0), bounds), 12, 2, rgb(0, 0, 0))
+      check target.image.pixels == expected.pixels
+      if t == 0:
+        check cache.stats.updatedTiles == 4
+        check plan.fullRepaint
+      elif t == 80 or t == 400:
+        check cache.stats.updatedTiles == 1
+        check plan.regions == @[rect(2, 0, 2, 2)]
+      else:
+        check cache.stats.updatedTiles == 0
+        check plan.dirtyTiles == 0
+
+  test "published atlas patches reach all consumers and expired history refreshes safely":
+    let a = atlas(2, 1, [40, 200])
+    let doc = document()
+    doc["layers"][0]["data"] = %*[1, 2, 1]
+    let m = parseTiledMap($doc, [("a.png", a)])
+    let cache = newTiledMapCache(m)
+    let view = tiledViewport(rect(0, 0, 3, 1))
+    let canvas = newCanvas2D()
+    canvas.drawTiledMap(cache, view)
+    let retained = canvas.commands[0].rasterSurface
+    a.updateRegion(rasterRegion(0, 0, 1, 1), [75'u8, 0, 0, 255])
+    canvas.clear()
+    canvas.drawTiledMap(cache, view)
+    check cache.stats.updatedTiles == 0
+    check canvas.pixels(3, 1) == @[40, 200, 40]
+    discard a.publish()
+    canvas.clear()
+    canvas.drawTiledMap(cache, view)
+    check canvas.commands[0].rasterSurface == retained
+    check retained.dirtyRegions == @[rasterRegion(0, 0, 1, 1), rasterRegion(2, 0, 1, 1)]
+    check cache.stats.updatedTiles == 2
+    check canvas.pixels(3, 1) == @[75, 200, 75]
+    for i in 0 .. MaxRasterDirtyRevisions:
+      a.updateRegion(rasterRegion(1, 0, 1, 1), [90'u8, 0, 0, 255])
+      discard a.publish()
+    canvas.clear()
+    canvas.drawTiledMap(cache, view)
+    check cache.stats.updatedTiles == 3
+    check canvas.pixels(3, 1) == @[75, 90, 75]
+
+  test "panning across a clipped tile reuses pixels and crossing a boundary replaces them":
+    let doc = document()
+    doc["layers"][0]["offsetx"] = %0.5
+    let m = load(doc)
+    let cache = newTiledMapCache(m)
+    let canvas = newCanvas2D()
+    let direct = newCanvas2D()
+    for origin in [0.5'f32, 0.75, 1, 2, 3, 5]:
+      let view = tiledViewport(rect(1, 1, 6, 4), vec2(origin, 0), zoom = 4)
+      canvas.clear()
+      direct.clear()
+      check canvas.drawTiledMap(cache, view) == direct.drawTiledMap(m, view)
+      check not cache.stats.usedDirectDrawing
+      check canvas.pixels(8, 6) == direct.pixels(8, 6)
+      if origin == 0.75 or origin == 1: check cache.stats.updatedTiles == 0
+      if origin == 2: check cache.stats.updatedTiles == 1
+      if origin == 5: check cache.stats.pixelBytes == 0
+
+  test "toggling a layer preserves siblings and stops hidden deadlines":
+    let doc = document()
+    doc["tilesets"][0]["tiles"] = %*[{"id": 0, "animation": [
+      {"tileid": 0, "duration": 80}, {"tileid": 1, "duration": 120}]}]
+    doc["layers"].add %*{"type": "tilelayer", "width": 3, "height": 1,
+      "data": [0, 2, 0]}
+    let m = load(doc)
+    let cache = newTiledMapCache(m)
+    let view = tiledViewport(rect(0, 0, 3, 1))
+    let canvas = newCanvas2D()
+    canvas.drawTiledMap(cache, view)
+    let upper = canvas.commands[1].rasterSurface
+    m.setLayerVisible(0, false)
+    canvas.clear()
+    check canvas.drawTiledMap(cache, view, 80).nextFrameInMs.isNone
+    check cache.stats.cachedLayers == 1 and cache.stats.updatedTiles == 0
+    check canvas.commands[0].rasterSurface == upper
+    m.setLayerVisible(0, true)
+    canvas.clear()
+    check canvas.drawTiledMap(cache, view, 90).nextFrameInMs.get == 110
+    check cache.stats.updatedTiles == 2
+    check canvas.pixels(3, 1) == @[200, 200, 200]
+
+  test "fractional and over-budget views fall back without partial cached commands":
+    let m = load(document())
+    let cache = newTiledMapCache(m, maxBytes = 12)
+    let normal = tiledViewport(rect(0, 0, 3, 1))
+    let canvas = newCanvas2D()
+    canvas.drawTiledMap(cache, normal)
+    check cache.stats.pixelBytes == 12
+    for view in [tiledViewport(rect(0, 0, 6, 2), zoom = 2),
+        tiledViewport(rect(0, 0, 3, 1), vec2(0.5, 0)),
+        tiledViewport(rect(0, 0, 3, 1), zoom = 0.5)]:
+      canvas.clear()
+      let direct = newCanvas2D()
+      check canvas.drawTiledMap(cache, view) == direct.drawTiledMap(m, view)
+      check cache.stats.usedDirectDrawing and cache.stats.pixelBytes == 0
+      check canvas.commands.len == direct.commands.len
+      check canvas.pixels(6, 2) == direct.pixels(6, 2)
+    canvas.clear()
+    expect ValueError: canvas.drawTiledMap(cache, normal, -1)
+    expect ValueError: discard newTiledMapCache(m, 0)
+    check canvas.commands.len == 0
 
 resetOutputFormatters()

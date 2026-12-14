@@ -3,7 +3,8 @@ import std/[monotimes, options, os, strutils, times]
 import clay_board_style_system
 import clay_board_style_system/backends/ppm/raster
 import clay_board_style_system/backends/sdl3/renderer
-import clay_board_style_system/runtime/[tiled_map, tiled_map_canvas]
+import clay_board_style_system/runtime/[tiled_map, tiled_map_cache, tiled_map_canvas]
+import clay_board_style_system/text/[cosmic_text_engine, font_registry]
 
 const
   windowW = 720
@@ -41,7 +42,10 @@ proc makeAtlas(): RasterSurface =
 
 proc run() =
   let m = parseTiledMap(garden, [("garden.png", makeAtlas())])
+  let cache = newTiledMapCache(m)
   let canvas = newCanvas2D()
+  let fonts = initFontRegistry()
+  let cosmic = CosmicTextEngine()
   let bounds = rect(0, 0, windowW, windowH)
   var renderer = initSdl3Renderer("CBSS Garden | Space: layer   Z: zoom   Arrows: pan",
     windowW, windowH, resizable = false)
@@ -54,9 +58,9 @@ proc run() =
     let now = (getMonoTime() - start).inMilliseconds
     let view = tiledViewport(bounds, origin, zoom)
     canvas.clear()
-    let draw = canvas.drawTiledMap(m, view, now)
+    let draw = canvas.drawTiledMap(cache, view, now)
     if capture.len > 0: renderer.requestFrameCapture()
-    renderer.render(canvas.paintCommands(NodeId(1), bounds))
+    renderer.renderLayered(canvas.paintCommands(NodeId(1), bounds), cosmic, fonts)
     if capture.len > 0:
       let image = renderer.capturedFrame().get()
       RasterImage(width: image.width, height: image.height,

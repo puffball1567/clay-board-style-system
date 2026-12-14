@@ -1508,11 +1508,14 @@ Implemented on the development branch:
   handles all eight flip combinations and schedules visible tile animations.
   The garden demo uses keyboard controls for zoom, scrolling and visibility.
   The same viewport converts Canvas positions to cells for each layer.
+- [Cached tile layers](tiled-maps.md#cache-layers) reuse visible raster surfaces
+  and publish changes for animated cells and atlas edits. The retained CPU
+  and SDL3 renderers use those regions to limit repainting. Pixel-aligned
+  views can reuse the same surfaces while panning within a tile range.
 
 Remaining work:
 
-- Cached static layers and dirty-region updates so a changing sprite or tile
-  region does not repaint unrelated UI.
+- Reuse overlapping rows and columns when scrolling across tile boundaries.
 - Pointer, keyboard and focus routing between a tiled panel and surrounding
   controls.
 - Evaluate TMX/XML and additional map orientations after the orthogonal JSON

@@ -548,10 +548,9 @@ proc fillPath(
             )
           )
 
-proc rasterPixelColor(surface: RasterSurface; x, y: int;
+proc rasterPixelColor(pixels: openArray[uint8]; width, x, y: int;
     opacity: float32; tint: Color): Color =
-  let offset = (y * surface.width + x) * RasterBytesPerPixel
-  let pixels = surface.pixels
+  let offset = (y * width + x) * RasterBytesPerPixel
   rgba(
     pixels[offset].float32 / 255.0'f32 * tint.r,
     pixels[offset + 1].float32 / 255.0'f32 * tint.g,
@@ -576,6 +575,9 @@ proc drawRasterSurface(
   )
   let opacity = clamp(command.rasterOpacity, 0.0'f32, 1.0'f32)
   let source = command.rasterSourceRegion
+  # The surface stays alive and unchanged throughout this draw.
+  let pixels {.cursor.} = surface.pixels
+  let width = surface.width
   for y in bounds.y0 ..< bounds.y1:
     for x in bounds.x0 ..< bounds.x1:
       let destination = vec2(x.float32 + 0.5'f32, y.float32 + 0.5'f32)
@@ -595,7 +597,7 @@ proc drawRasterSurface(
         source.y, source.y + source.height - 1
       )
       image.putPixel(x, y,
-        surface.rasterPixelColor(sourceX, sourceY, opacity, command.rasterTint))
+        rasterPixelColor(pixels, width, sourceX, sourceY, opacity, command.rasterTint))
 
 proc prepareLinearGradient(rect: Rect; gradient: LinearGradient): PpmLinearGradientSampler =
   let radians = (gradient.angle - 90.0'f32) * PI / 180.0'f32
