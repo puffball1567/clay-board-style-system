@@ -424,3 +424,58 @@ General paths and text as scene objects, nested effect groups,
 arbitrary matrix tracks, seeking an existing timeline, and C ABI
 authoring remain follow-ups. `examples/motion_scene_demo.nim` renders a
 deterministically sampled timeline to PPM for headless inspection.
+
+## Duration-based sprite playback
+
+Import `runtime/sprite_animation` when an atlas specifies a hold time for
+each frame. This example animates a three-color indicator on a single Canvas.
+
+```nim
+import std/options
+import clay_board_style_system
+import clay_board_style_system/runtime/[motion_scene, motion_scene_ui,
+  sprite_animation, sprite_animation_ui]
+
+let atlas = newMotionImageAsset(3, 1, [
+  255'u8, 80, 40, 255, 255, 185, 20, 255, 20, 205, 130, 255])
+let id = MotionObjectId(1)
+let scene = newMotionScene(motionSceneSnapshot(size(32, 32), [
+  motionSprite(id, rect(0, 0, 32, 32), atlas, rasterRegion(0, 0, 1, 1))]))
+let clip = newSpriteClip([
+  SpriteFrame(sourceRegion: rasterRegion(0, 0, 1, 1), durationMs: 100),
+  SpriteFrame(sourceRegion: rasterRegion(1, 0, 1, 1), durationMs: 250),
+  SpriteFrame(sourceRegion: rasterRegion(2, 0, 1, 1), durationMs: 50)])
+let ui = initUiRoot()
+let view = ui.motionScene(scene)
+let player = newSpritePlayer(scene, id, clip, nowMs = 0, iterations = 0)
+var scheduler = initFrameScheduler()
+player.advance(view, scheduler, nowMs = 0)
+doAssert scheduler.nextDeadline.get == 0.1
+scheduler.clearDeadline()
+let entry = player.advance(view, scheduler, nowMs = 100)
+doAssert entry.get.index == 1
+doAssert scheduler.nextDeadline.get == 0.35
+```
+
+Use monotonic integer milliseconds for the player and the same time origin
+in seconds for `FrameScheduler`. Clear consumed deadlines once per UI wake-up
+before advancing all producers. The default plays once and holds the last
+frame. A positive `iterations` counts total plays and zero loops indefinitely.
+Clips copy 1–1,024 frames with positive durations totaling at most
+2,147,483,647 ms. The player validates all regions against the atlas up front.
+
+`advance` returns an optional event on first entry and when the zero-based
+frame index or iteration changes. Late calls sample the current frame directly.
+Repeated regions still report entries but leave paint clean. Use
+`player.pause(scheduler, nowMs)` to sample and freeze, then
+`player.resume(nowMs)` and advance again to schedule the next change.
+Call `view.publish()` after a headless advance or pause changes a mounted scene.
+The view overload of `advance` publishes automatically and cancels playback
+when the mount is disposed. A removed target, a replacement atlas or an
+external source-region edit also cancels the player.
+
+For a batch of sprites animated together with other properties, import
+`runtime/motion_scene_timeline` and use `motionSpriteTrack(id, clip)` with
+`durationSeconds = clip.durationMs.float64 / 1000`. This follows the timeline's
+timing, direction and reduced-motion settings. Use one playback owner per
+target. The timeline owns the entire snapshot while it runs.

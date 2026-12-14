@@ -1496,10 +1496,16 @@ bundle Tiled itself: its visual-surface module reads the needed subset of a
 Tiled-exported JSON map, operates on that map data, and draws it through the
 shared SDL/Canvas path.
 
-Planned work:
+Implemented on the development branch:
 
-- An opt-in CBSS sprite-animation module with texture regions, frame timing,
-  loop policy, playback state, and optional frame events.
+- [Duration-based sprite playback](motion-scene.md#duration-based-sprite-playback)
+  uses retained Motion Scene atlas regions. Clips support per-frame durations,
+  finite or continuous playback, pause, resume, cancellation and sampled frame
+  events. The player requests the next frame boundary and skips repainting
+  repeated regions. Clips can also supply tracks for a shared timeline.
+
+Remaining work:
+
 - An opt-in CBSS Tiled-output importer/renderer that reads the required subset
   of Tiled JSON and renders application-owned tilesets and map data inside a
   normal CBSS box. It includes clipping, viewport transforms, layer

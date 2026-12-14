@@ -258,6 +258,7 @@ task testMotionAsan, "Run retained runtime tests under AddressSanitizer":
       ("declarative_keyframes", "tests/runtime/test_declarative_keyframes.nim"),
       ("motion_scene", "tests/runtime/test_motion_scene.nim"),
       ("motion_scene_timeline", "tests/runtime/test_motion_scene_timeline.nim"),
+      ("sprite_animation", "tests/runtime/test_sprite_animation.nim"),
       ("command", "tests/runtime/test_command.nim"),
       ("cue", "tests/runtime/test_cue.nim"),
       ("cue_canvas", "tests/runtime/test_cue_canvas.nim"),
@@ -308,6 +309,7 @@ task testUbsan, "Run numeric, layout, transform, and motion tests under Undefine
       ("declarative_keyframes", "tests/runtime/test_declarative_keyframes.nim"),
       ("motion_scene", "tests/runtime/test_motion_scene.nim"),
       ("motion_scene_timeline", "tests/runtime/test_motion_scene_timeline.nim"),
+      ("sprite_animation", "tests/runtime/test_sprite_animation.nim"),
       ("validation", "tests/runtime/test_validation.nim")
     ]:
       let testName = test[0]
@@ -334,6 +336,7 @@ task testLsan, "Run retained lifecycle tests under LeakSanitizer on Linux":
         ("declarative_keyframes", "tests/runtime/test_declarative_keyframes.nim"),
         ("motion_scene", "tests/runtime/test_motion_scene.nim"),
         ("motion_scene_timeline", "tests/runtime/test_motion_scene_timeline.nim"),
+        ("sprite_animation", "tests/runtime/test_sprite_animation.nim"),
         ("command", "tests/runtime/test_command.nim"),
         ("cue", "tests/runtime/test_cue.nim"),
         ("cue_canvas", "tests/runtime/test_cue_canvas.nim"),
