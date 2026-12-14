@@ -1503,19 +1503,20 @@ Implemented on the development branch:
   finite or continuous playback, pause, resume, cancellation and sampled frame
   events. The player requests the next frame boundary and skips repainting
   repeated regions. Clips can also supply tracks for a shared timeline.
+- [Tiled JSON maps](tiled-maps.md) support finite orthogonal tile layers and
+  embedded atlas definitions. Canvas clips the map, culls offscreen cells,
+  handles all eight flip combinations and schedules visible tile animations.
+  The garden demo uses keyboard controls for zoom, scrolling and visibility.
+  The same viewport converts Canvas positions to cells for each layer.
 
 Remaining work:
 
-- An opt-in CBSS Tiled-output importer/renderer that reads the required subset
-  of Tiled JSON and renders application-owned tilesets and map data inside a
-  normal CBSS box. It includes clipping, viewport transforms, layer
-  visibility, tile flip flags, and Tiled tile animation, but does not ship the
-  Tiled editor or a copy of its implementation. TMX/XML and less common map
-  orientations can follow after the JSON/orthogonal path is stable.
 - Cached static layers and dirty-region updates so a changing sprite or tile
   region does not repaint unrelated UI.
-- Pointer, keyboard, focus, and coordinate conversion behavior consistent with
-  Canvas and surrounding controls.
+- Pointer, keyboard and focus routing between a tiled panel and surrounding
+  controls.
+- Evaluate TMX/XML and additional map orientations after the orthogonal JSON
+  path is stable.
 - Examples for animated application decoration, data-dense tiled views, game
   HUDs, and a UI panel using a tile map as a normal visual surface.
 

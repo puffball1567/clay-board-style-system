@@ -243,6 +243,8 @@ CBSS does not ship native runtime binaries inside its Nimble package.
 
 - [Sprite animation](docs/motion-scene.md#duration-based-sprite-playback) with
   per-frame durations, repeat counts and frame events on a retained atlas.
+- [Tiled JSON maps](docs/tiled-maps.md) with animated tiles, layer visibility,
+  scrolling, zoom and pointer coordinates. Try the garden with `nimble tiledGarden`.
 
 ## What Version 0.8.0 Contains
 
