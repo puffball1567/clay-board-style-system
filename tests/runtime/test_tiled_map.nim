@@ -22,6 +22,13 @@ proc document(): JsonNode =
 proc load(doc: JsonNode): TiledMap =
   parseTiledMap($doc, [("a.png", atlas(2, 1, [40, 200]))])
 
+proc gridDocument(width: int; cells: openArray[int]): JsonNode =
+  result = document()
+  for node in [result, result["layers"][0]]:
+    node["width"] = %width
+    node["height"] = %(cells.len div width)
+  result["layers"][0]["data"] = %(@cells)
+
 proc pixels(canvas: Canvas2D; w, h: int): seq[int] =
   let image = render(canvas.paintCommands(NodeId(0),
     rect(0, 0, w.float32, h.float32)), w, h, rgb(0, 0, 0))
@@ -291,7 +298,7 @@ suite "retained Tiled layers":
     check cache.stats.updatedTiles == 3
     check canvas.pixels(3, 1) == @[75, 90, 75]
 
-  test "panning across a clipped tile reuses pixels and crossing a boundary replaces them":
+  test "panning a clipped view only samples newly visible tiles":
     let doc = document()
     doc["layers"][0]["offsetx"] = %0.5
     let m = load(doc)
@@ -352,5 +359,110 @@ suite "retained Tiled layers":
     expect ValueError: canvas.drawTiledMap(cache, normal, -1)
     expect ValueError: discard newTiledMapCache(m, 0)
     check canvas.commands.len == 0
+
+suite "scrolling Tiled layers":
+  test "horizontal, vertical and diagonal pans retain the surface and only sample strips":
+    let m = load(gridDocument(5, [
+      1,2,1,1,2, 2,2,1,2,1, 2,1,2,2,1, 1,2,2,1,1]))
+    let cache = newTiledMapCache(m)
+    let cached = newCanvas2D()
+    let direct = newCanvas2D()
+    let target = newRetainedRasterCanvas(10, 6, rgb(0, 0, 0), tileSize = 2)
+    let bounds = rect(0, 0, 10, 6)
+    var surface: RasterSurface
+    for (x, y, updated) in [(1,1,6), (2,1,2), (2,2,3), (1,1,4),
+        (0,0,4), (1,0,2), (2,0,2), (0,1,5), (0,1,0)]:
+      let view = tiledViewport(rect(2, 0, 6, 4), vec2(x.float32, y.float32), zoom = 2)
+      cached.clear()
+      direct.clear()
+      check cached.drawTiledMap(cache, view) == direct.drawTiledMap(m, view)
+      check cache.stats.updatedTiles == updated
+      check cache.stats.copiedTiles == 0 and cache.stats.clearedTiles == 0
+      check cache.stats.pixelBytes == 96
+      check cached.commands.len in 1 .. 4
+      if surface.isNil: surface = cached.commands[0].rasterSurface
+      for command in cached.commands: check command.rasterSurface == surface
+      if (x, y) == (2, 1):
+        check surface.dirtyRegions == @[rasterRegion(0, 0, 2, 4)]
+      if (x, y) == (2, 2):
+        check surface.dirtyRegions == @[rasterRegion(0, 0, 6, 2)]
+        check cached.commands.len == 4
+      for c in [cached, direct]:
+        c.fillRect(rect(8, 0, 2, 6), rgb(0, 1, 0))
+      let plan = target.update(cached.paintCommands(NodeId(0), bounds))
+      if updated != 6:
+        check not plan.fullRepaint
+        for region in plan.regions: check region.x + region.w <= 8
+      check target.image.pixels ==
+        render(direct.paintCommands(NodeId(0), bounds), 10, 6, rgb(0, 0, 0)).pixels
+
+  test "recycled slots become transparent and an empty view releases storage":
+    let m = load(gridDocument(7, [1, 2, 1, 0, 0, 0, 2]))
+    let cache = newTiledMapCache(m)
+    let canvas = newCanvas2D()
+    for (x, expected) in [(0, @[40, 200, 40]), (1, @[200, 40, 0]),
+        (2, @[40, 0, 0]), (3, @[0, 0, 0]), (4, @[0, 0, 200])]:
+      canvas.clear()
+      canvas.drawTiledMap(cache, tiledViewport(rect(0, 0, 3, 1), vec2(x.float32, 0)))
+      check canvas.pixels(3, 1) == expected
+      if x == 1 or x == 2:
+        check cache.stats.clearedTiles == 1 and cache.stats.updatedTiles == 0
+      if x == 3: check cache.stats.pixelBytes == 0 and canvas.commands.len == 0
+
+  test "growing a wrapped view copies the overlap once and reuses the spare edge":
+    let m = load(gridDocument(6, [1,2,1,2,2,1]))
+    let cache = newTiledMapCache(m, maxBytes = 64)
+    let canvas = newCanvas2D()
+    let direct = newCanvas2D()
+    var enlarged: RasterSurface
+    for (x, updates, copies) in [(0'f32,3,0), (1'f32,1,0), (1.5'f32,1,3),
+        (2'f32,0,0), (2.5'f32,1,0), (1.5'f32,1,0)]:
+      let view = tiledViewport(rect(1, 0, 6, 2), vec2(x, 0), zoom = 2)
+      canvas.clear()
+      direct.clear()
+      canvas.drawTiledMap(cache, view)
+      direct.drawTiledMap(m, view)
+      check canvas.pixels(8, 2) == direct.pixels(8, 2)
+      check cache.stats.updatedTiles == updates and cache.stats.copiedTiles == copies
+      check cache.stats.pixelBytes <= 64 and not cache.stats.usedDirectDrawing
+      if copies > 0: enlarged = canvas.commands[0].rasterSurface
+      if not enlarged.isNil: check canvas.commands[0].rasterSurface == enlarged
+
+  test "a tight shared budget transfers spare capacity between offset layers":
+    let doc = gridDocument(6, [1,2,1,2,2,1])
+    let layer = doc["layers"][0].copy()
+    layer["offsetx"] = %0.5
+    layer["opacity"] = %0.5
+    doc["layers"].add layer
+    let m = load(doc)
+    let cache = newTiledMapCache(m, maxBytes = 112)
+    for x in [1'f32, 1.5, 2, 2.5, 2, 1.5]:
+      let view = tiledViewport(rect(0, 0, 6, 2), vec2(x, 0), zoom = 2)
+      let canvas = newCanvas2D()
+      let direct = newCanvas2D()
+      canvas.drawTiledMap(cache, view)
+      direct.drawTiledMap(m, view)
+      check canvas.pixels(6, 2) == direct.pixels(6, 2)
+      check cache.stats.pixelBytes == 112 and not cache.stats.usedDirectDrawing
+      if x != 1: check cache.stats.updatedTiles == 1
+
+  test "animation and atlas publication during a pan update retained cells and deadlines":
+    let doc = gridDocument(6, [1, 2, 1, 2, 2, 2])
+    doc["tilesets"][0]["tiles"] = %*[{"id": 0, "animation": [
+      {"tileid": 0, "duration": 50}, {"tileid": 1, "duration": 50}]}]
+    let a = atlas(2, 1, [40, 200])
+    let m = parseTiledMap($doc, [("a.png", a)])
+    let cache = newTiledMapCache(m)
+    let canvas = newCanvas2D()
+    for (x, t, updates) in [(0,0,3), (1,50,3), (2,75,1), (3,90,1), (2,110,1)]:
+      if t == 50:
+        a.updateRegion(rasterRegion(1, 0, 1, 1), [125'u8, 0, 0, 255])
+        discard a.publish()
+      let view = tiledViewport(rect(0, 0, 3, 1), vec2(x.float32, 0))
+      canvas.clear()
+      let direct = newCanvas2D()
+      check canvas.drawTiledMap(cache, view, t) == direct.drawTiledMap(m, view, t)
+      check canvas.pixels(3, 1) == direct.pixels(3, 1)
+      check cache.stats.updatedTiles == updates
 
 resetOutputFormatters()

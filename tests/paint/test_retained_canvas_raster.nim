@@ -90,6 +90,22 @@ suite "retained CPU canvas raster":
     check cache.image.rgbAt(4, 4) == [255'u8, 0, 0]
     check cache.image.rgbAt(52, 4) == [255'u8, 255, 255]
 
+  test "shifted commands keep unrelated UI clean but still notice a changed surface":
+    let cache = newRetainedRasterCanvas(64, 16, tileSize = 16)
+    let image = newRasterSurface(1, 1, [255'u8, 0, 0, 255])
+    let panel = drawRasterSurface(NodeId(2), image, rect(48, 0, 16, 16))
+    let extra = fillRect(rect(0, 0, 8, 8), rgb(0, 0, 1))
+    discard cache.update(@[panel])
+    check cache.update(@[extra, panel]).regions == @[rect(0, 0, 16, 16)]
+    check cache.update(@[panel]).regions == @[rect(0, 0, 16, 16)]
+    image.replacePixels([0'u8, 255, 0, 255])
+    discard image.publish()
+    check cache.update(@[extra, panel]).dirtyTiles == 2
+    check cache.image.rgbAt(52, 4) == [0'u8, 255, 0]
+    let clipped = cache.update(@[pushClip(rect(0, 0, 16, 16)), extra, panel, popClip()])
+    check clipped.fullRepaint
+    check cache.image.rgbAt(52, 4) == [255'u8, 255, 255]
+
   test "unchanged transform scopes retain localized transformed damage":
     let cache = newRetainedRasterCanvas(128, 64, tileSize = 32)
     let first = @[
@@ -254,3 +270,5 @@ suite "retained CPU canvas raster":
     var invalid: RasterImage
     expect ValueError:
       invalid.renderInto(newSeq[PaintCommand](), rect(0, 0, 1, 1))
+
+resetOutputFormatters()

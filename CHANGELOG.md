@@ -21,6 +21,9 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Changed
 
+- Scrolling a cached Tiled map now reuses overlapping rows and columns.
+  The retained renderer keeps unchanged controls after the map clean when
+  scrolling changes the number of draw commands.
 - CPU raster sampling and SDL3 texture uploads borrow the published pixel
   buffer, avoiding whole-image copies for individual samples and partial uploads.
 
