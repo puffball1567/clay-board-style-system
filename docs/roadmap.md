@@ -1484,6 +1484,20 @@ thread/snapshot boundary, interaction model, batching rules, and separate 3D
 integration boundary are specified in
 [render-surface-roadmap.md](render-surface-roadmap.md#complex-game-frontend-architecture).
 
+### Optional Physics In The Current Development Cycle
+
+The release following 0.8.0 includes [optional physics adapters](physics.md).
+Box2D is the standard 2D choice and Jolt via joltnim is the standard 3D
+choice. Each has its own import. Applications can use the shared clock and
+pose types with a different engine, or omit physics entirely.
+
+The initial implementation covers bounded fixed steps, UI deadlines,
+static and dynamic boxes, pose snapshots, contact start and end events,
+and 2D Canvas placement. The native test target is Linux x86-64 with both
+ARC and ORC. Gameplay, engine-specific simulation features and 3D rendering
+remain with the application and its libraries. Additional native profiles
+require separate verification.
+
 ### Sprites And Tile Maps
 
 Sprite animation and tile-map drawing are opt-in CBSS visual-asset surfaces,

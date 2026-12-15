@@ -1,0 +1,89 @@
+## Drop boxes with Space, reset with R and close with Escape.
+import std/[monotimes, os, strutils, times]
+import clay_board_style_system
+import clay_board_style_system/physics2d
+import clay_board_style_system/backends/sdl3/renderer
+
+const
+  scale = 40'f32
+  palette = [rgb(0.22, 0.84, 0.75), rgb(1, 0.61, 0.3),
+    rgb(0.62, 0.58, 1), rgb(1, 0.39, 0.53)]
+  lanes = [-1.8'f32, 0, 1.8, -0.3, 2.3, -2.5, 0.8]
+
+proc run() =
+  var window = initSdl3Renderer("CBSS Drop | Space to drop   R to reset   Esc to exit",
+    640, 400, resizable = false)
+  defer: window.close()
+  let world = newPhysics2D()
+  defer: world.close()
+  discard world.addBox(vec2(0, -0.5), vec2(8, 0.5), dynamic = false)
+  for side in [-1, 1]:
+    discard world.addBox(vec2(side.float32 * 8, 5), vec2(0.5, 5), dynamic = false)
+  var boxes: seq[BoxBody]
+  proc drop() =
+    let x = lanes[boxes.len mod lanes.len]
+    for box in boxes:
+      let p = box.physicsPose.position
+      if p.y > 7 and abs(p.x - x) < 1.6: return
+    boxes.add world.addBox(vec2(x, 8.5), vec2(0.6, 0.6))
+  proc reset() =
+    for box in boxes: box.close()
+    boxes.setLen(0)
+    for i in 0 ..< 3: drop()
+
+  reset()
+  let smoke = getEnv("CBSS_PHYSICS_SMOKE") == "1"
+  let canvas = newCanvas2D()
+  let origin = vec2(320, 360)
+  let rim = rgb(0.19, 0.25, 0.36)
+  var clock = initPhysicsClock()
+  let start = getMonoTime()
+  var previous = start
+  var steps, contacts: int
+  while true:
+    let now = getMonoTime()
+    let elapsed = if smoke: 16_666_667'i64 else: (now - previous).inNanoseconds
+    previous = now
+    let frame = clock.advancePhysics(world, elapsed)
+    steps += frame.steps
+    contacts += frame.contacts.len
+    canvas.clear()
+    for x in countup(40, 600, 40):
+      for y in countup(40, 320, 40):
+        canvas.fillRect(rect(x.float32, y.float32, 2, 2), rim)
+    canvas.fillRect(rect(0, 360, 640, 40), rim)
+    for x in [0, 620]: canvas.fillRect(rect(x.float32, 0, 20, 360), rim)
+    for i, box in boxes:
+      canvas.save()
+      canvas.transform(box.physicsPose.canvasTransform(origin, scale))
+      canvas.fillRect(rect(-23, -23, 46, 46), palette[i mod palette.len])
+      canvas.fillRect(rect(-16, -16, 32, 5), rgb(1, 0.96, 0.85))
+      canvas.fillRect(rect(-16, 14, 12, 3), rim)
+      canvas.restore()
+    window.render(canvas.paintCommands(NodeId(1), rect(0, 0, 640, 400)), rgb(0.07, 0.1, 0.17))
+    if smoke:
+      if steps == 60: drop()
+      if steps >= 120:
+        doAssert boxes.len == 4 and contacts >= 3
+        doAssert boxes[0].physicsPose.position.y < 1
+        return
+      continue
+    var scheduler = initFrameScheduler()
+    frame.requestNextFrame(scheduler, (now - start).inNanoseconds.float64 / 1e9)
+    while true:
+      let timeout = scheduler.waitTimeoutMs((getMonoTime() - start).inNanoseconds.float64 / 1e9)
+      var event: Sdl3Event
+      if timeout == 0 or not window.waitEventTimeout(event, timeout): break
+      case event.kind
+      of sekQuit: return
+      of sekExpose, sekResize: break
+      of sekKeyDown:
+        case event.key.toLowerAscii()
+        of "escape": return
+        of " ": drop()
+        of "r": reset()
+        else: continue
+        break
+      else: discard
+
+when isMainModule: run()
