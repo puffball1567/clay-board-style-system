@@ -1511,11 +1511,11 @@ Implemented on the development branch:
 - [Cached tile layers](tiled-maps.md#cache-layers) reuse visible raster surfaces
   and publish changes for animated cells and atlas edits. The retained CPU
   and SDL3 renderers use those regions to limit repainting. Pixel-aligned
-  views can reuse the same surfaces while panning within a tile range.
+  views retain overlapping rows and columns when scrolling across tile
+  boundaries. Wrapped draws reuse the same texture when the grid fits.
 
 Remaining work:
 
-- Reuse overlapping rows and columns when scrolling across tile boundaries.
 - Pointer, keyboard and focus routing between a tiled panel and surrounding
   controls.
 - Evaluate TMX/XML and additional map orientations after the orthogonal JSON

@@ -63,7 +63,7 @@ proc paintCached(canvas: Canvas2D; cache: TiledMapCache; view: TiledViewport;
   draw.requestNextFrame(scheduler, nowSeconds)
 ```
 
-Each visible, nonempty layer emits one raster command. The cache samples
+Each visible, nonempty layer uses one raster surface. The cache samples
 animated tiles at the supplied time and checks published atlas revisions.
 When a frame changes, it replaces the affected cells in the retained surface.
 Atlas edits refresh cells that use the changed source regions. If the atlas
@@ -73,12 +73,30 @@ Draw again after publishing an atlas edit, even on a static map.
 Use a retained renderer such as SDL3's `renderLayered` to limit repainting to
 damaged regions. At its initial zoom the garden demo emits two Canvas commands
 for 176 tiles. Each water frame updates 24 tiles. The other layer keeps its
-texture. Use `cache.stats` to inspect `cachedLayers`, `updatedTiles`,
-`pixelBytes` and `usedDirectDrawing` after each draw.
+texture.
+
+### Scrolling across tile boundaries
+
+At a fixed tile size, overlapping cells keep their slots in a circular buffer.
+For example, moving a fully populated 8 × 5 view right by one tile samples
+five new cells and retains 35. Entering empty cells clear any old pixels in
+their slots. A wrapped layer uses up to four cropped raster commands, all
+referencing the same surface. Moving the map still repaints its destination.
+Unchanged controls after the map can retain their pixels.
+
+Panning within the same cell range only changes the crop. If the number
+of visible cells changes, the cache can retain one spare row and one spare
+column per layer within the shared budget. When a new buffer is required,
+it copies unchanged cells from the overlap. Changing tile size or jumping
+to a disjoint area builds a fresh layer.
+
+Inspect `cache.stats` after each draw. `updatedTiles` counts cells sampled
+from the atlas, `copiedTiles` counts cells transferred between buffers and
+`clearedTiles` counts recycled slots cleared to transparent. `cachedLayers`,
+`pixelBytes` and `usedDirectDrawing` report the storage and drawing path.
 
 The cache samples at pixel centers with nearest-neighbor scaling. Use direct
-drawing for backend-specific filtering. Changing the visible cell range or
-tile size rebuilds that layer. Panning within the same range changes the crop.
+drawing for backend-specific filtering.
 Hidden layers release their cache entries. Previously emitted commands still
 reference live surfaces, so use a separate cache for each independent view.
 
