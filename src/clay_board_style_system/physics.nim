@@ -1,6 +1,6 @@
 ## Optional, backend-independent bridge from a fixed-step simulation to CBSS.
 ## The application owns the world, elapsed time and event handling.
-import std/math
+import std/[math, options]
 import ./core/geometry
 import ./runtime/frame_scheduler
 
@@ -27,6 +27,16 @@ type
     contacts*: seq[PhysicsContact]
     droppedContacts*: uint64
 
+  PhysicsBodyOptions* = object
+    ## Leave mass and density at zero for the engine defaults.
+    mass*, density*: float32
+    friction*, restitution*: Option[float32]
+
+  PhysicsRayHit*[Point] = object
+    bodyKey*: uint64
+    position*: Point
+    fraction*: float32  ## Zero at the start and one at the end of the segment.
+
   PhysicsPose2D* = object
     position*: Vec2
     radians*: float32
@@ -39,6 +49,18 @@ type
 const
   maxPhysicsContacts* = 4096
   nanosPerSecond = 1_000_000_000'i64
+
+proc validate*(options: PhysicsBodyOptions; dynamic: bool) =
+  for v in [options.mass, options.density, options.friction.get(0),
+            options.restitution.get(0)]:
+    if v.classify in {fcNan, fcInf, fcNegInf} or v < 0:
+      raise newException(ValueError, "body properties must be finite and non-negative")
+  if options.restitution.get(0) > 1:
+    raise newException(ValueError, "restitution must be in [0, 1]")
+  if options.mass > 0 and options.density > 0:
+    raise newException(ValueError, "choose either mass or density")
+  if not dynamic and (options.mass > 0 or options.density > 0):
+    raise newException(ValueError, "mass and density require a dynamic body")
 
 proc initPhysicsClock*(hz = 60; maxSteps = 8): PhysicsClock =
   ## Bound catch-up work after stalls, retaining the fractional step.
@@ -53,7 +75,9 @@ proc addContact*(frame: var PhysicsFrame; phase: ContactPhase; first, second: ui
   frame.contacts.add PhysicsContact(phase: phase, first: first, second: second,
     step: frame.steps)
 
-proc advancePhysics*[W](clock: var PhysicsClock; world: W; elapsedNs: int64): PhysicsFrame =
+proc advancePhysics*[W](clock: var PhysicsClock; world: W; elapsedNs: int64;
+    beforeStep: proc(seconds: float32) {.closure.} = nil): PhysicsFrame =
+  ## Reapply continuous forces in beforeStep, once per executed tick.
   ## Adapters implement stepPhysics(world, seconds: float32, frame: var PhysicsFrame).
   ## Split the interval before multiplying to handle even high(int64) safely.
   mixin stepPhysics
@@ -65,9 +89,11 @@ proc advancePhysics*[W](clock: var PhysicsClock; world: W; elapsedNs: int64): Ph
   result.skippedSteps = max(0'i64, due - clock.maxSteps)
   result.alpha = clock.remainder.float64 / nanosPerSecond.float64
   result.nextStepInNs = (nanosPerSecond - clock.remainder + clock.hz - 1) div clock.hz
+  let seconds = 1'f32 / clock.hz.float32
   for i in 1 .. int(min(due, clock.maxSteps.int64)):
     result.steps = i
-    stepPhysics(world, 1'f32 / clock.hz.float32, result)
+    if beforeStep != nil: beforeStep(seconds)
+    stepPhysics(world, seconds, result)
 
 proc requestNextFrame*(frame: PhysicsFrame; scheduler: var FrameScheduler;
     nowSeconds: float64) =

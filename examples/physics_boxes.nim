@@ -1,5 +1,5 @@
-## Drop boxes with Space, reset with R and close with Escape.
-import std/[monotimes, os, strutils, times]
+## Click a column to launch its top box. Space drops a box, R resets and Escape exits.
+import std/[monotimes, options, os, strutils, times]
 import clay_board_style_system
 import clay_board_style_system/physics2d
 import clay_board_style_system/backends/sdl3/renderer
@@ -11,7 +11,7 @@ const
   lanes = [-1.8'f32, 0, 1.8, -0.3, 2.3, -2.5, 0.8]
 
 proc run() =
-  var window = initSdl3Renderer("CBSS Drop | Space to drop   R to reset   Esc to exit",
+  var window = initSdl3Renderer("CBSS Drop | Click to launch   Space to drop   R to reset   Esc to exit",
     640, 400, resizable = false)
   defer: window.close()
   let world = newPhysics2D()
@@ -35,6 +35,15 @@ proc run() =
   let smoke = getEnv("CBSS_PHYSICS_SMOKE") == "1"
   let canvas = newCanvas2D()
   let origin = vec2(320, 360)
+  proc launch(pixelX: float32) =
+    let x = (pixelX - origin.x) / scale
+    let hit = world.castPhysicsRay(vec2(x, 12), vec2(x, -1))
+    if hit.isNone: return
+    for box in boxes:
+      if box.bodyKey == hit.get.bodyKey:
+        box.applyImpulse(vec2(0, 6 * box.physicsMass), hit.get.position)
+        break
+
   let rim = rgb(0.19, 0.25, 0.36)
   var clock = initPhysicsClock()
   let start = getMonoTime()
@@ -63,9 +72,11 @@ proc run() =
     window.render(canvas.paintCommands(NodeId(1), rect(0, 0, 640, 400)), rgb(0.07, 0.1, 0.17))
     if smoke:
       if steps == 60: drop()
+      if steps == 100: launch(origin.x + lanes[2] * scale)
       if steps >= 120:
         doAssert boxes.len == 4 and contacts >= 3
         doAssert boxes[0].physicsPose.position.y < 1
+        doAssert boxes[2].physicsPose.position.y > 1.5
         return
       continue
     var scheduler = initFrameScheduler()
@@ -77,6 +88,9 @@ proc run() =
       case event.kind
       of sekQuit: return
       of sekExpose, sekResize: break
+      of sekPointerDown:
+        launch(event.buttonX)
+        break
       of sekKeyDown:
         case event.key.toLowerAscii()
         of "escape": return

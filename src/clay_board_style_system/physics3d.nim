@@ -2,7 +2,7 @@
 when not defined(cpp):
   {.error: "physics3d requires nim cpp, joltnim and a matching Jolt library".}
 
-import std/options
+import std/[math, options]
 import jolt
 import ./physics
 export physics, jolt.close, jolt.isOpen, jolt.isAlive
@@ -16,12 +16,98 @@ proc newPhysics3D*(gravity: PhysicsPoint3D = (0'f32, -9.81'f32, 0'f32);
     result.close()
     raise
 
+proc native(point: PhysicsPoint3D): jolt.Vec3 =
+  jolt.vec3(point.x, point.y, point.z)
+
+proc point(v: jolt.Vec3): PhysicsPoint3D = (v.x, v.y, v.z)
+
+proc addShape(world: jolt.World; center: PhysicsPoint3D; shape: jolt.Shape;
+    volume: float64; dynamic: bool; options: PhysicsBodyOptions): jolt.Body =
+  options.validate(dynamic)
+  var config = defaultBodyConfig()
+  config.friction = options.friction.get(config.friction)
+  config.restitution = options.restitution.get(config.restitution)
+  config.mass = options.mass
+  if options.density > 0:
+    config.mass = float32(volume * options.density)
+    if config.mass <= 0 or config.mass.classify in {fcNan, fcInf, fcNegInf}:
+      raise newException(ValueError, "invalid mass from density")
+  if dynamic: world.addDynamicBody(shape, center.native, config = config)
+  else: world.addStaticBody(shape, center.native, config = config)
+
 proc addBox*(world: jolt.World; center, halfSize: PhysicsPoint3D;
-    dynamic = true): jolt.Body =
-  let position = jolt.vec3(center.x, center.y, center.z)
-  let shape = boxShape(jolt.vec3(halfSize.x, halfSize.y, halfSize.z), convexRadius = 0)
-  if dynamic: world.addDynamicBody(shape, position)
-  else: world.addStaticBody(shape, position)
+    dynamic = true; options = PhysicsBodyOptions()): jolt.Body =
+  let volume = 8.0 * halfSize.x.float64 * halfSize.y * halfSize.z
+  world.addShape(center, boxShape(halfSize.native, convexRadius = 0),
+    volume, dynamic, options)
+
+proc addSphere*(world: jolt.World; center: PhysicsPoint3D; radius: float32;
+    dynamic = true; options = PhysicsBodyOptions()): jolt.Body =
+  let volume = (4.0 / 3.0) * PI * radius * radius * radius
+  world.addShape(center, sphereShape(radius), volume, dynamic, options)
+
+proc addCapsule*(world: jolt.World; center: PhysicsPoint3D; halfHeight, radius: float32;
+    dynamic = true; options = PhysicsBodyOptions()): jolt.Body =
+  let volume = PI * radius * radius * (2.0 * halfHeight + (4.0 / 3.0) * radius)
+  world.addShape(center, capsuleShape(halfHeight, radius), volume, dynamic, options)
+
+proc requireDynamic(body: jolt.Body) =
+  if not body.isAlive or body.motionType != MotionType.Dynamic:
+    raise newException(ValueError, "operation requires a live dynamic body")
+
+proc physicsMass*(body: jolt.Body): float32 =
+  body.requireDynamic()
+  body.mass
+
+proc physicsVelocity*(body: jolt.Body): PhysicsPoint3D = body.linearVelocity.point
+
+proc setPhysicsVelocity*(body: jolt.Body; velocity: PhysicsPoint3D) =
+  body.requireDynamic()
+  body.setLinearVelocity(velocity.native)
+
+proc physicsAngularVelocity*(body: jolt.Body): PhysicsPoint3D = body.angularVelocity.point
+
+proc setPhysicsAngularVelocity*(body: jolt.Body; velocity: PhysicsPoint3D) =
+  body.requireDynamic()
+  body.setAngularVelocity(velocity.native)
+
+proc applyForce*(body: jolt.Body; force: PhysicsPoint3D) =
+  body.requireDynamic()
+  body.addForce(force.native)
+
+proc applyForce*(body: jolt.Body; force, point: PhysicsPoint3D) =
+  body.requireDynamic()
+  body.addForceAtPosition(force.native, point.native)
+
+proc applyAcceleration*(body: jolt.Body; acceleration: PhysicsPoint3D) =
+  let mass = body.physicsMass
+  body.applyForce((acceleration.x * mass, acceleration.y * mass, acceleration.z * mass))
+
+proc applyImpulse*(body: jolt.Body; impulse: PhysicsPoint3D) =
+  body.requireDynamic()
+  body.addImpulse(impulse.native)
+
+proc applyImpulse*(body: jolt.Body; impulse, point: PhysicsPoint3D) =
+  body.requireDynamic()
+  body.addImpulseAtPosition(impulse.native, point.native)
+
+proc applyTorque*(body: jolt.Body; torque: PhysicsPoint3D) =
+  body.requireDynamic()
+  body.addTorque(torque.native)
+
+proc applyAngularImpulse*(body: jolt.Body; impulse: PhysicsPoint3D) =
+  body.requireDynamic()
+  body.addAngularImpulse(impulse.native)
+
+proc castPhysicsRay*(world: jolt.World; start, finish: PhysicsPoint3D):
+    Option[PhysicsRayHit[PhysicsPoint3D]] =
+  let delta = jolt.vec3(finish.x - start.x, finish.y - start.y, finish.z - start.z)
+  let length = sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z)
+  let hit = world.castRay(start.native, delta, length)
+  if hit.isSome:
+    let h = hit.get
+    result = some(PhysicsRayHit[PhysicsPoint3D](bodyKey: uint64(uint32(h.bodyId)),
+      position: h.position.point, fraction: h.fraction))
 
 proc bodyKey*(body: jolt.Body): uint64 = uint64(uint32(body.id))
 

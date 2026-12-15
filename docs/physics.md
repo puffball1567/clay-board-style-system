@@ -25,7 +25,7 @@ nimble install box2d@0.1.1
 nimble physicsBoxes
 ```
 
-Press Space to drop a box, R to reset and Escape to exit. Set
+Click a column to launch its top box. Space drops a box, R resets and Escape exits. Set
 `CBSS_PHYSICS_SMOKE=1` for a finite test. The [demo](../examples/physics_boxes.nim)
 uses the monotonic time between frames and schedules the next simulation tick.
 
@@ -97,6 +97,60 @@ These are native `jolt.World` and `jolt.Body` references. Import `jolt` for
 engine-specific features. The pose contains position and an XYZW quaternion.
 The application supplies its 3D rendering and camera.
 
+## Shapes and motion
+
+Use `addBox` or `addCapsule` in either dimension. Capsules run along local Y,
+with `halfHeight` measured from the centre to each cap centre. The full
+height is twice the sum of half height and radius. Box2D also supports
+`addCircle` and `addConvexPolygon` with 3 to 8 distinct hull vertices in
+local coordinates. Jolt supports `addSphere`.
+
+Pass `options = PhysicsBodyOptions(...)` when creating a body. A positive
+`mass` specifies kilograms. Alternatively set `density` in kg/m² for 2D or
+kg/m³ for 3D. Leaving both zero preserves the engine default. Static bodies
+accept neither override. Set `friction` and `restitution` with `some(value)`
+from `std/options`. Friction must be non-negative and restitution must be
+between zero and one. Omitting either keeps its native default.
+
+```nim
+import std/options
+import clay_board_style_system/physics2d
+
+proc launch() =
+  let world = newPhysics2D(vec2(0, 0))
+  defer: world.close()
+  let ball = world.addCircle(vec2(0, 0), 0.5,
+    options = PhysicsBodyOptions(mass: 2, restitution: some(0.75'f32)))
+  let hit = world.castPhysicsRay(vec2(-2, 0), vec2(2, 0))
+  if hit.isSome and hit.get.bodyKey == ball.bodyKey:
+    ball.applyImpulse(vec2(4, 0))
+  var clock = initPhysicsClock()
+  discard clock.advancePhysics(world, 50_000_000, proc(seconds: float32) =
+    ball.applyAcceleration(vec2(0, 1)))
+  doAssert abs(ball.physicsVelocity.x - 2) < 0.001
+  doAssert abs(ball.physicsVelocity.y - 0.05) < 0.001
+
+launch()
+```
+
+- Read `physicsMass` on a dynamic body. Read or set `physicsVelocity` and
+  `physicsAngularVelocity` with their corresponding `setPhysicsVelocity` and
+  `setPhysicsAngularVelocity` procedures. Units are metres per second and
+  radians per second.
+- Use `applyImpulse` or `applyAngularImpulse` once per discrete action. Pass an
+  optional world-space point to `applyImpulse` or `applyForce` to push away
+  from the centre of mass and produce rotation.
+- Use `applyAcceleration`, `applyForce` and `applyTorque` in the optional
+  `beforeStep` callback for continuous input. It runs once per simulated
+  tick, including catch-up ticks. Skipped ticks and frames without steps
+  do not run the callback. Both engines integrate forces over time.
+- Motion controls require a live dynamic body. Linear values are `Vec2` or
+  `PhysicsPoint3D`. Angular values are a scalar in 2D and a vector in 3D.
+- `castPhysicsRay(start, finish)` returns the closest hit along a world-space
+  segment, or `none`. The hit contains the body key, position and fraction
+  of the segment travelled. Use distinct endpoints and start outside the
+  target. Initial overlaps follow the engine's native query rules.
+
 ## Frame contract and other engines
 
 Keep the world and clock on their owner thread. Pass elapsed nanoseconds
@@ -149,3 +203,27 @@ The suite checks the GUI binary for accidental engine linkage, runs both
 adapters under Valgrind with ARC and ORC, then exercises the SDL3 demo with
 the dummy video driver. The regular suite covers timing, a custom adapter,
 event limits, scheduling and Canvas transforms without native dependencies.
+
+### Checking the joltnim 0.2.0 cleanup patch
+
+This standalone case uses only the binding. Run it with Nim 2.2.10,
+`nim cpp --mm:arc -d:useMalloc` and the flags in `tools/physics/jolt_cpp.sh`.
+Compare `valgrind --leak-check=full` with `CBSS_JOLT_NIM_SRC` pointing first
+to the original source and then to the prepared copy. Recompile for each
+run. On Linux x86-64 the original lost 240 bytes directly and 12 indirectly.
+The prepared copy freed all allocations.
+
+```nim
+import jolt
+
+proc run() =
+  var config = defaultWorldConfig()
+  config.numThreads = 1
+  let world = newWorld(config)
+  let shape = boxShape(vec3(0.5, 0.5, 0.5))
+  let body = world.addDynamicBody(shape, vec3(0, 1, 0))
+  body.close()
+  world.close()
+
+run()
+```
