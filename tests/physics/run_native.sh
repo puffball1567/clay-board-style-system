@@ -36,4 +36,5 @@ echo "Checking the SDL3 demo"
 cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml
 SDL_VIDEODRIVER=dummy SDL_RENDER_DRIVER=software CBSS_PHYSICS_SMOKE=1 \
   nim c -r -d:release --hints:off --mm:arc --path:src --path:"$CBSS_BOX2D_SRC" \
+    -d:cbssSdl3LinkMode=bundled -d:cbssRuntimeRoot="$PWD/vendor/sdl3" \
     --nimcache:"$work/demo" --out:"$work/boxes" examples/physics_boxes.nim

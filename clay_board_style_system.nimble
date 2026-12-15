@@ -688,7 +688,7 @@ task luxuryHotelDemo, "Run the luxury hotel concierge application demo":
 
 task physicsBoxes, "Drop Box2D bodies onto a Canvas (requires box2d 0.1.1)":
   exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
-  exec "nim c -r -d:release --mm:arc --path:src --nimcache:nimcache/physics_boxes --out:nimcache/physics_boxes_demo examples/physics_boxes.nim"
+  exec "nim c -r -d:release --mm:arc --path:src -d:cbssSdl3LinkMode=bundled -d:cbssRuntimeRoot=vendor/sdl3 --nimcache:nimcache/physics_boxes --out:nimcache/physics_boxes_demo examples/physics_boxes.nim"
 
 task tiledGarden, "Explore a Tiled map with animated water and two layers":
   exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
