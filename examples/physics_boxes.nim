@@ -1,4 +1,5 @@
-## Click a column to launch its top box. Space drops a box, R resets and Escape exits.
+## Click a column to launch its top box. B lifts boxes near the floor.
+## Space drops a box, R resets and Escape exits.
 import std/[monotimes, options, os, strutils, times]
 import clay_board_style_system
 import clay_board_style_system/physics2d
@@ -11,7 +12,7 @@ const
   lanes = [-1.8'f32, 0, 1.8, -0.3, 2.3, -2.5, 0.8]
 
 proc run() =
-  var window = initSdl3Renderer("CBSS Drop | Click to launch   Space to drop   R to reset   Esc to exit",
+  var window = initSdl3Renderer("CBSS Drop | Click to launch   B to bounce   Space to drop   R to reset",
     640, 400, resizable = false)
   defer: window.close()
   let world = newPhysics2D()
@@ -37,12 +38,19 @@ proc run() =
   let origin = vec2(320, 360)
   proc launch(pixelX: float32) =
     let x = (pixelX - origin.x) / scale
-    let hit = world.castPhysicsRay(vec2(x, 12), vec2(x, -1))
+    let hit = world.castPhysicsRay(vec2(x, 12), vec2(x, -1), layers = [dynamicPhysicsLayer])
     if hit.isNone: return
     for box in boxes:
       if box.bodyKey == hit.get.bodyKey:
         box.applyImpulse(vec2(0, 6 * box.physicsMass), hit.get.position)
         break
+
+  proc bounce() =
+    let nearFloor = world.overlapPhysics(vec2(0, 0.5), vec2(8, 0.5),
+      layers = [dynamicPhysicsLayer])
+    for box in boxes:
+      if box.bodyKey in nearFloor.bodyKeys:
+        box.applyImpulse(vec2(0, 5 * box.physicsMass))
 
   let rim = rgb(0.19, 0.25, 0.36)
   var clock = initPhysicsClock()
@@ -77,6 +85,10 @@ proc run() =
         doAssert boxes.len == 4 and contacts >= 3
         doAssert boxes[0].physicsPose.position.y < 1
         doAssert boxes[2].physicsPose.position.y > 1.5
+        let airborne = boxes[2].physicsVelocity
+        bounce()
+        doAssert boxes[0].physicsVelocity.y > 4
+        doAssert boxes[2].physicsVelocity == airborne
         return
       continue
     var scheduler = initFrameScheduler()
@@ -95,6 +107,8 @@ proc run() =
         case event.key.toLowerAscii()
         of "escape": return
         of " ": drop()
+        of "b":
+          if not event.repeat: bounce()
         of "r": reset()
         else: continue
         break

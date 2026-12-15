@@ -1,6 +1,7 @@
 import std/[math, options]
 import clay_board_style_system/physics3d
 import jolt
+import ./query_contract
 
 proc run() =
   var config = defaultWorldConfig()
@@ -87,3 +88,32 @@ proc controls() =
   doAssertRaises(ValueError): ball.applyTorque(zero)
 
 controls()
+
+proc queries() =
+  var layers = initPhysicsLayers(3, enableAll = false)
+  layers.setCollision(0, 1, true)
+  var config = defaultWorldConfig()
+  config.numThreads = 1
+  let world = newPhysics3D(config = config, layers = layers)
+  defer: world.close()
+  layers.setCollision(1, 2, true)
+  doAssert config.collisionLayers.len == 2 and config.collisionPairs.len == 2
+  proc point(x, y: float32): PhysicsPoint3D = (x, y, 0'f32)
+  exerciseQueries(world, point, (0.5'f32, 0.5'f32, 0.5'f32))
+  world.close()
+  doAssertRaises(JoltError): discard world.overlapPhysics(point(0, 0), 1)
+
+queries()
+
+proc nativeLayers() =
+  var config = defaultWorldConfig()
+  config.numThreads = 1
+  config.collisionLayers.add collisionLayerConfig(1)
+  let world = newPhysics3D(config = config)
+  defer: world.close()
+  const center = (0'f32, 0'f32, 0'f32)
+  let body = world.addSphere(center, 1, options = PhysicsBodyOptions(layer: some(2)))
+  doAssert body.collisionLayer == 2
+  doAssert world.overlapPhysics(center, 2, layers = [2]).bodyKeys == @[body.bodyKey]
+
+nativeLayers()

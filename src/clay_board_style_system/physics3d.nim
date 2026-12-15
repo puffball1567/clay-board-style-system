@@ -2,14 +2,26 @@
 when not defined(cpp):
   {.error: "physics3d requires nim cpp, joltnim and a matching Jolt library".}
 
-import std/[math, options]
+import std/[algorithm, math, options]
 import jolt
 import ./physics
 export physics, jolt.close, jolt.isOpen, jolt.isAlive
 
 proc newPhysics3D*(gravity: PhysicsPoint3D = (0'f32, -9.81'f32, 0'f32);
-    config = defaultWorldConfig()): jolt.World =
-  result = newWorld(config)
+    config = defaultWorldConfig(); layers = default(PhysicsLayers)): jolt.World =
+  if layers.len == 0:
+    # Preserve collision rules supplied via a native WorldConfig.
+    result = newWorld(config)
+  else:
+    var settings = config
+    settings.collisionLayers = @[]
+    settings.collisionPairs = @[]
+    for a in 0 ..< layers.len:
+      settings.collisionLayers.add collisionLayerConfig(if a == staticPhysicsLayer: 0 else: 1)
+      for b in a ..< layers.len:
+        if layers.canCollide(a, b):
+          settings.collisionPairs.add collisionPair(CollisionLayer(a), CollisionLayer(b))
+    result = newWorld(settings)
   try:
     result.setGravity(jolt.vec3(gravity.x, gravity.y, gravity.z))
   except CatchableError:
@@ -32,8 +44,9 @@ proc addShape(world: jolt.World; center: PhysicsPoint3D; shape: jolt.Shape;
     config.mass = float32(volume * options.density)
     if config.mass <= 0 or config.mass.classify in {fcNan, fcInf, fcNegInf}:
       raise newException(ValueError, "invalid mass from density")
-  if dynamic: world.addDynamicBody(shape, center.native, config = config)
-  else: world.addStaticBody(shape, center.native, config = config)
+  let layer = CollisionLayer(options.layer.bodyLayer(dynamic))
+  if dynamic: world.addDynamicBody(shape, center.native, layer = layer, config = config)
+  else: world.addStaticBody(shape, center.native, layer = layer, config = config)
 
 proc addBox*(world: jolt.World; center, halfSize: PhysicsPoint3D;
     dynamic = true; options = PhysicsBodyOptions()): jolt.Body =
@@ -99,11 +112,52 @@ proc applyAngularImpulse*(body: jolt.Body; impulse: PhysicsPoint3D) =
   body.requireDynamic()
   body.addAngularImpulse(impulse.native)
 
-proc castPhysicsRay*(world: jolt.World; start, finish: PhysicsPoint3D):
+proc queryLayers(layers: openArray[int]): QueryLayerSet =
+  var ids: array[maxPhysicsLayers, CollisionLayer]
+  var seen: set[0 .. maxPhysicsLayers - 1]
+  var n = 0
+  for layer in layers:
+    checkPhysicsLayer(layer)
+    if layer notin seen:
+      seen.incl(layer)
+      ids[n] = CollisionLayer(layer)
+      inc n
+  queryLayerSet(ids.toOpenArray(0, n - 1))
+
+proc overlapResult(hits: openArray[jolt.OverlapHit]; maxHits: int): PhysicsOverlap =
+  # Jolt returns one closest hit per body. Ask for one extra to detect overflow.
+  result.truncated = hits.len > maxHits
+  result.bodyKeys = newSeq[uint64](min(hits.len, maxHits))
+  for i in 0 ..< result.bodyKeys.len:
+    result.bodyKeys[i] = uint64(uint32(hits[i].bodyId))
+  result.bodyKeys.sort()
+
+proc overlapPhysics*(world: jolt.World; center, halfSize: PhysicsPoint3D;
+    layers: openArray[int] = []; maxHits = 256): PhysicsOverlap =
+  checkPhysicsQueryLimit(maxHits)
+  let shape = boxShape(halfSize.native, convexRadius = 0)
+  let hits = if layers.len == 0:
+    world.overlapShape(shape, center.native, maxHits = maxHits + 1)
+  else:
+    world.overlapShape(shape, center.native, queryLayers(layers), maxHits = maxHits + 1)
+  overlapResult(hits, maxHits)
+
+proc overlapPhysics*(world: jolt.World; center: PhysicsPoint3D; radius: float32;
+    layers: openArray[int] = []; maxHits = 256): PhysicsOverlap =
+  checkPhysicsQueryLimit(maxHits)
+  let hits = if layers.len == 0:
+    world.overlapSphere(center.native, radius, maxHits = maxHits + 1)
+  else:
+    world.overlapSphere(center.native, radius, queryLayers(layers), maxHits = maxHits + 1)
+  overlapResult(hits, maxHits)
+
+proc castPhysicsRay*(world: jolt.World; start, finish: PhysicsPoint3D;
+    layers: openArray[int] = []):
     Option[PhysicsRayHit[PhysicsPoint3D]] =
   let delta = jolt.vec3(finish.x - start.x, finish.y - start.y, finish.z - start.z)
   let length = sqrt(delta.x * delta.x + delta.y * delta.y + delta.z * delta.z)
-  let hit = world.castRay(start.native, delta, length)
+  let hit = if layers.len == 0: world.castRay(start.native, delta, length)
+            else: world.castRay(start.native, delta, length, queryLayers(layers))
   if hit.isSome:
     let h = hit.get
     result = some(PhysicsRayHit[PhysicsPoint3D](bodyKey: uint64(uint32(h.bodyId)),

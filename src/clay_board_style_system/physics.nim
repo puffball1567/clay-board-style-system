@@ -3,6 +3,8 @@
 import std/[math, options]
 import ./core/geometry
 import ./runtime/frame_scheduler
+import ./physics_layers
+export physics_layers
 
 export geometry.Vec2, geometry.vec2, geometry.Affine2D
 
@@ -31,6 +33,7 @@ type
     ## Leave mass and density at zero for the engine defaults.
     mass*, density*: float32
     friction*, restitution*: Option[float32]
+    layer*: Option[int]  ## Omit for static layer 0 or dynamic layer 1.
 
   PhysicsRayHit*[Point] = object
     bodyKey*: uint64

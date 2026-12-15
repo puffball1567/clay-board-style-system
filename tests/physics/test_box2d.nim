@@ -1,6 +1,7 @@
 import std/[math, options]
 import clay_board_style_system/physics2d
 import box2d
+import ./query_contract
 
 proc run() =
   let world = newPhysics2D()
@@ -92,3 +93,33 @@ proc controls() =
   doAssertRaises(ValueError): ball.applyTorque(1)
 
 controls()
+
+proc queries() =
+  var layers = initPhysicsLayers(3, enableAll = false)
+  layers.setCollision(0, 1, true)
+  let world = newPhysics2D(layers = layers)
+  defer: world.close()
+  layers.setCollision(1, 2, true)
+  proc point(x, y: float32): Vec2 = vec2(x, y)
+  exerciseQueries(world, point, vec2(0.5, 0.5))
+  world.close()
+  doAssertRaises(ValueError): discard world.overlapPhysics(vec2(0, 0), 1)
+
+queries()
+
+proc compoundQuery() =
+  let world = newPhysics2D(layers = initPhysicsLayers(maxPhysicsLayers))
+  defer: world.close()
+  let center = vec2(0, 0)
+  let body = world.addBox(center, vec2(0.5, 0.5),
+    options = PhysicsBodyOptions(layer: some(31)))
+  var first: b2ShapeId
+  doAssert b2Body_GetShapes(body.nativeId, addr first, 1) == 1
+  var settings = b2DefaultShapeDef()
+  settings.filter = b2Shape_GetFilter(first)
+  var circle = b2Circle(center: b2Vec2(x: 1), radius: 0.25)
+  doAssert b2Shape_IsValid(b2CreateCircleShape(body.nativeId, addr settings, addr circle))
+  let hit = world.overlapPhysics(center, 2, layers = [31], maxHits = 1)
+  doAssert hit.bodyKeys == @[body.bodyKey] and not hit.truncated
+
+compoundQuery()
