@@ -155,7 +155,7 @@ pixel ownership from a raw pointer.
 This surface is the minimum efficient display boundary for a desktop drawing
 application. Existing mouse and pen events can drive strokes in Version 0.7;
 the multi-touch gestures, gesture arbitration, and palm rejection planned for
-Version 0.9 improve touch-tablet workflows but are not prerequisites for
+Version 0.10 improve touch-tablet workflows but are not prerequisites for
 mouse- or pen-driven drawing.
 
 Sprites and tile maps are first-class Canvas drawing targets. They are not a
@@ -1046,7 +1046,7 @@ In a later release, an explicitly imported CBSS 3D module may provide reusable
 camera, scene-transform, geometry, material, lighting, and picking primitives
 for code-authored scenes and modeling viewports. Applications remain free to
 use an external 3D renderer instead. Neither route makes 3D systems mandatory
-CBSS core dependencies; see [Optional 3D Authoring Foundation](roadmap.md#version-08-optional-3d-authoring-foundation).
+CBSS core dependencies; see [Optional 3D Authoring Foundation](roadmap.md#optional-3d-authoring-foundation).
 
 Release work for this track must include deterministic simulation/snapshot
 fixtures, CPU reference output, GPU/CPU visual conformance for the supported

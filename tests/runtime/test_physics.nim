@@ -56,6 +56,31 @@ suite "backend-independent physics":
     for i in 0 .. maxPhysicsContacts: frame.addContact(contactEnded, 1, 2)
     check frame.contacts.len == maxPhysicsContacts and frame.droppedContacts == 1
 
+  test "continuous controls run before each simulated tick only":
+    let world = TestWorld()
+    var clock = initPhysicsClock(hz = 100, maxSteps = 2)
+    var calls = 0
+    proc control(seconds: float32) =
+      check world.calls == calls
+      check seconds == 0.01'f32
+      inc calls
+    check clock.advancePhysics(world, 1, control).steps == 0
+    check calls == 0
+    check clock.advancePhysics(world, 50_000_000, control).skippedSteps == 3
+    check calls == 2 and world.calls == 2
+
+  test "reject ambiguous mass and invalid material values":
+    PhysicsBodyOptions(friction: some(0'f32), restitution: some(1'f32)).validate(false)
+    for invalid in [
+        PhysicsBodyOptions(mass: 1, density: 2),
+        PhysicsBodyOptions(mass: -1),
+        PhysicsBodyOptions(density: Inf),
+        PhysicsBodyOptions(friction: some(-1'f32)),
+        PhysicsBodyOptions(restitution: some(1.1'f32)),
+        PhysicsBodyOptions(restitution: some(NaN.float32))]:
+      expect ValueError: invalid.validate(true)
+    expect ValueError: PhysicsBodyOptions(mass: 1).validate(false)
+
   test "Y-up poses map to pixel positions and clockwise Canvas coordinates":
     let pose = PhysicsPose2D(position: vec2(1, 2), radians: PI / 2)
     let origin = vec2(10, 100)

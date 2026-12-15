@@ -1,4 +1,4 @@
-import std/math
+import std/[math, options]
 import clay_board_style_system/physics2d
 import box2d
 
@@ -37,3 +37,58 @@ proc run() =
   doAssertRaises(ValueError): discard clock.advancePhysics(world, 16_666_667)
 
 run()
+
+proc controls() =
+  let zero = vec2(0, 0)
+  let world = newPhysics2D(zero)
+  defer: world.close()
+  let ball = world.addCircle(zero, 0.5, options = PhysicsBodyOptions(
+    mass: 2, friction: some(0.4'f32), restitution: some(0.8'f32)))
+  doAssert abs(ball.physicsMass - 2) < 0.0001
+  var shape: b2ShapeId
+  doAssert b2Body_GetShapes(ball.nativeId, addr shape, 1) == 1
+  doAssert b2Shape_GetFriction(shape) == 0.4'f32
+  doAssert b2Shape_GetRestitution(shape) == 0.8'f32
+  let capsule = world.addCapsule(vec2(4, 0), 1, 0.5, options = PhysicsBodyOptions(density: 2))
+  doAssert abs(capsule.physicsMass - 2 * (2 + PI / 4)) < 0.0001
+  let wall = world.addConvexPolygon(vec2(-4, 0),
+    [vec2(0, 1), vec2(-1, -1), vec2(1, -1)], dynamic = false)
+  let hit = world.castPhysicsRay(vec2(-2, 0), vec2(8, 0)).get
+  doAssert hit.bodyKey == ball.bodyKey
+  doAssert abs(hit.position.x + 0.5) < 0.0001 and abs(hit.fraction - 0.15) < 0.0001
+  doAssert world.castPhysicsRay(vec2(4, 3), vec2(4, 0)).get.bodyKey == capsule.bodyKey
+  doAssert world.castPhysicsRay(vec2(-4, 3), vec2(-4, 0)).get.bodyKey == wall.bodyKey
+  doAssert world.castPhysicsRay(vec2(-2, 3), vec2(8, 3)).isNone
+
+  ball.applyImpulse(vec2(4, 0))
+  doAssert abs(ball.physicsVelocity.x - 2) < 0.0001
+  ball.applyImpulse(vec2(1, 0), vec2(0, 0.25))
+  doAssert ball.physicsAngularVelocity < 0
+  ball.setPhysicsVelocity(zero)
+  ball.setPhysicsAngularVelocity(0)
+  ball.applyAngularImpulse(0.1)
+  doAssert ball.physicsAngularVelocity > 0
+  ball.setPhysicsAngularVelocity(0)
+  var clock = initPhysicsClock()
+  let frame = clock.advancePhysics(world, 50_000_000, proc(dt: float32) =
+    ball.applyAcceleration(vec2(1, 0))
+    ball.applyForce(vec2(2, 0))
+    ball.applyForce(vec2(0, 2), vec2(0.25, 0))
+    ball.applyTorque(1))
+  doAssert frame.steps == 3
+  doAssert abs(ball.physicsVelocity.x - 0.1) < 0.0001
+  doAssert abs(ball.physicsVelocity.y - 0.05) < 0.0001
+  doAssert ball.physicsAngularVelocity > 0
+
+  doAssertRaises(ValueError): wall.applyForce(vec2(1, 0))
+  doAssertRaises(ValueError): ball.setPhysicsAngularVelocity(Inf)
+  doAssertRaises(ValueError): ball.applyImpulse(vec2(NaN, 1))
+  doAssertRaises(ValueError): discard world.castPhysicsRay(zero, zero)
+  doAssertRaises(ValueError): discard world.addCircle(zero, -1)
+  doAssertRaises(ValueError): discard world.addCapsule(zero, 0, 1)
+  doAssertRaises(ValueError):
+    discard world.addConvexPolygon(zero, [zero, vec2(1, 0), vec2(2, 0)])
+  ball.close()
+  doAssertRaises(ValueError): ball.applyTorque(1)
+
+controls()

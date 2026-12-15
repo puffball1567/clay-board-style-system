@@ -1491,10 +1491,19 @@ Box2D is the standard 2D choice and Jolt via joltnim is the standard 3D
 choice. Each has its own import. Applications can use the shared clock and
 pose types with a different engine, or omit physics entirely.
 
-The initial implementation covers bounded fixed steps, UI deadlines,
-static and dynamic boxes, pose snapshots, contact start and end events,
-and 2D Canvas placement. The native test target is Linux x86-64 with both
-ARC and ORC. Gameplay, engine-specific simulation features and 3D rendering
+Implemented on the development branch
+
+- Bounded fixed steps, per-tick controls, UI deadlines, pose snapshots,
+  contact start and end events, and 2D Canvas placement.
+- Boxes, circles, convex 2D polygons, spheres and vertical capsules.
+- Mass, density, friction, restitution, linear and angular velocity, forces,
+  acceleration, impulses, torque and closest-hit segment queries.
+
+Remaining work for 0.9 includes area queries and collision filtering,
+joints and springs, interpolated poses and debug drawing.
+
+The native test target is Linux x86-64 with both ARC and ORC. Gameplay,
+engine-specific simulation features and 3D rendering
 remain with the application and its libraries. Additional native profiles
 require separate verification.
 
@@ -2321,27 +2330,25 @@ languages. The complete terminology and boundary design is in
 
 ## Version 0.7+ - Visual And Native Capability Sequence
 
-After the parallel Version 0.5 and Version 0.6 foundation work, the provisional
-sequence is:
+Version 0.7.0 shipped the [visual rendering foundation](#version-07-visual-rendering-release-scope).
+Version 0.8.0 expanded GPU rendering, Canvas and Motion Scene support as
+described in the [release notes](../CHANGELOG.md#080---2026-12-14).
+The following numbers are provisional planning targets.
 
-- **Version 0.7:** one visual-expression milestone combining complete color
-  authoring, a retained partial-update `RasterSurface`, the canonical
-  high-quality CPU vector Canvas, optional bgfx GPU Canvas and compute,
-  optional Little CMS color management, portable shader Style stages, shared
-  GPU ownership, and the retained Motion Scene contract;
-- **Version 0.8:** sprite animation, Tiled-output tile maps, richer game input,
-  camera/video surfaces, audio, and media/game Cue adapters; and
-- **Version 0.9:** complete touch and expressive-input behavior, ecosystem
-  hardening, cross-language coverage, complex visual tooling scenarios, and
-  API/ABI preparation for Version 1.0.
+- **Version 0.9** focuses on games and multimedia alongside ordinary UI.
+  Sprite playback, orthogonal Tiled maps, tile caching and the first
+  [physics adapters](physics.md) are on the development branch. The remaining
+  work includes expanded physics support, gamepad navigation and raw game
+  input, UI focus routing, camera/video surfaces, audio and media/game Cue
+  adapters.
+- **Version 0.10** covers touch and expressive input, gesture arbitration,
+  tablet workflows and integration with application controls.
+- **Version 1.0** targets API and ABI stability, cross-language coverage,
+  ecosystem hardening and production readiness.
 
-These later numbers are planning labels, not compatibility promises. Their
-contents may move as the parallel foundation implementation exposes actual
-dependencies and performance costs.
+### Optional 3D Authoring Foundation
 
-### Version 0.8+ Optional 3D Authoring Foundation
-
-Status: `Proposed for a later release; not part of the Version 0.7 scope`
+The 3D rendering module remains a separate proposal beyond the 0.9 scope.
 
 CBSS should become a UI and visual foundation on which applications can build
 3D modeling tools and game engines. Beyond accepting an external renderer's
@@ -2353,7 +2360,7 @@ and procedural-geometry authoring, materials and lights, frame submission, and
 coordinate conversion and picking for tools. It should reuse the existing
 Canvas/RenderSurface placement, input routing, clipping, frame scheduling, and
 bgfx host contracts. The camera here is a 3D viewpoint, separate from the
-camera/video-input capability planned for Version 0.8.
+camera/video-input capability planned for Version 0.9.
 
 This is an opt-in foundation, not a mandatory 3D engine. Applications or
 specialized libraries still own modeling workflows, asset pipelines, physics,
@@ -2374,8 +2381,7 @@ contract is proven in applications.
 
 Status: `The GPU host, drawing-engine compute, Custom Paint, retained vector,
 RasterSurface, direct/fallback display-surface, and typed shader-authoring
-baseline shipped in Version 0.7.0 on 2026-09-19. Remaining items continue in
-Version 0.7 patch releases.`
+baseline shipped in Version 0.7.0 on 2026-09-19.`
 
 Version 0.7 combines the CPU and GPU expression tracks. The original visual
 scope is listed below. [GPU Canvas Capability](#gpu-canvas-capability) tracks
@@ -2580,12 +2586,12 @@ the foreign-provider release gate without exposing Nim closures or backend
 handles.
 
 The Version 0.7 drawing baseline is intentionally usable before the complete
-Version 0.9 gesture layer. Mouse input and the existing pen metadata, pressure,
+Version 0.10 gesture layer. Mouse input and the existing pen metadata, pressure,
 tilt, rotation, eraser, proximity, pointer capture, and Canvas-local coordinate
-contracts are sufficient for a desktop drawing application. Version 0.9 adds
+contracts are sufficient for a desktop drawing application. Version 0.10 adds
 the production touch-tablet experience: stable multi-contact gestures,
 gesture arbitration, palm rejection, kinetic touch navigation, and native
-touch-selection behavior. A drawing application must not require Version 0.9
+touch-selection behavior. A drawing application must not require Version 0.10
 unless it depends on those higher-level touch capabilities.
 
 The complete Custom Style, shared-device, persistent-resource, interaction,
@@ -2595,11 +2601,11 @@ Builder ABI is now established; language-neutral GPU device and submission APIs
 remain gated on stable Nim ownership contracts. Raw backend handles are not the
 portable public contract.
 
-### Version 0.9 Touch And Expressive Input Scope
+### Version 0.10 Touch And Expressive Input Scope
 
 The existing pointer metadata, touch source identity, pen axes, pressure,
 tilt, rotation, eraser state, capture, and injected-event foundations remain in
-place. Version 0.9 completes application-facing touch interaction:
+place. Version 0.10 completes application-facing touch interaction:
 
 - stable multi-touch contact tracking with per-contact identity, local and
   window coordinates, capture, cancellation, and deterministic cleanup;
