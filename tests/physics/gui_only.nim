@@ -1,0 +1,9 @@
+## This probe must build with no optional physics imports or installed bindings.
+import clay_board_style_system
+static:
+  doAssert not declared(newPhysics2D)
+  doAssert not declared(newPhysics3D)
+  doAssert not declared(initPhysicsClock)
+let canvas = newCanvas2D()
+canvas.fillRect(rect(0, 0, 10, 10), rgb(1, 0, 0))
+doAssert canvas.commands.len == 1

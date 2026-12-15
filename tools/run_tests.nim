@@ -9,6 +9,8 @@ const excludedTests = [
   "tests/integration/atspi_linux_fixture.nim",
   "tests/integration/test_sdl3_large_paste.nim",
   "tests/integration/test_sdl3_wayland_smoke.nim",
+  "tests/physics/test_box2d.nim",
+  "tests/physics/test_jolt.nim",
   "tests/perf/color_conversion_benchmark.nim",
   "tests/perf/dirty_subtree_benchmark.nim",
   "tests/perf/frontend_runtime_benchmark.nim",

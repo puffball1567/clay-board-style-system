@@ -77,6 +77,56 @@ jobs:
       - name: Check generated contracts, public API, and discovered examples
         run: nimble ciPreflight -y
 
+  physics:
+    name: Optional physics and GUI isolation
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Nim
+        uses: jiro4989/setup-nim-action@1dba098c77a0e800c96a7d92a0888ac2af26f19f # v2
+        with:
+          nim-version: '2.2.10'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Nim dependencies
+        run: nimble install --depsOnly -y
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: jon-edward/box2d.nim
+          ref: 17dcb4c505c738ced32dc8ea03919b1e9e071fff
+          path: physics-deps/box2d-nim
+          persist-credentials: false
+          submodules: true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: puffball1567/jolt-nim
+          ref: 70f418dd3abc0e3dd2a463b1a1b9eedeec2c023e
+          path: physics-deps/joltnim
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: jrouwe/JoltPhysics
+          ref: e77f175595e64cb44218cc9d9d56fc365ad0e36a
+          path: physics-deps/jolt
+          persist-credentials: false
+
+      - name: Test the GUI, Box2D and Jolt independently
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y valgrind ninja-build
+          CBSS_JOLT_NIM_SRC=$(sh tools/physics/prepare_joltnim.sh physics-deps/joltnim/src)
+          export CBSS_JOLT_NIM_SRC
+          export CBSS_BOX2D_SRC="$PWD/physics-deps/box2d-nim/src"
+          export CBSS_JOLT_ROOT="$PWD/physics-deps/jolt"
+          export CBSS_JOLT_LIB="$PWD/nimcache/jolt-build/libJolt.a"
+          sh tools/physics/build_jolt.sh
+          sh tests/physics/run_native.sh
+
   nim:
     name: Nim ARC suite
     needs: preflight
@@ -830,6 +880,7 @@ jobs:
       - preflight
       - nim
       - nim-orc
+      - physics
       - bgfx-contract
       - linux-atspi
       - portable

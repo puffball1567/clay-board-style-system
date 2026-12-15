@@ -9,6 +9,9 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Added
 
+- [Optional physics adapters](docs/physics.md) for Box2D and Jolt, with a
+  fixed-step clock, scheduler deadlines, pose snapshots, contact events
+  and a Canvas demo. The GUI build keeps its existing dependencies.
 - Motion Scene sprites now support per-frame durations, finite and continuous
   playback, pause and resume, and optional frame-entry events. The opt-in
   player schedules wake-ups at frame boundaries.
