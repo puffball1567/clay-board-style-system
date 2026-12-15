@@ -1498,9 +1498,11 @@ Implemented on the development branch
 - Boxes, circles, convex 2D polygons, spheres and vertical capsules.
 - Mass, density, friction, restitution, linear and angular velocity, forces,
   acceleration, impulses, torque and closest-hit segment queries.
+- [Collision layers and area queries](physics.md#collision-layers-and-area-queries)
+  with independent filtering for ray, box, circle and sphere queries.
 
-Remaining work for 0.9 includes area queries and collision filtering,
-joints and springs, interpolated poses and debug drawing.
+Remaining work for 0.9 includes joints and springs, interpolated poses
+and debug drawing.
 
 The native test target is Linux x86-64 with both ARC and ORC. Gameplay,
 engine-specific simulation features and 3D rendering

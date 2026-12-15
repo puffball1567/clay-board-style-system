@@ -81,6 +81,25 @@ suite "backend-independent physics":
       expect ValueError: invalid.validate(true)
     expect ValueError: PhysicsBodyOptions(mass: 1).validate(false)
 
+  test "layer rules are symmetric, bounded and copied by value":
+    var layers = initPhysicsLayers(maxPhysicsLayers)
+    check not layers.canCollide(0, 0)
+    check layers.canCollide(0, 1) and layers.canCollide(1, 1)
+    check layers.canCollide(31, 31)
+    let original = layers
+    layers.setCollision(31, 0, false)
+    check not layers.canCollide(0, 31)
+    check not layers.canCollide(31, 0)
+    check original.canCollide(0, 31)
+    layers.setCollision(0, 31, true)
+    check layers.canCollide(31, 0)
+    layers.setCollision(31, 31, false)
+    check not layers.canCollide(31, 31)
+    expect ValueError: layers.setCollision(1, 32, false)
+    expect ValueError: discard layers.canCollide(-1, 0)
+    expect ValueError: discard initPhysicsLayers(1)
+    expect ValueError: discard initPhysicsLayers(maxPhysicsLayers + 1)
+
   test "Y-up poses map to pixel positions and clockwise Canvas coordinates":
     let pose = PhysicsPose2D(position: vec2(1, 2), radians: PI / 2)
     let origin = vec2(10, 100)

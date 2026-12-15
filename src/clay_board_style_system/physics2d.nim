@@ -1,5 +1,5 @@
 ## Standard 2D adapter. Only this import pulls in box2d.nim and its C sources.
-import std/[math, options]
+import std/[algorithm, math, options, sets]
 import box2d
 import ./physics
 export physics
@@ -7,6 +7,7 @@ export physics
 type
   BoxWorldState = object
     id: b2WorldId
+    layers: PhysicsLayers
   BoxWorld* = ref BoxWorldState
   BoxBody* = object
     owner: BoxWorld
@@ -51,16 +52,22 @@ proc native(v: Vec2): b2Vec2 =
     raise newException(ValueError, "non-finite Box2D vector")
   b2Vec2(x: v.x, y: v.y)
 
-proc newPhysics2D*(gravity = vec2(0, -9.81)): BoxWorld =
+proc newPhysics2D*(gravity = vec2(0, -9.81); layers = initPhysicsLayers()): BoxWorld =
+  if layers.len == 0: raise newException(ValueError, "uninitialized physics layers")
   var settings = b2DefaultWorldDef()
   settings.gravity = gravity.native
   new(result)
+  result.layers = layers
   result.id = b2CreateWorld(addr settings)
   if not result.isOpen: raise newException(ValueError, "could not create Box2D world")
 
 proc requirePositive(value: float32) =
   if value <= 0 or value.classify in {fcNan, fcInf, fcNegInf}:
     raise newException(ValueError, "expected a finite positive value")
+
+# Box2D matches category and mask in both directions. Reserve a query bit
+# so a layer with every contact disabled can still be picked.
+const queryBit = 1'u64 shl 63
 
 proc addShape[T](world: BoxWorld; center: Vec2; geometry: T; dynamic: bool;
     options: PhysicsBodyOptions): BoxBody =
@@ -71,6 +78,9 @@ proc addShape[T](world: BoxWorld; center: Vec2; geometry: T; dynamic: bool;
   settings.bodyType = if dynamic: b2_dynamicBody else: b2_staticBody
   var shape = b2DefaultShapeDef()
   shape.enableContactEvents = true
+  let layer = options.layer.bodyLayer(dynamic)
+  shape.filter.maskBits = queryBit or uint64(world.layers.collisionMask(layer))
+  shape.filter.categoryBits = 1'u64 shl layer
   shape.friction = options.friction.get(shape.friction)
   shape.restitution = options.restitution.get(shape.restitution)
   var data = geometry
@@ -174,11 +184,66 @@ proc applyTorque*(body: BoxBody; torque: float32) =
 proc applyAngularImpulse*(body: BoxBody; impulse: float32) =
   b2Body_ApplyAngularImpulse(body.dynamicId, impulse.checked, true)
 
-proc castPhysicsRay*(world: BoxWorld; start, finish: Vec2): Option[PhysicsRayHit[Vec2]] =
+proc queryFilter(world: BoxWorld; layers: openArray[int]): b2QueryFilter =
+  result.categoryBits = high(uint64)
+  if layers.len == 0:
+    result.maskBits = high(uint64)
+  else:
+    for layer in layers:
+      checkPhysicsLayer(layer, world.layers.len)
+      result.maskBits = result.maskBits or (1'u64 shl layer)
+
+type BoxMatches = object
+  seen: HashSet[uint64]
+  limit: int
+  truncated: bool
+
+proc collectMatch(shape: b2ShapeId; context: pointer): bool {.cdecl, raises: [].} =
+  let matches = cast[ptr BoxMatches](context)
+  if matches.truncated: return false
+  let body = key(b2Shape_GetBody(shape))
+  if body in matches.seen: return true
+  if matches.seen.len == matches.limit:
+    matches.truncated = true
+    return false
+  matches.seen.incl(body)
+  true
+
+proc overlap[T](world: BoxWorld; center: Vec2; shape: T; layers: openArray[int];
+    maxHits: int): PhysicsOverlap =
+  let id = world.nativeId
+  checkPhysicsQueryLimit(maxHits)
+  let filter = world.queryFilter(layers)
+  let transform = b2Transform(p: center.native, q: b2Rot(c: 1))
+  var geometry = shape
+  var matches = BoxMatches(seen: initHashSet[uint64](maxHits), limit: maxHits)
+  when T is b2Circle:
+    discard b2World_OverlapCircle(id, addr geometry, transform, filter, collectMatch, addr matches)
+  else:
+    discard b2World_OverlapPolygon(id, addr geometry, transform, filter, collectMatch, addr matches)
+  result.truncated = matches.truncated
+  result.bodyKeys = newSeqOfCap[uint64](matches.seen.len)
+  for body in matches.seen: result.bodyKeys.add(body)
+  result.bodyKeys.sort()
+
+proc overlapPhysics*(world: BoxWorld; center, halfSize: Vec2;
+    layers: openArray[int] = []; maxHits = 256): PhysicsOverlap =
+  requirePositive(halfSize.x)
+  requirePositive(halfSize.y)
+  world.overlap(center, b2MakeBox(halfSize.x, halfSize.y), layers, maxHits)
+
+proc overlapPhysics*(world: BoxWorld; center: Vec2; radius: float32;
+    layers: openArray[int] = []; maxHits = 256): PhysicsOverlap =
+  requirePositive(radius)
+  world.overlap(center, b2Circle(radius: radius), layers, maxHits)
+
+proc castPhysicsRay*(world: BoxWorld; start, finish: Vec2;
+    layers: openArray[int] = []): Option[PhysicsRayHit[Vec2]] =
+  let id = world.nativeId
   let delta = vec2(finish.x - start.x, finish.y - start.y).native
   if delta.x == 0 and delta.y == 0:
     raise newException(ValueError, "ray must have non-zero length")
-  let hit = b2World_CastRayClosest(world.nativeId, start.native, delta, b2DefaultQueryFilter())
+  let hit = b2World_CastRayClosest(id, start.native, delta, world.queryFilter(layers))
   if hit.hit:
     result = some(PhysicsRayHit[Vec2](bodyKey: key(b2Shape_GetBody(hit.shapeId)),
       position: vec2(hit.point.x, hit.point.y), fraction: hit.fraction))

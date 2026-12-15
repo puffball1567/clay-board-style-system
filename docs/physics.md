@@ -25,7 +25,8 @@ nimble install box2d@0.1.1
 nimble physicsBoxes
 ```
 
-Click a column to launch its top box. Space drops a box, R resets and Escape exits. Set
+Click a column to launch its top box or press B to bounce boxes near the
+floor. Space drops a box, R resets and Escape exits. Set
 `CBSS_PHYSICS_SMOKE=1` for a finite test. The [demo](../examples/physics_boxes.nim)
 uses the monotonic time between frames and schedules the next simulation tick.
 
@@ -150,6 +151,57 @@ launch()
   segment, or `none`. The hit contains the body key, position and fraction
   of the segment travelled. Use distinct endpoints and start outside the
   target. Initial overlaps follow the engine's native query rules.
+
+## Collision layers and area queries
+
+A layer answers two independent questions. Which bodies should collide
+during simulation? Which bodies should a tool, camera or game rule find?
+An item can be visible to a pickup query while the player walks through it.
+
+```nim
+import std/options
+import clay_board_style_system/physics2d
+
+proc findItem() =
+  const items = 2
+  var layers = initPhysicsLayers(3, enableAll = false)
+  layers.setCollision(staticPhysicsLayer, dynamicPhysicsLayer, true)
+  let world = newPhysics2D(layers = layers)
+  defer: world.close()
+  let item = world.addCircle(vec2(1, 0), 0.25, dynamic = false,
+    options = PhysicsBodyOptions(layer: some(items)))
+  let nearby = world.overlapPhysics(vec2(0, 0), radius = 2, layers = [items])
+  doAssert item.bodyKey in nearby.bodyKeys
+  let hit = world.castPhysicsRay(vec2(-2, 0), vec2(2, 0), layers = [items])
+  doAssert hit.get.bodyKey == item.bodyKey
+
+findItem()
+```
+
+Configure 2 to 32 layers, numbered from zero. Static bodies default to
+layer 0 and dynamic bodies to layer 1. By default all pairs except layer
+0 with itself are enabled. To start with an empty table, pass
+`enableAll = false`. Set a pair once with `setCollision(a, b, enabled)`.
+The rule applies in both directions. Pass the finished table to
+`newPhysics2D` or `newPhysics3D`. Each world keeps a snapshot of the rules.
+A body's motion type still controls whether it can move.
+
+Pass `center` and a positive `radius` to search a circle or sphere.
+Pass `center` and a vector `halfSize` to search an axis-aligned rectangle
+or box. Use world coordinates in metres. Both overloads test the actual
+shapes. An empty or omitted `layers` list searches every layer. A nonempty
+list includes just those layers, even when their contacts are disabled.
+Ray queries filter candidates before choosing the closest hit.
+
+`PhysicsOverlap.bodyKeys` contains unique, sorted body keys. The default
+limit is 256 bodies. Set `maxHits` between 1 and 4096. When `truncated` is
+true, the engine selected a subset. Increase the limit or narrow the query
+before relying on a complete set. The subset has no distance ordering.
+
+When mixing these APIs with native calls, Box2D uses category bit N for
+layer N and reserves mask bit 63 for queries. Jolt uses object layer N.
+Providing a CBSS layer table replaces the native Jolt layer and pair tables
+for the new world. Omitting it preserves the supplied `WorldConfig`.
 
 ## Frame contract and other engines
 

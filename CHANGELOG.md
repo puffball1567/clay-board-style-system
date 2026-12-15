@@ -15,6 +15,9 @@ release. Before 1.0, minor releases may contain public API changes.
 - The physics adapters support additional shapes, mass and surface properties,
   velocity, continuous forces, impulses, torque and closest-hit ray queries.
   Click a column in the demo to launch its top box.
+- Box2D and Jolt now support [collision layers and area queries](docs/physics.md#collision-layers-and-area-queries).
+  Filter rays and overlaps independently of physical contacts. Press B in
+  the demo to bounce only the boxes near the floor.
 - Motion Scene sprites now support per-frame durations, finite and continuous
   playback, pause and resume, and optional frame-entry events. The opt-in
   player schedules wake-ups at frame boundaries.
