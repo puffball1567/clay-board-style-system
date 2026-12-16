@@ -9,6 +9,9 @@ const excludedTests = [
   "tests/integration/atspi_linux_fixture.nim",
   "tests/integration/test_sdl3_large_paste.nim",
   "tests/integration/test_sdl3_wayland_smoke.nim",
+  # The native runners import these helpers with their matching engine flags.
+  "tests/physics/debug2d.nim",
+  "tests/physics/debug3d.nim",
   "tests/physics/test_box2d.nim",
   "tests/physics/test_jolt.nim",
   "tests/perf/color_conversion_benchmark.nim",
@@ -34,6 +37,10 @@ const portableExcludedTests = [
   "tests/integration/test_sdl3_transform_render.nim",
   "tests/testing/test_sdl3_wayland_driver.nim"
 ]
+
+proc isTestTarget*(relative: string; portable: bool): bool =
+  relative.endsWith(".nim") and relative notin excludedTests and
+    (not portable or relative notin portableExcludedTests)
 
 proc normalizedRelative(path, root: string): string =
   path.relativePath(root).replace('\\', '/')
@@ -97,11 +104,8 @@ proc main() =
       discard
 
   for path in walkDirRec(testsRoot):
-    if path.endsWith(".nim"):
-      let relative = path.normalizedRelative(repoRoot)
-      if relative notin excludedTests and
-          (not portable or relative notin portableExcludedTests):
-        tests.add(relative)
+    let relative = path.normalizedRelative(repoRoot)
+    if isTestTarget(relative, portable): tests.add(relative)
   tests.sort()
   tests = tests.selectTestShard(shardIndex, shardCount)
 
