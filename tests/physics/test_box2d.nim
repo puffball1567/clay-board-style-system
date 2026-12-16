@@ -1,4 +1,5 @@
 import std/[math, options]
+import ./debug2d
 import clay_board_style_system/physics2d
 import box2d
 import ./query_contract
@@ -38,6 +39,7 @@ proc run() =
   doAssertRaises(ValueError): discard clock.advancePhysics(world, 16_666_667)
 
 run()
+exerciseDebug2D()
 
 proc controls() =
   let zero = vec2(0, 0)

@@ -1500,9 +1500,12 @@ Implemented on the development branch
   acceleration, impulses, torque and closest-hit segment queries.
 - [Collision layers and area queries](physics.md#collision-layers-and-area-queries)
   with independent filtering for ray, box, circle and sphere queries.
+- [Debug drawing](physics.md#debug-drawing) captures bounded wireframes for
+  Canvas, Box2D contact normals and optional Jolt velocity lines.
 
-Remaining work for 0.9 includes joints and springs, interpolated poses
-and debug drawing.
+The other 0.9 physics changes are tracked in
+[distance joints and springs](https://github.com/puffball1567/clay-board-style-system/pull/393)
+and [pose interpolation](https://github.com/puffball1567/clay-board-style-system/pull/394).
 
 The native test target is Linux x86-64 with both ARC and ORC. Gameplay,
 engine-specific simulation features and 3D rendering

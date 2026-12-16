@@ -7,6 +7,9 @@ set -eu
 test -f "$CBSS_JOLT_NIM_SRC/jolt.nim"
 test -f "$CBSS_JOLT_ROOT/Jolt/Jolt.h"
 test -f "$CBSS_JOLT_LIB"
+if [ "${CBSS_JOLT_DEBUG_RENDERER:-0}" = 1 ]; then
+  set -- -d:joltDebugRenderer --passC:-fno-rtti "$@"
+fi
 exec nim cpp --path:"$CBSS_JOLT_NIM_SRC" --passC:"-I$CBSS_JOLT_ROOT" \
   --passC:"-std=c++17 -DNDEBUG -DJPH_OBJECT_STREAM -DJPH_USE_CPU_COMPUTE" \
   --passC:"-DJPH_USE_AVX -DJPH_USE_AVX2 -DJPH_USE_F16C -DJPH_USE_FMADD" \

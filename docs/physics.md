@@ -9,6 +9,9 @@ simulations run on the CPU. They can supply poses to any renderer.
 | `physics` | Fixed steps, scheduler deadlines, contacts and pose values | None |
 | `physics2d` | 2D default | box2d.nim 0.1.1 with its Box2D submodule |
 | `physics3d` | 3D default | joltnim 0.2.0 and Jolt Physics 5.6.0 |
+| `physics_debug` | Detached line frames and Canvas projection | None |
+| `physics_debug2d` | Box2D wireframes and contact diagnostics | Same as `physics2d` |
+| `physics_debug3d` | Jolt wireframes and velocity diagnostics | `physics3d` with the debug renderer |
 
 The native examples and CI target Linux x86-64. The Jolt build below uses
 GCC, C++17, CMake, Ninja and AVX2. Other native targets and CPU profiles
@@ -26,7 +29,8 @@ nimble physicsBoxes
 ```
 
 Click a column to launch its top box or press B to bounce boxes near the
-floor. Space drops a box, R resets and Escape exits. Set
+floor. D toggles collision outlines, contact points and normals. Space
+drops a box, R resets and Escape exits. Set
 `CBSS_PHYSICS_SMOKE=1` for a finite test. The [demo](../examples/physics_boxes.nim)
 uses the monotonic time between frames and schedules the next simulation tick.
 
@@ -202,6 +206,83 @@ When mixing these APIs with native calls, Box2D uses category bit N for
 layer N and reserves mask bit 63 for queries. Jolt uses object layer N.
 Providing a CBSS layer table replaces the native Jolt layer and pair tables
 for the new world. Omitting it preserves the supplied `WorldConfig`.
+
+## Debug drawing
+
+Import the debug adapter for your engine. It re-exports the corresponding
+physics adapter. Capture on the world owner thread after stepping, then
+draw over your scene before submitting the Canvas. The returned frame owns
+its coloured line segments in world coordinates. No body references, native
+pointers or callbacks survive capture. The frame remains usable after the
+world closes. Skip capture when the overlay is hidden.
+
+```nim
+import clay_board_style_system
+import clay_board_style_system/physics_debug2d
+
+let world = newPhysics2D()
+discard world.addCircle(vec2(0, 1), 0.5)
+let frame = world.capturePhysicsDebug(bounds = true, contacts = true)
+world.close()
+let canvas = newCanvas2D()
+canvas.drawPhysicsDebug(frame, vec2(320, 360), 40, width = 2)
+doAssert canvas.commands.len > 0
+```
+
+Both engines draw shapes and joints by default. Pass `shapes = false` or
+`joints = false` to disable either. Use `bounds = true` for axis-aligned
+bounding boxes. Box2D offers contact crosses and normals with `contacts = true`.
+Jolt offers velocity lines with `velocities = true`. The overlay shows the
+current simulation state. It can lead interpolated artwork by one tick.
+
+Each capture keeps up to `maxLines` segments (default 4096, range 1 to
+65536). Check `frame.truncated` to detect discarded lines. The limit bounds
+stored geometry. The native engine still visits the scene. Native text and
+filled triangles are omitted. Consecutive lines of one colour share Canvas
+paths in groups of up to 64 segments.
+
+### Jolt debug build
+
+Use the pinned source, prepared binding and environment in [Try Jolt](#try-jolt).
+Build a separate library with the Jolt debug renderer enabled. Set the same
+flag for the Nim build to keep the C++ definitions aligned.
+
+```sh
+export CBSS_JOLT_DEBUG_LIB="$PWD/nimcache/jolt-debug-build/libJolt.a"
+CBSS_JOLT_DEBUG_RENDERER=1 sh tools/physics/build_jolt.sh nimcache/jolt-debug-build
+CBSS_JOLT_DEBUG_RENDERER=1 CBSS_JOLT_LIB="$CBSS_JOLT_DEBUG_LIB" \
+  sh tools/physics/jolt_cpp.sh -r --path:src --out:nimcache/check_debug tests/physics/test_jolt.nim
+```
+
+Without that build option, Jolt capture raises `JoltError`. The ordinary
+physics adapter still works. With both library paths set, the native test
+script below checks the standard and debug builds separately.
+
+The built-in projection uses the XY plane, flips Y and takes a pixel origin
+and pixels per metre. For another camera, pass a procedure that clips and
+projects each segment into Canvas coordinates. Return false to skip it.
+The optional `camera` argument to Jolt capture sets the native camera position
+for level of detail. Your projector controls the actual view.
+
+```nim
+import clay_board_style_system
+import clay_board_style_system/physics_debug3d
+
+proc topDown(a, b: PhysicsPoint3D; start, finish: var Vec2): bool =
+  start = vec2(320 + 40 * a.x, 180 + 40 * a.z)
+  finish = vec2(320 + 40 * b.x, 180 + 40 * b.z)
+  true
+
+proc preview() =
+  let world = newPhysics3D()
+  defer: world.close()
+  let body = world.addBox((0'f32, 0'f32, 0'f32), (1'f32, 1'f32, 1'f32))
+  let canvas = newCanvas2D()
+  canvas.drawPhysicsDebug(world.capturePhysicsDebug(), topDown)
+  doAssert body.isAlive and canvas.commands.len > 0
+
+preview()
+```
 
 ## Frame contract and other engines
 
