@@ -5,6 +5,8 @@ static:
   doAssert not declared(newPhysics3D)
   doAssert not declared(initPhysicsClock)
   doAssert not declared(initPhysicsLayers)
+  doAssert not declared(PhysicsSpring)
+  doAssert not declared(addDistanceJoint)
 let canvas = newCanvas2D()
 canvas.fillRect(rect(0, 0, 10, 10), rgb(1, 0, 0))
 doAssert canvas.commands.len == 1

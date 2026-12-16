@@ -74,7 +74,7 @@ sh tools/physics/jolt_cpp.sh -r --path:src --out:nimcache/check_jolt tests/physi
 ```
 
 The preparation step verifies the pinned Nim source and creates a private
-copy under `nimcache`. It patches the rigid body and world destructors to
+copy under `nimcache`. It patches the rigid body, constraint and world destructors to
 release managed fields under ARC and ORC. Keep that directory for subsequent
 builds. The original checkout and Nimble packages stay unchanged. Recheck
 the patch and Valgrind tests before upgrading the binding.
@@ -151,6 +151,52 @@ launch()
   segment, or `none`. The hit contains the body key, position and fraction
   of the segment travelled. Use distinct endpoints and start outside the
   target. Initial overlaps follow the engine's native query rules.
+
+## Distance joints and springs
+
+Use `addDistanceJoint(a, b, length)` to keep the centres of mass a fixed
+distance apart. A positive spring frequency lets the joint stretch and
+compress. This example starts one metre beyond the spring's rest length.
+
+```nim
+import clay_board_style_system/physics2d
+
+proc bounce() =
+  let world = newPhysics2D(vec2(0, 0))
+  defer: world.close()
+  let pivot = world.addCircle(vec2(0, 0), 0.1, dynamic = false)
+  let bob = world.addCircle(vec2(0, -3), 0.25)
+  let joint = addDistanceJoint(pivot, bob, 2,
+    PhysicsSpring(frequencyHz: 2, dampingRatio: 0.25))
+  defer: joint.close()
+  var clock = initPhysicsClock()
+  for tick in 1 .. 120:
+    if tick == 60:
+      joint.setPhysicsSpring(PhysicsSpring(frequencyHz: 2, dampingRatio: 1))
+    discard clock.advancePhysics(world, 16_666_667)
+  echo bob.physicsPose
+
+bounce()
+```
+
+The same calls work with Jolt bodies. To attach at specific points, use
+`addDistanceJoint(a, b, anchorA, anchorB, length, spring)`. Supply two
+distinct world-space points (`Vec2` or `PhysicsPoint3D`) at creation time.
+Each anchor then moves with its body. Both bodies must belong to the same
+world and at least one must be dynamic. Their collision layers still apply.
+
+- Use a positive rest length in metres. Box2D requires at least 0.005 m
+  with its default unit scale.
+- A damping ratio of zero gives an undamped spring and one gives critical
+  damping. Use finite non-negative settings. Keep the frequency well below
+  half the simulation tick rate. To make the joint rigid again, call
+  `joint.setPhysicsSpring(PhysicsSpring())`.
+- Keep the handle and call `joint.close()` before closing either body.
+  Box2D owns the joint and removes it automatically if a body is destroyed.
+  Jolt uses a reference-counted `jolt.Constraint` and rejects explicit body
+  removal while the joint is live. Both adapters expose `joint.isAlive`.
+  For engine-specific controls use `joint.nativeId` in 2D or the constraint
+  itself in 3D.
 
 ## Collision layers and area queries
 
@@ -255,6 +301,9 @@ The suite checks the GUI binary for accidental engine linkage, runs both
 adapters under Valgrind with ARC and ORC, then exercises the SDL3 demo with
 the dummy video driver. The regular suite covers timing, a custom adapter,
 event limits, scheduling and Canvas transforms without native dependencies.
+The [joint tests](../tests/physics/joint_contract.nim) exercise offset anchors,
+oscillation, damping, switching back to a rigid joint and releasing the joint
+in both engines.
 
 ### Checking the joltnim 0.2.0 cleanup patch
 

@@ -18,6 +18,9 @@ release. Before 1.0, minor releases may contain public API changes.
 - Box2D and Jolt now support [collision layers and area queries](docs/physics.md#collision-layers-and-area-queries).
   Filter rays and overlaps independently of physical contacts. Press B in
   the demo to bounce only the boxes near the floor.
+- Box2D and Jolt support [distance joints and springs](docs/physics.md#distance-joints-and-springs).
+  Attach bodies at their centres or at world-space points and change the
+  frequency and damping during simulation.
 - Motion Scene sprites now support per-frame durations, finite and continuous
   playback, pause and resume, and optional frame-entry events. The opt-in
   player schedules wake-ups at frame boundaries.
@@ -35,6 +38,12 @@ release. Before 1.0, minor releases may contain public API changes.
   scrolling changes the number of draw commands.
 - CPU raster sampling and SDL3 texture uploads borrow the published pixel
   buffer, avoiding whole-image copies for individual samples and partial uploads.
+
+### Fixed
+
+- The prepared joltnim 0.2.0 binding releases the body and world references
+  held by a destroyed constraint. Rerun `tools/physics/prepare_joltnim.sh`
+  on the original binding before building the new joint code.
 
 ## [0.8.0] - 2026-12-14
 

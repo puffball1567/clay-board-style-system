@@ -8,7 +8,12 @@
 +  `=destroy`(body.shapeDesc)
 +  `=destroy`(body.group)
 +  `=destroy`(body.owner)
-@@ -1445,0 +1452,10 @@
+@@ -1412,0 +1419,4 @@
++  `=destroy`(constraint.dependencies)
++  constraint.body1 = nil
++  constraint.body2 = nil
++  constraint.owner = nil
+@@ -1445,0 +1456,10 @@
 +  `=destroy`(world.bodyIds)
 +  `=destroy`(world.constraints)
 +  `=destroy`(world.characters)
