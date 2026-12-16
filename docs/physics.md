@@ -240,6 +240,46 @@ includes all native queue losses in that counter. Only contact starts and
 ends are forwarded. Applications that require the full native stream can
 provide their own step operation.
 
+## Interpolate poses for display
+
+Pass two consecutive poses and `frame.alpha` to `interpolatePose`. Save the
+previous pose **before each executed step**. When a frame catches up on
+several steps, this keeps the final pair. A frame with no steps retains both
+poses and advances only the fraction. Initialize the previous pose when a
+body spawns and reset it after a teleport.
+
+```nim
+import clay_board_style_system/physics2d
+
+proc preview() =
+  let world = newPhysics2D(vec2(0, 0))
+  defer: world.close()
+  let ball = world.addCircle(vec2(0, 0), 0.25)
+  ball.setPhysicsVelocity(vec2(6, 0))
+  var previous = ball.physicsPose
+  var clock = initPhysicsClock()
+  proc remember(seconds: float32) =
+    previous = ball.physicsPose
+
+  for elapsedNs in [25_000_000'i64, 4_000_000, 40_000_000]:
+    let frame = clock.advancePhysics(world, elapsedNs, remember)
+    let displayed = interpolatePose(previous, ball.physicsPose, frame.alpha)
+    echo displayed.canvasTransform(vec2(320, 360), 40)
+
+preview()
+```
+
+Interpolation adds one simulation tick of display latency. Continue to use
+the live body for collisions, queries and controls. See the
+[Box2D demo](../examples/physics_boxes.nim) for multiple bodies.
+
+Both overloads blend positions linearly and take the shorter rotation.
+The 2D result can cross the ±π boundary. The 3D overload normalizes XYZW
+quaternions, treats opposite signs as equivalent and uses spherical
+interpolation with a normalized linear fallback for nearly equal rotations.
+The helper rejects non-finite values, fractions outside [0, 1] and zero
+quaternions. It only reads snapshots and works with custom adapters.
+
 ## Native regression suite
 
 With the Jolt environment above and Valgrind, binutils and Cargo installed,
