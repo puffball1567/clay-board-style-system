@@ -83,7 +83,7 @@ browser.
 
 | Capability | Status | Direction |
 | --- | --- | --- |
-| SDL3 gamepad input and navigation | Planned | Semantic UI actions coexist with raw Canvas/game input. |
+| [SDL3 gamepad input and navigation](gamepads.md) | Runtime | Opt-in form navigation, raw surface input and controller feedback with virtual-device tests. |
 | Pen, touch, pressure, tilt, rotation, eraser, and proximity | Planned | Values remain capability-gated because hardware and OS support vary. |
 | Sprite animation, tile maps, and Tiled-exported map rendering | Planned | Optional SDL-native modules share CBSS renderer, resource, input, and frame lifecycles. |
 | SDL3 GPU Canvas | Planned | GPU workloads remain inside Canvas and do not create a second interpretation of ordinary styles. |

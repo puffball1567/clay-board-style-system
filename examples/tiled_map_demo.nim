@@ -52,6 +52,9 @@ proc run() =
   defer: renderer.close()
   let start = getMonoTime()
   let capture = getEnv("CBSS_TILED_CAPTURE")
+  if capture.len == 0: discard renderer.enableGamepads()
+  var navigation: GamepadNavigation
+  var blurred = false
   var origin = vec2(0, 0)
   var zoom = 1'f32
   while true:
@@ -76,8 +79,28 @@ proc run() =
       case event.kind
       of sekQuit: return
       of sekExpose, sekResize: break
-      of sekKeyDown:
-        case event.key.toLowerAscii()
+      of sekBlur:
+        blurred = true
+        navigation.reset()
+      of sekFocus:
+        blurred = false
+      of sekKeyDown, sekGamepad:
+        if blurred: continue
+        var command: string
+        if event.kind == sekKeyDown:
+          command = event.key.toLowerAscii()
+        elif event.gamepad.kind == gekButtonDown and event.gamepad.button == gbWest:
+          command = "z"
+        else:
+          command = case navigation.navigationAction(event.gamepad)
+            of gpaActivate: " "
+            of gpaCancel: "escape"
+            of gpaUp: "arrowup"
+            of gpaDown: "arrowdown"
+            of gpaLeft: "arrowleft"
+            of gpaRight: "arrowright"
+            else: continue
+        case command
         of "escape": return
         of " ": m.setLayerVisible(1, not m.layerAt(1).visible)
         of "z": zoom = if zoom == 1: 2 else: 1

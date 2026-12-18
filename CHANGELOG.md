@@ -9,6 +9,9 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Added
 
+- [Gamepad input](docs/gamepads.md) for SDL3 forms and Canvas. Navigate
+  controls, receive mapped input on a focused surface or try a controller
+  in the garden demo. Feedback and motion sensors are optional.
 - [Optional physics adapters](docs/physics.md) for Box2D and Jolt, with a
   fixed-step clock, scheduler deadlines, pose snapshots, contact events
   and a Canvas demo. The GUI build keeps its existing dependencies.

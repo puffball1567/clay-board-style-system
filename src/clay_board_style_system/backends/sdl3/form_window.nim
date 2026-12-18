@@ -7,7 +7,7 @@ import ../../generated/default_properties
 import ../../hit/hit_test
 import ../../input/events
 import ../../layout/[layout, scroll_state]
-import ../../runtime/[focus, render_surface, text_focus, ui_root]
+import ../../runtime/[focus, gamepad_navigation, render_surface, text_focus, ui_root]
 import ../../text/[cosmic_text_engine, font_registry, text_engine]
 import ./[renderer, text_event_guard]
 
@@ -17,6 +17,7 @@ type
     composition: Option[NodeId]
     focusChangedAt: uint64
     blurred: bool
+    navigation: GamepadNavigation
 
 proc dispatch(
     state: var FormInput; ui: UiRoot; regions: openArray[HitRegion];
@@ -36,6 +37,7 @@ proc dispatch(
   case event.kind
   of sekBlur:
     state.blurred = true
+    state.navigation.reset()
     emitFocused(InputEvent(kind: iekBlur))
   of sekFocus:
     ui.invalidateClipboardText()
@@ -64,6 +66,9 @@ proc dispatch(
       let textHit = ui.textControlHitAtPoint(regions, input.position.get)
       ui.normalizeTextControlFocus(state.interaction,
         if textHit.isSome: some(textHit.get.node) else: hitTarget)
+  of sekGamepad:
+    if not state.blurred:
+      discard ui.dispatchGamepad(state.interaction, state.navigation, event.gamepad)
   of sekKeyDown:
     if event.key == "Tab" and not event.ctrl and not event.alt and not event.meta:
       discard ui.moveTextControlFocus(state.interaction, if event.shift: -1 else: 1)
@@ -96,7 +101,8 @@ proc runFormWindow*(
     ui: UiRoot; title: string; width, height: int;
     resizable = true; clearColor = rgb(1, 1, 1);
     afterEvent: proc(event: Sdl3Event) = nil;
-    captureFirstFrame: proc(layout: LayoutResult; frame: Sdl3CapturedFrame): bool = nil
+    captureFirstFrame: proc(layout: LayoutResult; frame: Sdl3CapturedFrame): bool = nil;
+    gamepads = false
 ) =
   ## Owns SDL and the text engine until the window closes. Use on the main
   ## thread with no other SDL host active. The loop sleeps between event batches.
@@ -110,6 +116,8 @@ proc runFormWindow*(
   defer: cosmic.close()
   var renderer = initSdl3Renderer(title, width, height, resizable)
   defer: renderer.close()
+  if gamepads and not renderer.enableGamepads():
+    raise newException(IOError, "SDL3 gamepad initialization failed")
 
   let previousEngine = ui.textEngine
   let previousFonts = ui.fonts
