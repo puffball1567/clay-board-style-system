@@ -18,6 +18,8 @@ release. Before 1.0, minor releases may contain public API changes.
 - Box2D and Jolt now support [collision layers and area queries](docs/physics.md#collision-layers-and-area-queries).
   Filter rays and overlaps independently of physical contacts. Press B in
   the demo to bounce only the boxes near the floor.
+- [Media and game Cue triggers](docs/cue-occurrences.md) for timeline
+  markers, meter thresholds, physics contacts and sprite-frame entries.
 - Motion Scene sprites now support per-frame durations, finite and continuous
   playback, pause and resume, and optional frame-entry events. The opt-in
   player schedules wake-ups at frame boundaries.

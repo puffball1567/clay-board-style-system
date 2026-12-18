@@ -267,6 +267,7 @@ task testMotionAsan, "Run retained runtime tests under AddressSanitizer":
       ("cue_command", "tests/runtime/test_cue_command.nim"),
       ("cue_motion", "tests/runtime/test_cue_motion.nim"),
       ("cue_trigger", "tests/runtime/test_cue_trigger.nim"),
+      ("cue_occurrences", "tests/runtime/test_cue_occurrences.nim"),
       ("frontend_trace", "tests/runtime/test_frontend_trace.nim"),
       ("validation", "tests/runtime/test_validation.nim"),
       ("validation_controls", "tests/runtime/test_validation_controls.nim"),
@@ -349,6 +350,7 @@ task testLsan, "Run retained lifecycle tests under LeakSanitizer on Linux":
         ("cue_command", "tests/runtime/test_cue_command.nim"),
         ("cue_motion", "tests/runtime/test_cue_motion.nim"),
         ("cue_trigger", "tests/runtime/test_cue_trigger.nim"),
+        ("cue_occurrences", "tests/runtime/test_cue_occurrences.nim"),
         ("frontend_trace", "tests/runtime/test_frontend_trace.nim"),
         ("validation", "tests/runtime/test_validation.nim"),
         ("validation_controls", "tests/runtime/test_validation_controls.nim"),
@@ -571,7 +573,9 @@ task testCueValgrind, "Run Cue and test-driver lifecycle checks under Valgrind":
   exec "nim c --mm:arc -d:release -d:useMalloc --path:src --nimcache:/tmp/clay_board_style_system_cue_valgrind_nimcache --out:/tmp/clay_board_style_system_cue_valgrind tests/runtime/test_cue.nim"
   exec "valgrind --vgdb=no --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=definite,indirect --error-exitcode=99 /tmp/clay_board_style_system_cue_valgrind"
   exec "nim c --mm:arc -d:release -d:useMalloc --path:src --nimcache:/tmp/clay_board_style_system_cue_trigger_valgrind_nimcache --out:/tmp/clay_board_style_system_cue_trigger_valgrind tests/runtime/test_cue_trigger.nim"
+  exec "nim c --mm:arc -d:release -d:useMalloc --path:src --nimcache:/tmp/clay_board_style_system_cue_occurrences_valgrind_nimcache --out:/tmp/clay_board_style_system_cue_occurrences_valgrind tests/runtime/test_cue_occurrences.nim"
   exec "valgrind --vgdb=no --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=definite,indirect --error-exitcode=99 /tmp/clay_board_style_system_cue_trigger_valgrind"
+  exec "valgrind --vgdb=no --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=definite,indirect --error-exitcode=99 /tmp/clay_board_style_system_cue_occurrences_valgrind"
   exec "nim c --mm:arc -d:release -d:useMalloc --path:src --nimcache:/tmp/clay_board_style_system_cue_command_valgrind_nimcache --out:/tmp/clay_board_style_system_cue_command_valgrind tests/runtime/test_cue_command.nim"
   exec "valgrind --vgdb=no --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=definite,indirect --error-exitcode=99 /tmp/clay_board_style_system_cue_command_valgrind"
   exec "nim c --mm:arc -d:release -d:useMalloc --path:src --nimcache:/tmp/clay_board_style_system_cue_canvas_valgrind_nimcache --out:/tmp/clay_board_style_system_cue_canvas_valgrind tests/runtime/test_cue_canvas.nim"
