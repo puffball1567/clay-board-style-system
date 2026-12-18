@@ -32,7 +32,7 @@ import clay_board_style_system/layout/transform_geometry
 import clay_board_style_system/layout/scroll_state
 import clay_board_style_system/layout/scrollbar_geometry
 import clay_board_style_system/hit/hit_test
-import clay_board_style_system/input/events
+import clay_board_style_system/input/[events, gamepad]
 import clay_board_style_system/input/pointer
 import clay_board_style_system/paint/[custom_paint_registry,
     dirty_tiles, gpu_direct_compositor, gpu_host_compositor, layer_blur, layer_color_filter, paint, paint_command,
@@ -40,8 +40,8 @@ import clay_board_style_system/paint/[custom_paint_registry,
 import clay_board_style_system/runtime/[accessibility, button, checkbox,
     animation_clock, canvas, component, declarative_keyframes,
     declarative_transition, details, dialog,
-    fieldset, focus, form,
-    file_input, frame_scheduler, gpu_host, gpu_shader_builder, gpu_shader_records,
+    fieldset, file_input, focus, form, frame_scheduler, gamepad_navigation,
+    gpu_host, gpu_shader_builder, gpu_shader_records,
     gpu_shader_package, image,
     gpu_canvas, gpu_canvas_ui, gpu_direct_surface, gpu_direct_surface_ui,
     gpu_display_surface, gpu_display_surface_ui,
@@ -126,6 +126,8 @@ export file_input
 export focus
 export form
 export frame_scheduler
+export gamepad
+export gamepad_navigation
 export gpu_host
 export gpu_shader_builder
 export gpu_shader_records

@@ -135,5 +135,28 @@ suite "SDL3 form window":
     ui.runFormWindow("Pointer", 424, 398, captureFirstFrame = exercise)
     check ui.hasText("Badge updated for Aoi")
 
+  test "opt-in gamepad traverses and activates controls through the SDL queue":
+    let ui = initUiRoot()
+    let start = ui.button("Start")
+    var clicks = 0
+    start.onClick = proc(event: DispatchResult): EventOutcome =
+      inc clicks
+      stoppedEvent()
+    proc exercise(layout: LayoutResult; frame: Sdl3CapturedFrame): bool =
+      var desc = SDL_VirtualJoystickDesc(version: sizeof(SDL_VirtualJoystickDesc).uint32,
+        `type`: SDL_JOYSTICK_TYPE_GAMEPAD.ord.uint16, name: "CBSS form pad",
+        naxes: 6, nbuttons: 15)
+      let id = SDL3.attachVirtualJoystick(addr desc)
+      doAssert id != 0
+      for button in [gbDpadDown, gbSouth]:
+        var event: SDL_Event
+        event.gbutton = SDL_GamepadButtonEvent(`type`: SDL_EVENT_GAMEPAD_BUTTON_DOWN,
+          which: id, button: button.ord.uint8, down: true)
+        push(event)
+      finish()
+      false
+    ui.runFormWindow("Gamepad", 128, 64, captureFirstFrame = exercise, gamepads = true)
+    check clicks == 1
+
 # Release unittest's global console formatter before the Valgrind exit check.
 resetOutputFormatters()

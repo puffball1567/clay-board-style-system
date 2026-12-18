@@ -1531,7 +1531,8 @@ Implemented on the development branch:
 - [Tiled JSON maps](tiled-maps.md) support finite orthogonal tile layers and
   embedded atlas definitions. Canvas clips the map, culls offscreen cells,
   handles all eight flip combinations and schedules visible tile animations.
-  The garden demo uses keyboard controls for zoom, scrolling and visibility.
+  The garden demo supports keyboard and [gamepad](gamepads.md) input for
+  zoom, scrolling and visibility.
   The same viewport converts Canvas positions to cells for each layer.
 - [Cached tile layers](tiled-maps.md#cache-layers) reuse visible raster surfaces
   and publish changes for animated cells and atlas edits. The retained CPU
@@ -2339,10 +2340,11 @@ The following numbers are provisional planning targets.
 
 - **Version 0.9** focuses on games and multimedia alongside ordinary UI.
   Sprite playback, orthogonal Tiled maps, tile caching and the first
-  [physics adapters](physics.md) are on the development branch. The remaining
-  work includes expanded physics support, gamepad navigation and raw game
-  input, UI focus routing, camera/video surfaces, audio and media/game Cue
-  adapters.
+  [physics adapters](physics.md) are on the development branch.
+  [SDL3 gamepads](gamepads.md) support form navigation, modal focus,
+  raw Canvas input and optional feedback. Remaining work includes expanded
+  physics support, mixed tile-map panels, camera/video surfaces, audio and
+  media/game Cue adapters.
 - **Version 0.10** covers touch and expressive input, gesture arbitration,
   tablet workflows and integration with application controls.
 - **Version 1.0** targets API and ABI stability, cross-language coverage,

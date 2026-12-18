@@ -246,6 +246,8 @@ CBSS does not ship native runtime binaries inside its Nimble package.
 - [Tiled JSON maps](docs/tiled-maps.md) with animated tiles, layer visibility,
   scrolling, zoom, pointer coordinates and optional [cached layers](docs/tiled-maps.md#cache-layers).
   Try the garden with `nimble tiledGarden`.
+- [SDL3 gamepads](docs/gamepads.md) with focus and modal navigation,
+  raw Canvas input and optional controller feedback.
 - [Optional physics](docs/physics.md) with Box2D for 2D and Jolt for 3D.
   Bring another engine through the same fixed-step interface. Install
   `box2d@0.1.1` to try `nimble physicsBoxes`.

@@ -5,6 +5,8 @@
 After [setting up the bundled runtime](../README.md), run `nimble tiledGarden`.
 Press **Z** to zoom in, then use the **arrow keys** to pan. **Space** toggles
 the garden layer above the animated water. **Esc** closes the window.
+With a [gamepad](gamepads.md), use the west face button to zoom, the d-pad
+or left stick to pan, south to toggle the layer and east to exit.
 The [demo](../examples/tiled_map_demo.nim) builds its atlas in memory and
 embeds [garden.tmj](../examples/assets/garden.tmj) at compile time.
 

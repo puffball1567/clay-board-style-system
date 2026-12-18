@@ -1,7 +1,7 @@
 import std/[algorithm, hashes, math, options, sets, tables]
 
 import ../core/[geometry, node]
-import ../input/events
+import ../input/[events, gamepad]
 
 const renderSurfaceApiVersion* = 1'u32
 
@@ -75,6 +75,7 @@ type
     onUpdate*: RenderSurfaceUpdateCallback
     onResize*: RenderSurfaceResizeCallback
     onInput*: RenderSurfaceInputCallback
+    onGamepad*: proc(event: GamepadEvent): bool {.closure.}
     onFrame*: RenderSurfaceFrameCallback
     onVisibility*: RenderSurfaceVisibilityCallback
     onDeviceLost*: RenderSurfaceDeviceCallback
@@ -423,6 +424,16 @@ proc runSurfaceFrames*(
       registry.entries[id] = entry
       registry.syncRunnableFrame(id)
     inc result
+
+proc dispatchSurfaceGamepad*(
+    registry: var RenderSurfaceRegistry; id: RenderSurfaceId; event: GamepadEvent
+): bool =
+  if id notin registry.entries: return false
+  let entry = registry.entries[id]
+  if entry.state != rssMounted or not entry.effectiveVisible or
+      entry.descriptor.callbacks.onGamepad.isNil:
+    return false
+  entry.descriptor.callbacks.onGamepad(event)
 
 proc dispatchSurfaceInput*(
     registry: var RenderSurfaceRegistry;
