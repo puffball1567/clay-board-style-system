@@ -12,6 +12,9 @@ type
   BoxBody* = object
     owner: BoxWorld
     id: b2BodyId
+  BoxDistanceJoint* = object
+    owner: BoxWorld
+    id: b2JointId
 
 proc release(world: var BoxWorldState) =
   if world.id.index1 != 0 and b2World_IsValid(world.id):
@@ -183,6 +186,53 @@ proc applyTorque*(body: BoxBody; torque: float32) =
 
 proc applyAngularImpulse*(body: BoxBody; impulse: float32) =
   b2Body_ApplyAngularImpulse(body.dynamicId, impulse.checked, true)
+
+proc isAlive*(joint: BoxDistanceJoint): bool =
+  joint.owner.isOpen and b2Joint_IsValid(joint.id)
+
+proc close*(joint: BoxDistanceJoint) =
+  if joint.isAlive: b2DestroyJoint(joint.id)
+
+proc nativeId*(joint: BoxDistanceJoint): b2JointId =
+  if not joint.isAlive: raise newException(ValueError, "closed Box2D joint")
+  joint.id
+
+proc addDistanceJoint*(a, b: BoxBody; anchorA, anchorB: Vec2; length: float32;
+    spring = PhysicsSpring()): BoxDistanceJoint =
+  ## Capture world-space anchors in the bodies' local frames.
+  checkPhysicsDistanceJoint(anchorA, anchorB, length, spring)
+  if length < 0.005'f32 * b2GetLengthUnitsPerMeter():
+    raise newException(ValueError, "joint length below Box2D's linear slop")
+  var settings = b2DefaultDistanceJointDef()
+  settings.bodyIdA = a.nativeId
+  settings.bodyIdB = b.nativeId
+  if a.owner != b.owner or a.id == b.id:
+    raise newException(ValueError, "joint requires distinct bodies in the same world")
+  if b2Body_GetType(a.id) != b2_dynamicBody and b2Body_GetType(b.id) != b2_dynamicBody:
+    raise newException(ValueError, "joint requires at least one dynamic body")
+  settings.localAnchorA = b2Body_GetLocalPoint(a.id, anchorA.native)
+  settings.localAnchorB = b2Body_GetLocalPoint(b.id, anchorB.native)
+  settings.length = length
+  settings.enableSpring = spring.frequencyHz > 0
+  settings.hertz = spring.frequencyHz
+  settings.dampingRatio = spring.dampingRatio
+  settings.collideConnected = true
+  result = BoxDistanceJoint(owner: a.owner, id: b2CreateDistanceJoint(a.owner.id, addr settings))
+  b2Joint_WakeBodies(result.nativeId)
+
+proc addDistanceJoint*(a, b: BoxBody; length: float32;
+    spring = PhysicsSpring()): BoxDistanceJoint =
+  let p = b2Body_GetWorldCenterOfMass(a.nativeId)
+  let q = b2Body_GetWorldCenterOfMass(b.nativeId)
+  addDistanceJoint(a, b, vec2(p.x, p.y), vec2(q.x, q.y), length, spring)
+
+proc setPhysicsSpring*(joint: BoxDistanceJoint; spring: PhysicsSpring) =
+  spring.validate()
+  let id = joint.nativeId
+  b2DistanceJoint_SetSpringHertz(id, spring.frequencyHz)
+  b2DistanceJoint_SetSpringDampingRatio(id, spring.dampingRatio)
+  b2DistanceJoint_EnableSpring(id, spring.frequencyHz > 0)
+  b2Joint_WakeBodies(id)
 
 proc queryFilter(world: BoxWorld; layers: openArray[int]): b2QueryFilter =
   result.categoryBits = high(uint64)

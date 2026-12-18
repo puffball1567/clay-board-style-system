@@ -35,6 +35,10 @@ type
     friction*, restitution*: Option[float32]
     layer*: Option[int]  ## Omit for static layer 0 or dynamic layer 1.
 
+  PhysicsSpring* = object
+    ## The zero value gives a rigid joint. A damping ratio of 1 is critical.
+    frequencyHz*, dampingRatio*: float32
+
   PhysicsRayHit*[Point] = object
     bodyKey*: uint64
     position*: Point
@@ -64,6 +68,27 @@ proc validate*(options: PhysicsBodyOptions; dynamic: bool) =
     raise newException(ValueError, "choose either mass or density")
   if not dynamic and (options.mass > 0 or options.density > 0):
     raise newException(ValueError, "mass and density require a dynamic body")
+
+proc validate*(spring: PhysicsSpring) =
+  for v in [spring.frequencyHz, spring.dampingRatio]:
+    if v.classify in {fcNan, fcInf, fcNegInf} or v < 0:
+      raise newException(ValueError, "spring settings must be finite and non-negative")
+  if spring.frequencyHz == 0 and spring.dampingRatio != 0:
+    raise newException(ValueError, "damping requires a positive spring frequency")
+
+proc checkPhysicsDistanceJoint*[P: Vec2 | PhysicsPoint3D](anchorA, anchorB: P;
+    length: float32; spring: PhysicsSpring) =
+  spring.validate()
+  if length.classify in {fcNan, fcInf, fcNegInf} or length <= 0:
+    raise newException(ValueError, "joint length must be finite and positive")
+  let dx = anchorB.x - anchorA.x
+  let dy = anchorB.y - anchorA.y
+  var squared = dx * dx + dy * dy
+  when P is PhysicsPoint3D:
+    let dz = anchorB.z - anchorA.z
+    squared += dz * dz
+  if squared.classify in {fcNan, fcInf, fcNegInf} or squared == 0:
+    raise newException(ValueError, "joint anchors need a finite, non-zero separation")
 
 proc initPhysicsClock*(hz = 60; maxSteps = 8): PhysicsClock =
   ## Bound catch-up work after stalls, retaining the fractional step.

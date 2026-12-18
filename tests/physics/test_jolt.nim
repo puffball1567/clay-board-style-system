@@ -1,7 +1,7 @@
 import std/[math, options]
 import clay_board_style_system/physics3d
 import jolt
-import ./query_contract
+import ./query_contract, ./joint_contract
 
 proc run() =
   var config = defaultWorldConfig()
@@ -117,3 +117,28 @@ proc nativeLayers() =
   doAssert world.overlapPhysics(center, 2, layers = [2]).bodyKeys == @[body.bodyKey]
 
 nativeLayers()
+
+proc joints() =
+  proc point(x, y: float32): PhysicsPoint3D = (x, y, 0'f32)
+  var config = defaultWorldConfig()
+  config.numThreads = 1
+  let world = newPhysics3D(point(0, 0), config)
+  defer: world.close()
+  exerciseJoints(world, point, (0.25'f32, 0.25'f32, 0.25'f32))
+  let a = world.addSphere(point(5, 5), 0.25)
+  let b = world.addSphere((5'f32, 5'f32, 2'f32), 0.25)
+  let other = newPhysics3D(config = config)
+  defer: other.close()
+  let foreign = other.addSphere(point(9, 5), 0.25)
+  doAssertRaises(JoltError): discard addDistanceJoint(a, foreign, 1)
+  let joint = addDistanceJoint(a, b, 2)
+  doAssert joint.distanceLimits == (2'f32, 2'f32)
+  joint.setPhysicsSpring(PhysicsSpring(frequencyHz: 3, dampingRatio: 0.5))
+  doAssert joint.limitSpring == springSettings(3, 0.5)
+  doAssertRaises(JoltError): a.close()
+  world.close()
+  doAssert not joint.isAlive
+  doAssertRaises(JoltError): joint.setPhysicsSpring(PhysicsSpring())
+  joint.close()
+
+joints()

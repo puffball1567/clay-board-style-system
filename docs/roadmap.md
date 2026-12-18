@@ -1500,9 +1500,11 @@ Implemented on the development branch
   acceleration, impulses, torque and closest-hit segment queries.
 - [Collision layers and area queries](physics.md#collision-layers-and-area-queries)
   with independent filtering for ray, box, circle and sphere queries.
+- [Distance joints and springs](physics.md#distance-joints-and-springs)
+  with centre or world-space attachments and live frequency and damping
+  changes in both engines.
 
-Remaining work for 0.9 includes joints and springs, interpolated poses
-and debug drawing.
+Remaining physics work for 0.9 includes interpolated poses and debug drawing.
 
 The native test target is Linux x86-64 with both ARC and ORC. Gameplay,
 engine-specific simulation features and 3D rendering
