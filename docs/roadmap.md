@@ -1584,20 +1584,16 @@ checks remain open. Applications own recording, upload and retention.
 
 ### Audio
 
-Planned work:
+[Optional audio](audio.md) uses a pinned miniaudio 0.11.26 backend.
+The mixer supports offline rendering, device playback, effects and music
+groups, PCM and file sources, streaming, volume, pan, spatial positions,
+pause, looping and scheduling on an absolute sample-frame clock. Explicit
+capture delivers mono samples through a bounded ring and counts overruns.
+All device management stays on the application thread.
 
-- A project-owned audio abstraction for sound effects, music, streaming,
-  capture, volume groups, pan, playback state, and optional spatial audio.
-- `miniaudio` is the preferred initial backend candidate because it offers
-  low-level device access and a higher-level mixing/resource layer in C, with
-  a permissive public-domain or MIT-0 license. The adapter must pin a version
-  and expose a stable CBSS-owned contract rather than leaking miniaudio's ABI.
-- Audio callbacks must remain real-time safe: no UI-tree mutation, blocking
-  I/O, allocation, or device start/stop work on the audio callback thread.
-- Explicit scheduling and shared clock interfaces for synchronizing sprite
-  animation, video, Canvas effects, and audio when an application needs it.
-- Device-loss, permission, interruption, and fallback behavior covered by
-  headless tests and native integration tests where devices are available.
+Tests cover offline sample values, streaming, a silent playback device,
+interruption and resume, and capture overflow. Physical device loss and
+platform permission prompts still need native verification.
 
 Audio is not a CSS property system. Styles can control the visual presentation
 of an audio player, waveform, meter, or media control; typed APIs control what

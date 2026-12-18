@@ -35,6 +35,9 @@ release. Before 1.0, minor releases may contain public API changes.
 - Canvas can display finite orthogonal Tiled JSON maps using application-owned
   atlases. The new garden demo shows animated water, layer toggling, zoom and
   scrolling. Only visible animated tiles request frame deadlines.
+- [Optional audio mixer and capture](docs/audio.md) with scheduled sound
+  effects, streamed music, spatial positions, offline mixing and a bounded
+  microphone buffer.
 - An optional Tiled layer cache keeps one raster per visible, nonempty layer.
   Frame changes and published atlas edits update the affected cells. The
   garden demo uses the cache with SDL3 retained rendering.
