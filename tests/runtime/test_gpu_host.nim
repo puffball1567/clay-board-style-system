@@ -953,7 +953,16 @@ proc samplerDescriptor(
     label: label
   )
 
-suite "GPU host lifecycle":
+# Keep each suite in a separate function. A single module initializer makes
+# optimized sanitizer builds expensive and turns callback captures into globals.
+template gpuSuite(name: string; body: untyped) =
+  block:
+    proc runSuite() {.noinline.} =
+      suite name:
+        body
+    runSuite()
+
+gpuSuite "GPU host lifecycle":
   test "owned host opens once and closes the owned backend idempotently":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
@@ -1510,7 +1519,7 @@ suite "GPU host lifecycle":
       host.resizeGpuHost(640, 480)
     host.close()
 
-suite "GPU resource namespaces":
+gpuSuite "GPU resource namespaces":
   test "independent hosts keep resource and readback handles isolated":
     let contexts = [newContext(), newContext()]
     let hosts = [openGpuHost(contexts[0].backend, ghoOwned),
@@ -1584,7 +1593,7 @@ suite "GPU resource namespaces":
     check host.gpuNamespaceUsage(namespace).resourceCount == 1
     host.close()
 
-suite "GPU texture resources":
+gpuSuite "GPU texture resources":
   test "texture creation maps backend ownership and exact byte accounting":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -1978,7 +1987,7 @@ suite "GPU texture resources":
       host.endGpuFrame(frame)
       host.close()
 
-suite "GPU raster texture synchronization":
+gpuSuite "GPU raster texture synchronization":
   test "creation uploads the current raster revision as a dynamic texture":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -2271,7 +2280,7 @@ suite "GPU raster texture synchronization":
     check context.resourceDestroys == 0
     host.close()
 
-suite "GPU buffer resources":
+gpuSuite "GPU buffer resources":
   test "static vertex buffers map layout data accounting and destruction":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -2606,7 +2615,7 @@ suite "GPU buffer resources":
     host.updateGpuBuffer(buffer, 0, @[0'u8, 0'u8])
     host.close()
 
-suite "GPU render target mapping":
+gpuSuite "GPU render target mapping":
   test "offscreen color targets are accounted and destroyed":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -2715,7 +2724,7 @@ suite "GPU render target mapping":
       host.close()
       check context.resourceDestroys == 1
 
-suite "GPU shader mapping":
+gpuSuite "GPU shader mapping":
   test "compiled shader bytecode is accounted and destroyed":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -2956,7 +2965,7 @@ suite "GPU shader mapping":
       host.close()
       check context.resourceDestroys == 1
 
-suite "GPU pipeline mapping":
+gpuSuite "GPU pipeline mapping":
   test "graphics and compute pipelines retain typed shader dependencies":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -3200,7 +3209,7 @@ suite "GPU pipeline mapping":
       host.close()
       check context.destroyedResources == @[3'u64, 2'u64, 1'u64]
 
-suite "GPU binding resources":
+gpuSuite "GPU binding resources":
   test "uniforms and samplers map typed descriptors and accounting":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -3352,7 +3361,7 @@ suite "GPU binding resources":
       check host.gpuNamespaceUsage(namespace).resourceCount == 0
       host.close()
 
-suite "GPU command bindings":
+gpuSuite "GPU command bindings":
   test "draw and compute bindings resolve before backend submission":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned, presentationConfig())
@@ -4141,7 +4150,7 @@ suite "GPU command bindings":
     host.endGpuFrame(token)
     host.close()
 
-suite "GPU bounded submission":
+gpuSuite "GPU bounded submission":
   test "clear-only pass touches one bounded view without drawing":
     let context = newContext()
     var config = presentationConfig()
@@ -4607,7 +4616,7 @@ suite "GPU bounded submission":
     check host.config.viewIdCount == maxGpuViewCount
     host.close()
 
-suite "GPU texture transfer and readback":
+gpuSuite "GPU texture transfer and readback":
 
   test "readback byte accounting follows every texture format":
     for format in GpuTextureFormat:
@@ -5343,7 +5352,7 @@ suite "GPU texture transfer and readback":
     check context.ownedCloses == 1
     check context.pendingReadbackWrites.len == 0
 
-suite "GPU storage buffer transfer and readback":
+gpuSuite "GPU storage buffer transfer and readback":
 
   test "partial copies and asynchronous readback preserve byte ranges":
     let context = newContext()
@@ -5640,7 +5649,7 @@ suite "GPU storage buffer transfer and readback":
       host.endGpuFrame(frame)
       host.close()
 
-suite "GPU canvas composition bridge":
+gpuSuite "GPU canvas composition bridge":
 
   test "canvas filters its sampled target before alpha-correct UI readback":
     let context = newContext()
@@ -6456,7 +6465,7 @@ suite "GPU canvas composition bridge":
     check canvas.isClosed
     host.close()
 
-suite "GPU resource namespace budgets":
+gpuSuite "GPU resource namespace budgets":
 
   test "host persistent budget is shared by mapped resources across namespaces":
     let context = newContext()
@@ -6602,7 +6611,7 @@ suite "GPU resource namespace budgets":
       )
     host.close()
 
-suite "GPU direct surface lifecycle":
+gpuSuite "GPU direct surface lifecycle":
 
   test "capability negotiation rejects unsupported formats and buffer counts":
     let context = newContext()
@@ -7073,7 +7082,7 @@ suite "GPU direct surface lifecycle":
     check not host.isGpuResourceLive(destination)
     host.close()
 
-suite "GPU display surface negotiation and UI":
+gpuSuite "GPU display surface negotiation and UI":
 
   test "filtered GPU images use negotiated display paths without premature work":
     for (fallback, renderTargets) in [(gdsfRequireDirect, true),
@@ -7265,7 +7274,7 @@ suite "GPU display surface negotiation and UI":
       compositeContext,
       proc(
           request: GpuDirectCompositeRequest
-      ): GpuDirectCompositeStatus {.closure.} =
+      ): GpuDirectCompositeStatus =
         inc callbackCount
         check request.frame.resource == target
         check request.frame.backendResource.backendResourceIdValue() != 0
@@ -7835,7 +7844,7 @@ suite "GPU display surface negotiation and UI":
     check not host.gpuDisplaySurfaceCapabilities(config).readbackFallback
     host.close()
 
-suite "GPU display surface quality matrix":
+gpuSuite "GPU display surface quality matrix":
 
   test "direct compositor capabilities reject unsupported and malformed contexts":
     let windowOnly = gpuDirectCompositeCapabilities(
@@ -8564,7 +8573,7 @@ suite "GPU display surface quality matrix":
       discard ui.gpuDisplaySurface(display)
     host.close()
 
-suite "GPU color matrix postprocess":
+gpuSuite "GPU color matrix postprocess":
   test "matrix records and alpha mode submit through one bounded graphics pass":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -8626,7 +8635,7 @@ suite "GPU color matrix postprocess":
     doAssert host.closeGpuNamespace(namespace)
     host.close()
 
-suite "GPU channel matrix postprocess":
+gpuSuite "GPU channel matrix postprocess":
   test "RGBA rows and offsets transform sampled channels in direct and chained passes":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -8706,7 +8715,7 @@ suite "GPU channel matrix postprocess":
     doAssert host.closeGpuNamespace(namespace)
     host.close()
 
-suite "GPU alpha mask postprocess":
+gpuSuite "GPU alpha mask postprocess":
   test "mask alpha multiplies coverage with ordered source and mask bindings":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -8815,7 +8824,7 @@ suite "GPU alpha mask postprocess":
     doAssert host.closeGpuNamespace(namespace)
     host.close()
 
-suite "GPU source-over composition":
+gpuSuite "GPU source-over composition":
   test "two inputs use separate alpha modes and reject target feedback":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -8982,7 +8991,7 @@ suite "GPU source-over composition":
     doAssert host.closeGpuNamespace(namespace)
     host.close()
 
-suite "GPU displacement postprocess":
+gpuSuite "GPU displacement postprocess":
   test "map channels displace sampled pixels with bounded work and chain ownership":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -9074,7 +9083,7 @@ suite "GPU displacement postprocess":
     doAssert host.closeGpuNamespace(namespace)
     host.close()
 
-suite "GPU convolution postprocess":
+gpuSuite "GPU convolution postprocess":
   test "bounded kernels submit one premultiplied pass and chain in order":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -9149,7 +9158,7 @@ suite "GPU convolution postprocess":
     doAssert host.closeGpuNamespace(namespace)
     host.close()
 
-suite "GPU morphology postprocess":
+gpuSuite "GPU morphology postprocess":
   test "dilation and erosion use bounded premultiplied two-pass draws":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -9219,7 +9228,7 @@ suite "GPU morphology postprocess":
     doAssert host.closeGpuNamespace(namespace)
     host.close()
 
-suite "GPU Gaussian blur postprocess":
+gpuSuite "GPU Gaussian blur postprocess":
   test "two ordered passes convert straight alpha and reject feedback":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -9317,7 +9326,7 @@ suite "GPU Gaussian blur postprocess":
     doAssert host.closeGpuNamespace(namespace)
     host.close()
 
-suite "GPU drop shadow postprocess":
+gpuSuite "GPU drop shadow postprocess":
   test "shadow submits blur and composition with bounded inputs":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -9384,7 +9393,7 @@ suite "GPU drop shadow postprocess":
     doAssert host.closeGpuNamespace(namespace)
     host.close()
 
-suite "GPU filter chain":
+gpuSuite "GPU filter chain":
   test "ordered matrix blur and shadow stages reuse bounded scratch targets":
     let context = newContext()
     let host = openGpuHost(context.backend, ghoOwned)
@@ -9580,7 +9589,7 @@ proc mirrorGpuDirectFrame(host: GpuHost; namespace: GpuNamespaceId;
     host.endGpuFrame(token)
   doAssert result.collectGpuDirectSurfaceFrame()
 
-suite "GPU-owned filter display":
+gpuSuite "GPU-owned filter display":
   test "retained filters negotiate presentation for their render targets":
     for (renderTargets, readback) in [(false, true), (false, false), (true, true)]:
       let context = newContext()
@@ -9728,7 +9737,7 @@ suite "GPU-owned filter display":
     doAssert host.closeGpuNamespace(namespace)
     host.close()
 
-suite "GPU raster filter display":
+gpuSuite "GPU raster filter display":
   test "a rejected raster filter frame preserves display pixels and retries uploads":
     for fallback in [gdsfRequireDirect, gdsfRequireReadback, gdsfRequireHybrid]:
       checkpoint $fallback
@@ -10113,7 +10122,7 @@ suite "GPU raster filter display":
     doAssert host.closeGpuNamespace(namespace)
     host.close()
 
-suite "GPU raster filter Style material":
+gpuSuite "GPU raster filter Style material":
   test "direct filtered raster draws in a Style underlay without another node":
     let context = newContext()
     context.enableDirectPresentation(maxBuffers = 2)
@@ -10380,7 +10389,7 @@ suite "GPU raster filter Style material":
     doAssert host.closeGpuNamespace(namespace)
     host.close()
 
-suite "GPU raster filter construction":
+gpuSuite "GPU raster filter construction":
   test "resource failure releases its partial upload and targets":
     let context = newContext()
     context.enableDirectPresentation(maxBuffers = 2)
@@ -10411,7 +10420,7 @@ suite "GPU raster filter construction":
     doAssert host.closeGpuNamespace(namespace)
     host.close()
 
-suite "GPU host direct compositor":
+gpuSuite "GPU host direct compositor":
   test "standard alpha blend states preserve straight and premultiplied inputs":
     let straight = alphaGpuBlendState()
     check straight.enabled
@@ -11212,7 +11221,7 @@ suite "GPU host direct compositor":
       host.close()
 
 
-suite "GPU instanced draws":
+gpuSuite "GPU instanced draws":
   test "filtered Motion Scene display retries revisions and refreshes a static scene":
     let context = newContext()
     context.enableDirectPresentation(maxBuffers = 2)

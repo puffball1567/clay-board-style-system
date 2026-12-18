@@ -1,6 +1,7 @@
 import std/[algorithm, os, osproc, sequtils, strutils, tempfiles]
 
 const excludedTests = [
+  "tests/audio/test_audio.nim",
   "tests/backends/test_bgfx_adapter_compile.nim",
   "tests/backends/test_bgfx_direct_pixels.nim",
   "tests/backends/test_bgfx_host_noop.nim",
@@ -9,6 +10,11 @@ const excludedTests = [
   "tests/integration/atspi_linux_fixture.nim",
   "tests/integration/test_sdl3_large_paste.nim",
   "tests/integration/test_sdl3_wayland_smoke.nim",
+  # The native runners import these helpers with their matching engine flags.
+  "tests/physics/debug2d.nim",
+  "tests/physics/debug3d.nim",
+  "tests/physics/test_box2d.nim",
+  "tests/physics/test_jolt.nim",
   "tests/perf/color_conversion_benchmark.nim",
   "tests/perf/dirty_subtree_benchmark.nim",
   "tests/perf/frontend_runtime_benchmark.nim",
@@ -19,8 +25,10 @@ const excludedTests = [
 
 const portableExcludedTests = [
   "tests/backends/test_atspi_linux_dbus.nim",
+  "tests/backends/test_sdl3_gamepad.nim",
   "tests/backends/test_sdl3_image_loader.nim",
   "tests/backends/test_sdl3_image_rendering.nim",
+  "tests/backends/test_sdl3_camera.nim",
   "tests/backends/test_sdl3_pen_input.nim",
   "tests/backends/test_sdl3_stream_wake.nim",
   "tests/backends/test_sdl3_text_event_guard.nim",
@@ -32,6 +40,10 @@ const portableExcludedTests = [
   "tests/integration/test_sdl3_transform_render.nim",
   "tests/testing/test_sdl3_wayland_driver.nim"
 ]
+
+proc isTestTarget*(relative: string; portable: bool): bool =
+  relative.endsWith(".nim") and relative notin excludedTests and
+    (not portable or relative notin portableExcludedTests)
 
 proc normalizedRelative(path, root: string): string =
   path.relativePath(root).replace('\\', '/')
@@ -95,11 +107,8 @@ proc main() =
       discard
 
   for path in walkDirRec(testsRoot):
-    if path.endsWith(".nim"):
-      let relative = path.normalizedRelative(repoRoot)
-      if relative notin excludedTests and
-          (not portable or relative notin portableExcludedTests):
-        tests.add(relative)
+    let relative = path.normalizedRelative(repoRoot)
+    if isTestTarget(relative, portable): tests.add(relative)
   tests.sort()
   tests = tests.selectTestShard(shardIndex, shardCount)
 

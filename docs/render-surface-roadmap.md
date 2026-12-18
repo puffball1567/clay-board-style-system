@@ -155,7 +155,7 @@ pixel ownership from a raw pointer.
 This surface is the minimum efficient display boundary for a desktop drawing
 application. Existing mouse and pen events can drive strokes in Version 0.7;
 the multi-touch gestures, gesture arbitration, and palm rejection planned for
-Version 0.9 improve touch-tablet workflows but are not prerequisites for
+Version 0.10 improve touch-tablet workflows but are not prerequisites for
 mouse- or pen-driven drawing.
 
 Sprites and tile maps are first-class Canvas drawing targets. They are not a
@@ -911,7 +911,7 @@ Required integration behavior:
 
 - Explicit input ownership and propagation between the Canvas and surrounding
   CBSS controls.
-- SDL3 gamepad integration with hotplug handling, stable-in-session device
+- [SDL3 gamepad integration](gamepads.md) supports hotplug, stable-in-session device
   identity, player assignment, normalized buttons, axes, triggers, and d-pad
   input. CBSS uses SDL3's mapped gamepad API rather than exposing arbitrary
   joystick button numbers as the default contract.
@@ -941,7 +941,11 @@ Required integration behavior:
 - Gallery examples for a HUD, pause menu, inventory panel, and a simple
   Canvas-driven 2D scene.
 
-CBSS does not own gameplay loops, physics, map meaning, AI, sprite artwork, or
+[Optional physics adapters](physics.md) connect application-owned Box2D,
+Jolt or custom worlds to scheduler deadlines and pose snapshots. They are
+available in version 0.9.0 and remain independent of the renderer.
+
+CBSS does not own gameplay loops, physics solvers, map meaning, AI, sprite artwork, or
 application rules. It provides image-sequence and map-layer presentation plus
 the UI and surface integration that lets those systems live naturally in the
 same native application.
@@ -1042,7 +1046,7 @@ In a later release, an explicitly imported CBSS 3D module may provide reusable
 camera, scene-transform, geometry, material, lighting, and picking primitives
 for code-authored scenes and modeling viewports. Applications remain free to
 use an external 3D renderer instead. Neither route makes 3D systems mandatory
-CBSS core dependencies; see [Optional 3D Authoring Foundation](roadmap.md#version-08-optional-3d-authoring-foundation).
+CBSS core dependencies; see [Optional 3D Authoring Foundation](roadmap.md#optional-3d-authoring-foundation).
 
 Release work for this track must include deterministic simulation/snapshot
 fixtures, CPU reference output, GPU/CPU visual conformance for the supported

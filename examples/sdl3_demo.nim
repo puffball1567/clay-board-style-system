@@ -3884,6 +3884,9 @@ proc main() =
           )
           discard ui.handleEvents(inputState, dispatches)
         paintOnlyDirty = true
+      of sekGamepad:
+        # This host leaves gamepad input disabled.
+        discard
       of sekStreamWake:
         # The full demo does not own a stream binding. Applications route this
         # event through the matching Sdl3StreamWake handle.

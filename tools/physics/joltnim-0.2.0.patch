@@ -1,0 +1,26 @@
+--- a/jolt.nim
++++ b/jolt.nim
+@@ -1404,0 +1405,3 @@
++proc `=destroy`(filter: var CollisionGroupFilterObj)
++proc `=destroy`(world: var WorldObj)
++
+@@ -1406,0 +1410,3 @@
++  `=destroy`(body.shapeDesc)
++  `=destroy`(body.group)
++  `=destroy`(body.owner)
+@@ -1412,0 +1419,4 @@
++  `=destroy`(constraint.dependencies)
++  constraint.body1 = nil
++  constraint.body2 = nil
++  constraint.owner = nil
+@@ -1445,0 +1456,10 @@
++  `=destroy`(world.bodyIds)
++  `=destroy`(world.constraints)
++  `=destroy`(world.characters)
++  `=destroy`(world.characterBodyIds)
++  `=destroy`(world.rigidCharacters)
++  `=destroy`(world.rigidCharacterBodyIds)
++  `=destroy`(world.vehicles)
++  `=destroy`(world.ragdolls)
++  `=destroy`(world.sceneInstances)
++  `=destroy`(world.ragdollBodyIds)

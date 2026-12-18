@@ -9,7 +9,7 @@ import ../../input/events
 import ../../layout/layout
 import ../../layout/scroll_state
 import ../../paint/[paint, paint_command]
-import ../../runtime/ui_root
+import ../../runtime/[gamepad_navigation, ui_root]
 import ../../text/[font_registry, text_engine]
 import ../../vendor/sdl3
 import ../test_driver
@@ -62,6 +62,8 @@ type
 
   Sdl3WaylandDriver* = ref object
     headless*: CbssTestDriver
+    navigation: GamepadNavigation
+    blurred: bool
     app*: Sdl3Renderer
     frame*: CbssSdl3Frame
     title*: string
@@ -469,6 +471,8 @@ proc dispatchSdlEvent*(
     driver.headless.setViewport(size(event.width.float32, event.height.float32))
     result = true
   of sekFocus, sekBlur:
+    driver.blurred = event.kind == sekBlur
+    if driver.blurred: driver.navigation.reset()
     result = true
   of sekPointerMove:
     let point = vec2(event.x, event.y)
@@ -551,6 +555,9 @@ proc dispatchSdlEvent*(
      sekPenButtonDown, sekPenButtonUp:
     let input = event.pointerInputEvent()
     result = input.isSome and driver.headless.sendPointer(input.get)
+  of sekGamepad:
+    result = not driver.blurred and driver.headless.ui.dispatchGamepad(
+      driver.headless.input, driver.navigation, event.gamepad)
   of sekStreamWake:
     # Stream ownership is application-specific. The integration driver keeps
     # the wake observable without guessing which typed binding should pump.

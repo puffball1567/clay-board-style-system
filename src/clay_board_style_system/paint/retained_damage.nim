@@ -127,7 +127,19 @@ proc plan*(
   var fullRepaint = forceFullRepaint or not tracker.initialized
 
   if not fullRepaint:
-    let commonLength = min(tracker.previousCommands.len, commands.len)
+    var oldEnd = tracker.previousCommands.len
+    var newEnd = commands.len
+    # A wrapped map can change the number of draws before an unrelated panel.
+    # Match the unchanged tail from the end so shifted indices alone cause no
+    # damage. A changed scope in the remaining range still forces full repaint.
+    if oldEnd != newEnd:
+      while oldEnd > 0 and newEnd > 0 and
+          tracker.previousResourceRevisions[oldEnd - 1] == currentResourceRevisions[newEnd - 1] and
+          tracker.previousBounds[oldEnd - 1] == currentBounds[newEnd - 1] and
+          samePaintCommand(tracker.previousCommands[oldEnd - 1], commands[newEnd - 1]):
+        dec oldEnd
+        dec newEnd
+    let commonLength = min(oldEnd, newEnd)
     for index in 0 ..< commonLength:
       let commandChanged = not samePaintCommand(
         tracker.previousCommands[index], commands[index]
@@ -150,15 +162,15 @@ proc plan*(
         fullRepaint = true
         break
 
-    if not fullRepaint and tracker.previousCommands.len > commonLength:
-      for index in commonLength ..< tracker.previousCommands.len:
+    if not fullRepaint and oldEnd > commonLength:
+      for index in commonLength ..< oldEnd:
         if not tracker.grid.markCommandDamage(
             tracker.previousCommands[index], tracker.previousBounds[index]
         ):
           fullRepaint = true
           break
-    if not fullRepaint and commands.len > commonLength:
-      for index in commonLength ..< commands.len:
+    if not fullRepaint and newEnd > commonLength:
+      for index in commonLength ..< newEnd:
         if not tracker.grid.markCommandDamage(commands[index], currentBounds[index]):
           fullRepaint = true
           break

@@ -13,6 +13,7 @@ import clay_board_style_system/paint/path_geometry
 import clay_board_style_system/runtime/motion_scene
 import clay_board_style_system/runtime/[motion_scene_timeline, frame_scheduler, animation_clock]
 import clay_board_style_system/runtime/canvas
+import clay_board_style_system/runtime/[tiled_map, tiled_map_canvas, tiled_map_cache]
 import clay_board_style_system/text/[cosmic_text_engine, font_registry]
 import clay_board_style_system/vendor/sdl3
 
@@ -1223,6 +1224,91 @@ suite "SDL3 transform rendering":
       check renderer.retainedLayerStats().lastDirtyTiles == 1
       check renderer.cacheUsage().rasterFullUploads == 2
       check renderer.cacheUsage().rasterPartialUploads == 1
+
+  test "animated Tiled layers reuse SDL textures and upload just the changed layer":
+    let previousDriver = getEnv("SDL_VIDEODRIVER")
+    putEnv("SDL_VIDEODRIVER", "dummy")
+    defer:
+      if previousDriver.len > 0: putEnv("SDL_VIDEODRIVER", previousDriver)
+      else: delEnv("SDL_VIDEODRIVER")
+    let atlas = newRasterSurface(2, 1)
+    atlas.replacePixels([255'u8, 0, 0, 255, 0, 255, 0, 255])
+    discard atlas.publish()
+    let m = parseTiledMap("""{
+      "orientation":"orthogonal","width":3,"height":1,"tilewidth":1,"tileheight":1,
+      "tilesets":[{"firstgid":1,"image":"tiles","tilewidth":1,"tileheight":1,
+        "columns":2,"tilecount":2,"tiles":[{"id":0,"animation":[
+          {"tileid":0,"duration":50},{"tileid":1,"duration":50}]}]}],
+      "layers":[{"type":"tilelayer","width":3,"height":1,"data":[2,1,2]},
+                {"type":"tilelayer","width":3,"height":1,"data":[2,0,0]}]
+    }""", [("tiles", atlas)])
+    let cache = newTiledMapCache(m)
+    let canvas = newCanvas2D()
+    let bounds = rect(0, 0, 192, 64)
+    let fonts = initFontRegistry()
+    let cosmic = CosmicTextEngine()
+    var renderer = initSdl3Renderer("CBSS tiled layer test", 192, 64, false)
+    defer: renderer.close()
+    for t in [0'i64, 49, 50, 99, 100]:
+      canvas.clear()
+      canvas.drawTiledMap(cache, tiledViewport(bounds, zoom = 64), t)
+      renderer.requestFrameCapture()
+      renderer.renderLayered(canvas.paintCommands(NodeId(1), bounds), cosmic, fonts)
+      let frame = renderer.capturedFrame().get
+      check renderer.cacheUsage.rasterFullUploads == 2
+      check renderer.cacheUsage.rasterPartialUploads == uint64(t div 50)
+      if t > 0:
+        check renderer.retainedLayerStats.lastDirtyTiles == ord(t mod 50 == 0)
+      check frame.pixel(8, 8) == (0'u8, 255'u8, 0'u8)
+      check frame.pixel(160, 8) == (0'u8, 255'u8, 0'u8)
+      if t in 50'i64 .. 99'i64:
+        check frame.pixel(96, 8) == (0'u8, 255'u8, 0'u8)
+      else:
+        check frame.pixel(96, 8) == (255'u8, 0'u8, 0'u8)
+
+  test "wrapped tile scrolling reuses one texture without repainting adjacent UI":
+    let previousDriver = getEnv("SDL_VIDEODRIVER")
+    putEnv("SDL_VIDEODRIVER", "dummy")
+    defer:
+      if previousDriver.len > 0: putEnv("SDL_VIDEODRIVER", previousDriver)
+      else: delEnv("SDL_VIDEODRIVER")
+    let atlas = newRasterSurface(20, 1)
+    var pixels: seq[uint8]
+    for i in 1 .. 20: pixels.add [uint8(i * 10), 0, 0, 255]
+    atlas.replacePixels(pixels)
+    discard atlas.publish()
+    let m = parseTiledMap("""{
+      "orientation":"orthogonal","width":5,"height":4,"tilewidth":1,"tileheight":1,
+      "tilesets":[{"firstgid":1,"image":"tiles","tilewidth":1,"tileheight":1,
+        "columns":20,"tilecount":20}],
+      "layers":[{"type":"tilelayer","width":5,"height":4,
+        "data":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]}]
+    }""", [("tiles", atlas)])
+    var renderer = initSdl3Renderer("CBSS scrolling test", 256, 128, false)
+    defer: renderer.close()
+    let fonts = initFontRegistry()
+    let cosmic = CosmicTextEngine()
+    let canvas = newCanvas2D()
+    let cache = newTiledMapCache(m)
+    var pans = 0'u64
+    for (x, y) in [(0, 0), (1, 0), (2, 1), (1, 2), (0, 1), (0, 0)]:
+      canvas.clear()
+      let view = tiledViewport(rect(0, 0, 192, 128), vec2(x.float32, y.float32), 64)
+      canvas.drawTiledMap(cache, view)
+      canvas.fillRect(rect(192, 0, 64, 128), rgb(0, 1, 0))
+      renderer.requestFrameCapture()
+      renderer.renderLayered(canvas.paintCommands(NodeId(1), rect(0, 0, 256, 128)),
+        cosmic, fonts)
+      let frame = renderer.capturedFrame().get
+      check renderer.cacheUsage.rasterFullUploads == 1
+      check renderer.cacheUsage.rasterPartialUploads == pans
+      if pans > 0: check renderer.retainedLayerStats.lastDirtyTiles == 6
+      check frame.pixel(224, 32) == (0'u8, 255'u8, 0'u8)
+      for row in 0 .. 1:
+        for col in 0 .. 2:
+          let red = uint8(((y + row) * 5 + x + col + 1) * 10)
+          check frame.pixel(col * 64 + 32, row * 64 + 32).r == red
+      inc pans
 
   test "raster texture uploads catch up across recent publications":
     let previousDriver = getEnv("SDL_VIDEODRIVER")

@@ -239,7 +239,33 @@ cbss_configure system
 The selection is written to the application's ignored `.cbss/` directory.
 CBSS does not ship native runtime binaries inside its Nimble package.
 
-## What Version 0.8.0 Contains
+## What Version 0.9.0 Contains
+
+### New in 0.9.0
+
+Run `nimble tiledPanel` to try a map and ordinary form controls in one window.
+Select a plot with the pointer or arrow keys, then press Tab to reach the
+buttons. A gamepad can move the selection and switch focus too.
+
+![Garden inspector with two cottages, a bridge and two form controls](docs/tiled-panel.png)
+
+- [Sprite animation](docs/motion-scene.md#duration-based-sprite-playback) with
+  per-frame durations, repeat counts and frame events on a retained atlas.
+- [Tiled JSON maps](docs/tiled-maps.md) with animated tiles, layer visibility,
+  scrolling, zoom, pointer coordinates and optional [cached layers](docs/tiled-maps.md#cache-layers).
+  Try `nimble tiledGarden` to explore the map with animated water.
+- [Camera previews](docs/camera-preview.md) and video frames on Canvas.
+  Run `nimble cameraPreview` for color bars without camera access.
+- [Optional audio](docs/audio.md) with sample-frame scheduling, streaming,
+  mixing and capture. [Cue adapters](docs/cue-occurrences.md) turn media
+  markers and game events into typed triggers.
+- [SDL3 gamepads](docs/gamepads.md) with focus and modal navigation,
+  raw Canvas input and optional controller feedback.
+- [Optional physics](docs/physics.md) with Box2D for 2D and Jolt for 3D.
+  Bring another engine through the same fixed-step interface. Install
+  `box2d@0.1.1` to try `nimble physicsBoxes`.
+
+### Existing features
 
 - [CBSS Studio](docs/v08-studio.md) with interactive color comparison, pixel
   editing and motion demos. The color comparison can also run through bgfx.
@@ -341,7 +367,7 @@ Accepting a value as metadata does not mean that layout or paint consumes it.
 
 ## Current Boundaries
 
-Version 0.8.0 is a developer preview. Public APIs may change before 1.0.
+Version 0.9.0 is a developer preview. Public APIs may change before 1.0.
 
 - Linux x86_64 with SDL3 is the only Tier 1 runtime target.
 - Windows and macOS native runtime validation is incomplete.

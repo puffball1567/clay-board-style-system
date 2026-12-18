@@ -10,9 +10,12 @@ from ../../runtime/gpu_host import GpuViewport
 import ../../text/[cosmic_text_engine, font_registry, text_engine]
 import ../../vendor/sdl3
 import ./config
+import ./gamepad_input
 import ./image_loader
 import ./shader_source_cache
 import ./text_debug
+
+export gamepad_input
 
 when sdl3CompileFlags.len > 0:
   {.passC: sdl3CompileFlags.}
@@ -197,7 +200,8 @@ type
     sekPenProximityOut,
     sekPenButtonDown,
     sekPenButtonUp,
-    sekStreamWake
+    sekStreamWake,
+    sekGamepad
 
   Sdl3Event* = object
     timestamp*: uint64
@@ -236,6 +240,8 @@ type
       penButtonX*, penButtonY*: float32
     of sekStreamWake:
       wakeToken*: uint32
+    of sekGamepad:
+      gamepad*: GamepadEvent
 
   Sdl3PenDeviceState = object
     pointer: PointerData
@@ -291,6 +297,7 @@ type
     transformTextureCacheBytes: uint64
     frameId: uint64
     pendingEvents: seq[Sdl3Event]
+    gamepadDevices: Sdl3Gamepads
     penStates: Table[SDL_PenID, Sdl3PenDeviceState]
     mouseButtonsDown: uint32
     nativeMouseCaptured: bool
@@ -812,7 +819,27 @@ proc cancelNativeMouseCapture(target: var Sdl3Renderer) =
   target.mouseButtonsDown = 0
   target.nativeMouseCaptured = false
 
+proc gamepads*(target: Sdl3Renderer): Sdl3Gamepads =
+  target.gamepadDevices
+
+proc enableGamepads*(target: var Sdl3Renderer): bool =
+  ## Opt in on the main thread. The renderer owns and closes all handles.
+  if target.gamepadDevices.enabled(): return true
+  target.gamepadDevices = openSdl3Gamepads()
+  if target.gamepadDevices.isNil: return false
+  for id in target.gamepadDevices.connectedIds():
+    let time = SDL3.getTicksNS()
+    target.pendingEvents.add Sdl3Event(kind: sekGamepad, timestamp: time,
+      gamepad: GamepadEvent(kind: gekConnected, id: id, timestamp: time,
+        player: target.gamepadDevices.info(id).get.player))
+  true
+
+proc disableGamepads*(target: var Sdl3Renderer) =
+  target.gamepadDevices.close()
+  target.pendingEvents.keepItIf(it.kind != sekGamepad)
+
 proc close*(target: var Sdl3Renderer) =
+  target.disableGamepads()
   target.clearGpuDirectCompositor()
   target.gpuLayerColorFilter = nil
   target.gpuLayerBlur = nil
@@ -1192,6 +1219,11 @@ proc pollEventFromRaw(
       )
       return true
     case SDL_EventType(raw.`type`)
+    of SDL_EVENT_GAMEPAD_AXIS_MOTION .. SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
+      var input: GamepadEvent
+      if target.gamepadDevices.readGamepadEvent(raw, input):
+        event = Sdl3Event(kind: sekGamepad, timestamp: input.timestamp, gamepad: input)
+        return true
     of SDL_EVENT_QUIT, SDL_EVENT_WINDOW_CLOSE_REQUESTED:
       event = Sdl3Event(kind: sekQuit, timestamp: raw.common.timestamp)
       return true
@@ -4160,7 +4192,8 @@ proc uploadRasterSurface(
     surface: RasterSurface;
     regions: openArray[RasterRegion] = []
 ): bool =
-  let pixels = surface.pixels
+  # Borrow the published bytes for these synchronous SDL texture updates.
+  let pixels {.cursor.} = surface.pixels
   if pixels.len == 0:
     return false
   if regions.len > 0:

@@ -427,6 +427,11 @@ by every occurrence, or a `CueGraphFactory[T]` may build a payload-specific
 graph without string identifiers or erased values. Component-owned triggers
 unsubscribe and cancel their still-active sessions during unmount.
 
+[Media and game adapters](cue-occurrences.md) emit typed Signals for
+timeline markers, meter threshold crossings, simulation contacts and sampled
+sprite-frame entries. Media positions use integer source ticks. Bounded
+catch-up preserves tied marker order and seeking does not change Cue time.
+
 Commands are awaited as ordinary Cue actions. `cueCommand` calls its typed
 input factory once per session, completes only after the owning UI loop pumps
 the Command result, and maps Command failure or cancellation into Cue failure.

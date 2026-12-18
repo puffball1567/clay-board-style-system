@@ -1,13 +1,13 @@
 import std/os
 
-version       = "0.8.0"
+version       = "0.9.0"
 author        = "Clay Board Style System contributors"
 description   = "A CSS-inspired primitive engine for native GUI toolkits"
 license       = "Apache-2.0"
 srcDir        = "src"
 bin           = @["cbss_configure"]
 installDirs   = @["include", "drivers", "native", "licenses", "docs", "schema"]
-installExt    = @["nim"]
+installExt    = @["nim", "c"]
 skipDirs      = @["target"]
 
 requires "nim >= 2.2.0"
@@ -258,12 +258,16 @@ task testMotionAsan, "Run retained runtime tests under AddressSanitizer":
       ("declarative_keyframes", "tests/runtime/test_declarative_keyframes.nim"),
       ("motion_scene", "tests/runtime/test_motion_scene.nim"),
       ("motion_scene_timeline", "tests/runtime/test_motion_scene_timeline.nim"),
+      ("sprite_animation", "tests/runtime/test_sprite_animation.nim"),
+      ("tiled_map", "tests/runtime/test_tiled_map.nim"),
+      ("physics", "tests/runtime/test_physics.nim"),
       ("command", "tests/runtime/test_command.nim"),
       ("cue", "tests/runtime/test_cue.nim"),
       ("cue_canvas", "tests/runtime/test_cue_canvas.nim"),
       ("cue_command", "tests/runtime/test_cue_command.nim"),
       ("cue_motion", "tests/runtime/test_cue_motion.nim"),
       ("cue_trigger", "tests/runtime/test_cue_trigger.nim"),
+      ("cue_occurrences", "tests/runtime/test_cue_occurrences.nim"),
       ("frontend_trace", "tests/runtime/test_frontend_trace.nim"),
       ("validation", "tests/runtime/test_validation.nim"),
       ("validation_controls", "tests/runtime/test_validation_controls.nim"),
@@ -308,6 +312,9 @@ task testUbsan, "Run numeric, layout, transform, and motion tests under Undefine
       ("declarative_keyframes", "tests/runtime/test_declarative_keyframes.nim"),
       ("motion_scene", "tests/runtime/test_motion_scene.nim"),
       ("motion_scene_timeline", "tests/runtime/test_motion_scene_timeline.nim"),
+      ("sprite_animation", "tests/runtime/test_sprite_animation.nim"),
+      ("tiled_map", "tests/runtime/test_tiled_map.nim"),
+      ("physics", "tests/runtime/test_physics.nim"),
       ("validation", "tests/runtime/test_validation.nim")
     ]:
       let testName = test[0]
@@ -334,12 +341,16 @@ task testLsan, "Run retained lifecycle tests under LeakSanitizer on Linux":
         ("declarative_keyframes", "tests/runtime/test_declarative_keyframes.nim"),
         ("motion_scene", "tests/runtime/test_motion_scene.nim"),
         ("motion_scene_timeline", "tests/runtime/test_motion_scene_timeline.nim"),
+        ("sprite_animation", "tests/runtime/test_sprite_animation.nim"),
+        ("tiled_map", "tests/runtime/test_tiled_map.nim"),
+        ("physics", "tests/runtime/test_physics.nim"),
         ("command", "tests/runtime/test_command.nim"),
         ("cue", "tests/runtime/test_cue.nim"),
         ("cue_canvas", "tests/runtime/test_cue_canvas.nim"),
         ("cue_command", "tests/runtime/test_cue_command.nim"),
         ("cue_motion", "tests/runtime/test_cue_motion.nim"),
         ("cue_trigger", "tests/runtime/test_cue_trigger.nim"),
+        ("cue_occurrences", "tests/runtime/test_cue_occurrences.nim"),
         ("frontend_trace", "tests/runtime/test_frontend_trace.nim"),
         ("validation", "tests/runtime/test_validation.nim"),
         ("validation_controls", "tests/runtime/test_validation_controls.nim"),
@@ -562,7 +573,9 @@ task testCueValgrind, "Run Cue and test-driver lifecycle checks under Valgrind":
   exec "nim c --mm:arc -d:release -d:useMalloc --path:src --nimcache:/tmp/clay_board_style_system_cue_valgrind_nimcache --out:/tmp/clay_board_style_system_cue_valgrind tests/runtime/test_cue.nim"
   exec "valgrind --vgdb=no --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=definite,indirect --error-exitcode=99 /tmp/clay_board_style_system_cue_valgrind"
   exec "nim c --mm:arc -d:release -d:useMalloc --path:src --nimcache:/tmp/clay_board_style_system_cue_trigger_valgrind_nimcache --out:/tmp/clay_board_style_system_cue_trigger_valgrind tests/runtime/test_cue_trigger.nim"
+  exec "nim c --mm:arc -d:release -d:useMalloc --path:src --nimcache:/tmp/clay_board_style_system_cue_occurrences_valgrind_nimcache --out:/tmp/clay_board_style_system_cue_occurrences_valgrind tests/runtime/test_cue_occurrences.nim"
   exec "valgrind --vgdb=no --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=definite,indirect --error-exitcode=99 /tmp/clay_board_style_system_cue_trigger_valgrind"
+  exec "valgrind --vgdb=no --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=definite,indirect --error-exitcode=99 /tmp/clay_board_style_system_cue_occurrences_valgrind"
   exec "nim c --mm:arc -d:release -d:useMalloc --path:src --nimcache:/tmp/clay_board_style_system_cue_command_valgrind_nimcache --out:/tmp/clay_board_style_system_cue_command_valgrind tests/runtime/test_cue_command.nim"
   exec "valgrind --vgdb=no --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=definite,indirect --error-exitcode=99 /tmp/clay_board_style_system_cue_command_valgrind"
   exec "nim c --mm:arc -d:release -d:useMalloc --path:src --nimcache:/tmp/clay_board_style_system_cue_canvas_valgrind_nimcache --out:/tmp/clay_board_style_system_cue_canvas_valgrind tests/runtime/test_cue_canvas.nim"
@@ -676,6 +689,25 @@ task luxuryHotelDemo, "Run the luxury hotel concierge application demo":
   exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
   exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
   exec "env LD_LIBRARY_PATH=native/cosmic_text_bridge/target/release:native/image_bridge/target/release nim c -r --mm:arc --path:src --nimcache:/tmp/clay_board_style_system_luxury_hotel_demo_nimcache --out:/tmp/clay_board_style_system_luxury_hotel_demo examples/luxury_hotel_demo.nim"
+
+task physicsBoxes, "Drop Box2D bodies onto a Canvas (requires box2d 0.1.1)":
+  exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
+  exec "nim c -r -d:release --mm:arc --path:src -d:cbssSdl3LinkMode=bundled -d:cbssRuntimeRoot=vendor/sdl3 --nimcache:nimcache/physics_boxes --out:nimcache/physics_boxes_demo examples/physics_boxes.nim"
+
+task cameraPreview, "Show an animated test pattern without opening a camera":
+  exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
+  exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
+  exec "env LD_LIBRARY_PATH=native/cosmic_text_bridge/target/release:native/image_bridge/target/release nim c -r -d:release --mm:arc --path:src --nimcache:nimcache/camera_preview_cache --out:nimcache/camera_preview examples/camera_preview.nim"
+
+task tiledGarden, "Explore a Tiled map with animated water and two layers":
+  exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
+  exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
+  exec "env LD_LIBRARY_PATH=native/cosmic_text_bridge/target/release:native/image_bridge/target/release nim c -r -d:release --mm:arc --path:src --nimcache:nimcache/tiled_garden --out:nimcache/tiled_map_demo examples/tiled_map_demo.nim"
+
+task tiledPanel, "Inspect a Tiled map alongside form controls":
+  exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
+  exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
+  exec "env LD_LIBRARY_PATH=native/cosmic_text_bridge/target/release:native/image_bridge/target/release nim c -r -d:release --mm:arc --path:src --nimcache:nimcache/tiled_panel --out:nimcache/tiled_panel_demo examples/tiled_panel.nim"
 
 task v08Studio, "Explore color filters, pixel editing and animated curves":
   exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"

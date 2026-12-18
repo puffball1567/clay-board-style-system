@@ -3,6 +3,26 @@
 CBSS is distributed under the Apache License 2.0 in [LICENSE](LICENSE). The
 project also contains or links the following third-party software.
 
+## Optional physics engines
+
+The following components are fetched separately. Include the applicable
+binding and engine license texts when redistributing them with an application.
+
+| Component | Tested revision | MIT license |
+| --- | --- | --- |
+| [box2d.nim](https://github.com/jon-edward/box2d.nim) | v0.1.1 | [box2d-nim.txt](licenses/box2d-nim.txt) |
+| [Box2D](https://github.com/erincatto/box2d) | submodule 87e13e44378afc42598a4f7e8b2d5289982cdda7 | [Box2D.txt](licenses/Box2D.txt) |
+| [joltnim](https://github.com/puffball1567/jolt-nim) | v0.2.0 with [managed field cleanup](tools/physics/joltnim-0.2.0.patch) | [joltnim.txt](licenses/joltnim.txt) |
+| [Jolt Physics](https://github.com/jrouwe/JoltPhysics) | v5.6.0 | [JoltPhysics.txt](licenses/JoltPhysics.txt) |
+
+## Optional audio backend
+
+The audio module uses [miniaudio 0.11.26](https://github.com/mackron/miniaudio/releases/tag/0.11.26).
+CBSS selects [MIT-0](licenses/miniaudio-MIT-0.txt). The build downloads
+`miniaudio.h` separately and verifies SHA-256
+`6b376c7fbb1352ba1e0e432ab66069b335ea9405e45cb6c30b97ef0f3c9c3e0e`.
+The normal GUI build does not fetch or link this dependency.
+
 ## SDL3
 
 - Component: SDL3 headers and Linux x86_64 libraries
