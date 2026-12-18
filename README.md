@@ -245,7 +245,14 @@ CBSS does not ship native runtime binaries inside its Nimble package.
   per-frame durations, repeat counts and frame events on a retained atlas.
 - [Tiled JSON maps](docs/tiled-maps.md) with animated tiles, layer visibility,
   scrolling, zoom, pointer coordinates and optional [cached layers](docs/tiled-maps.md#cache-layers).
-  Try the garden with `nimble tiledGarden`.
+  Try `nimble tiledGarden` or inspect a map in a form with `nimble tiledPanel`.
+- [Camera previews](docs/camera-preview.md) and video frames on Canvas.
+  Run `nimble cameraPreview` for color bars without camera access.
+- [Optional audio](docs/audio.md) with sample-frame scheduling, streaming,
+  mixing and capture. [Cue adapters](docs/cue-occurrences.md) turn media
+  markers and game events into typed triggers.
+- [SDL3 gamepads](docs/gamepads.md) with focus and modal navigation,
+  raw Canvas input and optional controller feedback.
 - [Optional physics](docs/physics.md) with Box2D for 2D and Jolt for 3D.
   Bring another engine through the same fixed-step interface. Install
   `box2d@0.1.1` to try `nimble physicsBoxes`.

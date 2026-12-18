@@ -1,7 +1,8 @@
 import std/[math, options]
+import ./debug2d
 import clay_board_style_system/physics2d
 import box2d
-import ./query_contract
+import ./query_contract, ./joint_contract
 
 proc run() =
   let world = newPhysics2D()
@@ -38,6 +39,7 @@ proc run() =
   doAssertRaises(ValueError): discard clock.advancePhysics(world, 16_666_667)
 
 run()
+exerciseDebug2D()
 
 proc controls() =
   let zero = vec2(0, 0)
@@ -123,3 +125,31 @@ proc compoundQuery() =
   doAssert hit.bodyKeys == @[body.bodyKey] and not hit.truncated
 
 compoundQuery()
+
+proc joints() =
+  let world = newPhysics2D(vec2(0, 0))
+  defer: world.close()
+  proc point(x, y: float32): Vec2 = vec2(x, y)
+  exerciseJoints(world, point, vec2(0.25, 0.25))
+  let a = world.addCircle(point(5, 5), 0.25)
+  let b = world.addCircle(point(7, 5), 0.25)
+  let other = newPhysics2D()
+  defer: other.close()
+  let foreign = other.addCircle(point(9, 5), 0.25)
+  doAssertRaises(ValueError): discard addDistanceJoint(a, foreign, 1)
+  doAssertRaises(ValueError): discard addDistanceJoint(a, b, 0.001)
+  let joint = addDistanceJoint(a, b, 2)
+  doAssert b2DistanceJoint_GetLength(joint.nativeId) == 2
+  joint.setPhysicsSpring(PhysicsSpring(frequencyHz: 3, dampingRatio: 0.5))
+  doAssert b2DistanceJoint_IsSpringEnabled(joint.nativeId)
+  doAssert b2DistanceJoint_GetSpringHertz(joint.nativeId) == 3
+  doAssert b2DistanceJoint_GetSpringDampingRatio(joint.nativeId) == 0.5
+  a.close()
+  doAssert not joint.isAlive
+  doAssertRaises(ValueError): joint.setPhysicsSpring(PhysicsSpring())
+  let last = addDistanceJoint(b, world.addCircle(point(9, 5), 0.25), 2)
+  world.close()
+  doAssert not last.isAlive
+  last.close()
+
+joints()

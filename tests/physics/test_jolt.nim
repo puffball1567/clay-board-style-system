@@ -1,7 +1,8 @@
 import std/[math, options]
+import ./debug3d
 import clay_board_style_system/physics3d
 import jolt
-import ./query_contract
+import ./query_contract, ./joint_contract
 
 proc run() =
   var config = defaultWorldConfig()
@@ -16,6 +17,12 @@ proc run() =
   for i in 1 .. 120:
     let frame = clock.advancePhysics(world, 16_666_667)
     doAssert frame.steps == 1 and frame.droppedContacts == 0
+    if i == 1:
+      let current = falling.physicsPose
+      let halfway = interpolatePose(start, current, 0.5)
+      doAssert current.position.y < halfway.position.y and halfway.position.y < start.position.y
+      doAssert abs(halfway.rotation[3]) > 0.999
+      doAssert falling.physicsPose == current
     for event in frame.contacts:
       if event.phase == contactStarted:
         doAssert (event.first == ground.bodyKey and event.second == falling.bodyKey) or
@@ -36,6 +43,7 @@ proc run() =
   doAssert not ground.isAlive
 
 run()
+exerciseDebug3D()
 
 proc controls() =
   const zero = (0'f32, 0'f32, 0'f32)
@@ -117,3 +125,28 @@ proc nativeLayers() =
   doAssert world.overlapPhysics(center, 2, layers = [2]).bodyKeys == @[body.bodyKey]
 
 nativeLayers()
+
+proc joints() =
+  proc point(x, y: float32): PhysicsPoint3D = (x, y, 0'f32)
+  var config = defaultWorldConfig()
+  config.numThreads = 1
+  let world = newPhysics3D(point(0, 0), config)
+  defer: world.close()
+  exerciseJoints(world, point, (0.25'f32, 0.25'f32, 0.25'f32))
+  let a = world.addSphere(point(5, 5), 0.25)
+  let b = world.addSphere((5'f32, 5'f32, 2'f32), 0.25)
+  let other = newPhysics3D(config = config)
+  defer: other.close()
+  let foreign = other.addSphere(point(9, 5), 0.25)
+  doAssertRaises(JoltError): discard addDistanceJoint(a, foreign, 1)
+  let joint = addDistanceJoint(a, b, 2)
+  doAssert joint.distanceLimits == (2'f32, 2'f32)
+  joint.setPhysicsSpring(PhysicsSpring(frequencyHz: 3, dampingRatio: 0.5))
+  doAssert joint.limitSpring == springSettings(3, 0.5)
+  doAssertRaises(JoltError): a.close()
+  world.close()
+  doAssert not joint.isAlive
+  doAssertRaises(JoltError): joint.setPhysicsSpring(PhysicsSpring())
+  joint.close()
+
+joints()

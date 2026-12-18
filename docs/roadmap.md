@@ -1495,14 +1495,18 @@ Implemented on the development branch
 
 - Bounded fixed steps, per-tick controls, UI deadlines, pose snapshots,
   contact start and end events, and 2D Canvas placement.
+- [Display interpolation](physics.md#interpolate-poses-for-display) for
+  2D poses and 3D quaternion poses using the fixed-step clock's remainder.
 - Boxes, circles, convex 2D polygons, spheres and vertical capsules.
 - Mass, density, friction, restitution, linear and angular velocity, forces,
   acceleration, impulses, torque and closest-hit segment queries.
 - [Collision layers and area queries](physics.md#collision-layers-and-area-queries)
   with independent filtering for ray, box, circle and sphere queries.
-
-Remaining work for 0.9 includes joints and springs, interpolated poses
-and debug drawing.
+- [Distance joints and springs](physics.md#distance-joints-and-springs)
+  with centre or world-space attachments and live frequency and damping
+  changes in both engines.
+- [Debug drawing](physics.md#debug-drawing) captures bounded wireframes for
+  Canvas, Box2D contact normals and optional Jolt velocity lines.
 
 The native test target is Linux x86-64 with both ARC and ORC. Gameplay,
 engine-specific simulation features and 3D rendering
@@ -1531,22 +1535,24 @@ Implemented on the development branch:
 - [Tiled JSON maps](tiled-maps.md) support finite orthogonal tile layers and
   embedded atlas definitions. Canvas clips the map, culls offscreen cells,
   handles all eight flip combinations and schedules visible tile animations.
-  The garden demo uses keyboard controls for zoom, scrolling and visibility.
+  The garden demo supports keyboard and [gamepad](gamepads.md) input for
+  zoom, scrolling and visibility.
   The same viewport converts Canvas positions to cells for each layer.
 - [Cached tile layers](tiled-maps.md#cache-layers) reuse visible raster surfaces
   and publish changes for animated cells and atlas edits. The retained CPU
   and SDL3 renderers use those regions to limit repainting. Pixel-aligned
   views retain overlapping rows and columns when scrolling across tile
   boundaries. Wrapped draws reuse the same texture when the grid fits.
+- The [garden inspector](tiled-maps.md#inspect-a-map-in-a-form) supports
+  pointer selection, arrow navigation and focus traversal between the map
+  and form controls. The selection overlay follows the visible grid.
 
 Remaining work:
 
-- Pointer, keyboard and focus routing between a tiled panel and surrounding
-  controls.
 - Evaluate TMX/XML and additional map orientations after the orthogonal JSON
   path is stable.
-- Examples for animated application decoration, data-dense tiled views, game
-  HUDs, and a UI panel using a tile map as a normal visual surface.
+- Examples for animated application decoration, data-dense tiled views and
+  game HUDs.
 
 The user-facing API should remain declarative where possible. CSS-inspired
 styles describe how a surface is placed and composed; typed Nim data and
@@ -1556,7 +1562,7 @@ simulation, save state, and map semantics remain application responsibilities.
 
 ## Camera And Audio Media Capability
 
-Status: `Planned`
+Status: `In progress`
 
 CBSS should make camera previews, media visualization, and sound usable in the
 same native application without treating them as browser-only features. Media
@@ -1566,35 +1572,28 @@ business policy.
 
 ### Camera And Video Input
 
-Planned work:
+The [camera and video preview](camera-preview.md) accepts timestamped RGBA
+frames on a normal Canvas. The optional SDL3 provider enumerates cameras and
+formats and starts a selected device only after an explicit request. It
+reports permission and disconnection state. Same-size frames reuse the
+raster and invalidate the mounted view for paint.
 
-- A camera/video-input surface whose preview is a normal CBSS layout
-  participant, with sizing, clipping, opacity, transform, stacking, and input
-  behavior consistent with Canvas and image surfaces.
-- Explicit device enumeration, selection, permissions, lifecycle, format,
-  frame-rate, resize, and error reporting through platform adapters.
-- Frame delivery to Canvas or GPU Canvas for effects, overlays, computer
-  vision, recording integrations, and visualization without copying unrelated
-  UI layers.
-- Clear consent boundaries: CBSS never opens a camera implicitly, and the
-  application owns user intent, persistence, upload, and recording policy.
+Tests cover a custom provider, empty enumeration, padded SDL rows, resizing
+and independent Canvas invalidation. Physical camera and platform permission
+checks remain open. Applications own recording, upload and retention.
 
 ### Audio
 
-Planned work:
+[Optional audio](audio.md) uses a pinned miniaudio 0.11.26 backend.
+The mixer supports offline rendering, device playback, effects and music
+groups, PCM and file sources, streaming, volume, pan, spatial positions,
+pause, looping and scheduling on an absolute sample-frame clock. Explicit
+capture delivers mono samples through a bounded ring and counts overruns.
+All device management stays on the application thread.
 
-- A project-owned audio abstraction for sound effects, music, streaming,
-  capture, volume groups, pan, playback state, and optional spatial audio.
-- `miniaudio` is the preferred initial backend candidate because it offers
-  low-level device access and a higher-level mixing/resource layer in C, with
-  a permissive public-domain or MIT-0 license. The adapter must pin a version
-  and expose a stable CBSS-owned contract rather than leaking miniaudio's ABI.
-- Audio callbacks must remain real-time safe: no UI-tree mutation, blocking
-  I/O, allocation, or device start/stop work on the audio callback thread.
-- Explicit scheduling and shared clock interfaces for synchronizing sprite
-  animation, video, Canvas effects, and audio when an application needs it.
-- Device-loss, permission, interruption, and fallback behavior covered by
-  headless tests and native integration tests where devices are available.
+Tests cover offline sample values, streaming, a silent playback device,
+interruption and resume, and capture overflow. Physical device loss and
+platform permission prompts still need native verification.
 
 Audio is not a CSS property system. Styles can control the visual presentation
 of an audio player, waveform, meter, or media control; typed APIs control what
@@ -1778,6 +1777,10 @@ does not make these sources new `InputEvent` kinds and does not perform media
 analysis. Continuous amplitude, spectrum, sensor, and frame data remain
 bounded Streams or parameter sources; typed threshold, beat, marker, and
 section occurrences trigger Cue sessions.
+
+The optional [media and game adapters](cue-occurrences.md) deliver
+timestamped markers, meter crossings, contact events and sprite entries
+through the existing typed Signal trigger. Core tests use a virtual clock.
 
 This boundary keeps CBSS useful beyond conventional controls: animation and
 video editing, music-synchronized promotion video, generative design, motion
@@ -2338,11 +2341,14 @@ described in the [release notes](../CHANGELOG.md#080---2026-12-14).
 The following numbers are provisional planning targets.
 
 - **Version 0.9** focuses on games and multimedia alongside ordinary UI.
-  Sprite playback, orthogonal Tiled maps, tile caching and the first
-  [physics adapters](physics.md) are on the development branch. The remaining
-  work includes expanded physics support, gamepad navigation and raw game
-  input, UI focus routing, camera/video surfaces, audio and media/game Cue
-  adapters.
+  The 0.9 integration includes sprite playback, [Tiled panels](tiled-maps.md),
+  [Box2D and Jolt](physics.md) with joints, interpolated poses and debug
+  drawing, [gamepad navigation and Canvas input](gamepads.md),
+  [camera previews](camera-preview.md), [audio mixing and capture](audio.md)
+  and [media and game Cue triggers](cue-occurrences.md).
+  Automated input and media checks use virtual or silent devices. Physical
+  controllers, cameras, microphones and output devices need separate hardware
+  checks. Integration and release are tracked independently.
 - **Version 0.10** covers touch and expressive input, gesture arbitration,
   tablet workflows and integration with application controls.
 - **Version 1.0** targets API and ABI stability, cross-language coverage,
@@ -2362,7 +2368,7 @@ and procedural-geometry authoring, materials and lights, frame submission, and
 coordinate conversion and picking for tools. It should reuse the existing
 Canvas/RenderSurface placement, input routing, clipping, frame scheduling, and
 bgfx host contracts. The camera here is a 3D viewpoint, separate from the
-camera/video-input capability planned for Version 0.9.
+[camera/video input](camera-preview.md) introduced for Version 0.9.
 
 This is an opt-in foundation, not a mandatory 3D engine. Applications or
 specialized libraries still own modeling workflows, asset pipelines, physics,

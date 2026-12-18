@@ -9,6 +9,9 @@ simulations run on the CPU. They can supply poses to any renderer.
 | `physics` | Fixed steps, scheduler deadlines, contacts and pose values | None |
 | `physics2d` | 2D default | box2d.nim 0.1.1 with its Box2D submodule |
 | `physics3d` | 3D default | joltnim 0.2.0 and Jolt Physics 5.6.0 |
+| `physics_debug` | Detached line frames and Canvas projection | None |
+| `physics_debug2d` | Box2D wireframes and contact diagnostics | Same as `physics2d` |
+| `physics_debug3d` | Jolt wireframes and velocity diagnostics | `physics3d` with the debug renderer |
 
 The native examples and CI target Linux x86-64. The Jolt build below uses
 GCC, C++17, CMake, Ninja and AVX2. Other native targets and CPU profiles
@@ -26,7 +29,8 @@ nimble physicsBoxes
 ```
 
 Click a column to launch its top box or press B to bounce boxes near the
-floor. Space drops a box, R resets and Escape exits. Set
+floor. D toggles collision outlines, contact points and normals. Space
+drops a box, R resets and Escape exits. Set
 `CBSS_PHYSICS_SMOKE=1` for a finite test. The [demo](../examples/physics_boxes.nim)
 uses the monotonic time between frames and schedules the next simulation tick.
 
@@ -74,7 +78,7 @@ sh tools/physics/jolt_cpp.sh -r --path:src --out:nimcache/check_jolt tests/physi
 ```
 
 The preparation step verifies the pinned Nim source and creates a private
-copy under `nimcache`. It patches the rigid body and world destructors to
+copy under `nimcache`. It patches the rigid body, constraint and world destructors to
 release managed fields under ARC and ORC. Keep that directory for subsequent
 builds. The original checkout and Nimble packages stay unchanged. Recheck
 the patch and Valgrind tests before upgrading the binding.
@@ -152,6 +156,52 @@ launch()
   of the segment travelled. Use distinct endpoints and start outside the
   target. Initial overlaps follow the engine's native query rules.
 
+## Distance joints and springs
+
+Use `addDistanceJoint(a, b, length)` to keep the centres of mass a fixed
+distance apart. A positive spring frequency lets the joint stretch and
+compress. This example starts one metre beyond the spring's rest length.
+
+```nim
+import clay_board_style_system/physics2d
+
+proc bounce() =
+  let world = newPhysics2D(vec2(0, 0))
+  defer: world.close()
+  let pivot = world.addCircle(vec2(0, 0), 0.1, dynamic = false)
+  let bob = world.addCircle(vec2(0, -3), 0.25)
+  let joint = addDistanceJoint(pivot, bob, 2,
+    PhysicsSpring(frequencyHz: 2, dampingRatio: 0.25))
+  defer: joint.close()
+  var clock = initPhysicsClock()
+  for tick in 1 .. 120:
+    if tick == 60:
+      joint.setPhysicsSpring(PhysicsSpring(frequencyHz: 2, dampingRatio: 1))
+    discard clock.advancePhysics(world, 16_666_667)
+  echo bob.physicsPose
+
+bounce()
+```
+
+The same calls work with Jolt bodies. To attach at specific points, use
+`addDistanceJoint(a, b, anchorA, anchorB, length, spring)`. Supply two
+distinct world-space points (`Vec2` or `PhysicsPoint3D`) at creation time.
+Each anchor then moves with its body. Both bodies must belong to the same
+world and at least one must be dynamic. Their collision layers still apply.
+
+- Use a positive rest length in metres. Box2D requires at least 0.005 m
+  with its default unit scale.
+- A damping ratio of zero gives an undamped spring and one gives critical
+  damping. Use finite non-negative settings. Keep the frequency well below
+  half the simulation tick rate. To make the joint rigid again, call
+  `joint.setPhysicsSpring(PhysicsSpring())`.
+- Keep the handle and call `joint.close()` before closing either body.
+  Box2D owns the joint and removes it automatically if a body is destroyed.
+  Jolt uses a reference-counted `jolt.Constraint` and rejects explicit body
+  removal while the joint is live. Both adapters expose `joint.isAlive`.
+  For engine-specific controls use `joint.nativeId` in 2D or the constraint
+  itself in 3D.
+
 ## Collision layers and area queries
 
 A layer answers two independent questions. Which bodies should collide
@@ -203,6 +253,83 @@ layer N and reserves mask bit 63 for queries. Jolt uses object layer N.
 Providing a CBSS layer table replaces the native Jolt layer and pair tables
 for the new world. Omitting it preserves the supplied `WorldConfig`.
 
+## Debug drawing
+
+Import the debug adapter for your engine. It re-exports the corresponding
+physics adapter. Capture on the world owner thread after stepping, then
+draw over your scene before submitting the Canvas. The returned frame owns
+its coloured line segments in world coordinates. No body references, native
+pointers or callbacks survive capture. The frame remains usable after the
+world closes. Skip capture when the overlay is hidden.
+
+```nim
+import clay_board_style_system
+import clay_board_style_system/physics_debug2d
+
+let world = newPhysics2D()
+discard world.addCircle(vec2(0, 1), 0.5)
+let frame = world.capturePhysicsDebug(bounds = true, contacts = true)
+world.close()
+let canvas = newCanvas2D()
+canvas.drawPhysicsDebug(frame, vec2(320, 360), 40, width = 2)
+doAssert canvas.commands.len > 0
+```
+
+Both engines draw shapes and joints by default. Pass `shapes = false` or
+`joints = false` to disable either. Use `bounds = true` for axis-aligned
+bounding boxes. Box2D offers contact crosses and normals with `contacts = true`.
+Jolt offers velocity lines with `velocities = true`. The overlay shows the
+current simulation state. It can lead interpolated artwork by one tick.
+
+Each capture keeps up to `maxLines` segments (default 4096, range 1 to
+65536). Check `frame.truncated` to detect discarded lines. The limit bounds
+stored geometry. The native engine still visits the scene. Native text and
+filled triangles are omitted. Consecutive lines of one colour share Canvas
+paths in groups of up to 64 segments.
+
+### Jolt debug build
+
+Use the pinned source, prepared binding and environment in [Try Jolt](#try-jolt).
+Build a separate library with the Jolt debug renderer enabled. Set the same
+flag for the Nim build to keep the C++ definitions aligned.
+
+```sh
+export CBSS_JOLT_DEBUG_LIB="$PWD/nimcache/jolt-debug-build/libJolt.a"
+CBSS_JOLT_DEBUG_RENDERER=1 sh tools/physics/build_jolt.sh nimcache/jolt-debug-build
+CBSS_JOLT_DEBUG_RENDERER=1 CBSS_JOLT_LIB="$CBSS_JOLT_DEBUG_LIB" \
+  sh tools/physics/jolt_cpp.sh -r --path:src --out:nimcache/check_debug tests/physics/test_jolt.nim
+```
+
+Without that build option, Jolt capture raises `JoltError`. The ordinary
+physics adapter still works. With both library paths set, the native test
+script below checks the standard and debug builds separately.
+
+The built-in projection uses the XY plane, flips Y and takes a pixel origin
+and pixels per metre. For another camera, pass a procedure that clips and
+projects each segment into Canvas coordinates. Return false to skip it.
+The optional `camera` argument to Jolt capture sets the native camera position
+for level of detail. Your projector controls the actual view.
+
+```nim
+import clay_board_style_system
+import clay_board_style_system/physics_debug3d
+
+proc topDown(a, b: PhysicsPoint3D; start, finish: var Vec2): bool =
+  start = vec2(320 + 40 * a.x, 180 + 40 * a.z)
+  finish = vec2(320 + 40 * b.x, 180 + 40 * b.z)
+  true
+
+proc preview() =
+  let world = newPhysics3D()
+  defer: world.close()
+  let body = world.addBox((0'f32, 0'f32, 0'f32), (1'f32, 1'f32, 1'f32))
+  let canvas = newCanvas2D()
+  canvas.drawPhysicsDebug(world.capturePhysicsDebug(), topDown)
+  doAssert body.isAlive and canvas.commands.len > 0
+
+preview()
+```
+
 ## Frame contract and other engines
 
 Keep the world and clock on their owner thread. Pass elapsed nanoseconds
@@ -240,6 +367,46 @@ includes all native queue losses in that counter. Only contact starts and
 ends are forwarded. Applications that require the full native stream can
 provide their own step operation.
 
+## Interpolate poses for display
+
+Pass two consecutive poses and `frame.alpha` to `interpolatePose`. Save the
+previous pose **before each executed step**. When a frame catches up on
+several steps, this keeps the final pair. A frame with no steps retains both
+poses and advances only the fraction. Initialize the previous pose when a
+body spawns and reset it after a teleport.
+
+```nim
+import clay_board_style_system/physics2d
+
+proc preview() =
+  let world = newPhysics2D(vec2(0, 0))
+  defer: world.close()
+  let ball = world.addCircle(vec2(0, 0), 0.25)
+  ball.setPhysicsVelocity(vec2(6, 0))
+  var previous = ball.physicsPose
+  var clock = initPhysicsClock()
+  proc remember(seconds: float32) =
+    previous = ball.physicsPose
+
+  for elapsedNs in [25_000_000'i64, 4_000_000, 40_000_000]:
+    let frame = clock.advancePhysics(world, elapsedNs, remember)
+    let displayed = interpolatePose(previous, ball.physicsPose, frame.alpha)
+    echo displayed.canvasTransform(vec2(320, 360), 40)
+
+preview()
+```
+
+Interpolation adds one simulation tick of display latency. Continue to use
+the live body for collisions, queries and controls. See the
+[Box2D demo](../examples/physics_boxes.nim) for multiple bodies.
+
+Both overloads blend positions linearly and take the shorter rotation.
+The 2D result can cross the ±π boundary. The 3D overload normalizes XYZW
+quaternions, treats opposite signs as equivalent and uses spherical
+interpolation with a normalized linear fallback for nearly equal rotations.
+The helper rejects non-finite values, fractions outside [0, 1] and zero
+quaternions. It only reads snapshots and works with custom adapters.
+
 ## Native regression suite
 
 With the Jolt environment above and Valgrind, binutils and Cargo installed,
@@ -255,6 +422,9 @@ The suite checks the GUI binary for accidental engine linkage, runs both
 adapters under Valgrind with ARC and ORC, then exercises the SDL3 demo with
 the dummy video driver. The regular suite covers timing, a custom adapter,
 event limits, scheduling and Canvas transforms without native dependencies.
+The [joint tests](../tests/physics/joint_contract.nim) exercise offset anchors,
+oscillation, damping, switching back to a rigid joint and releasing the joint
+in both engines.
 
 ### Checking the joltnim 0.2.0 cleanup patch
 

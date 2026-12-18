@@ -1,6 +1,7 @@
 import std/[math, options, tables]
 
 import ../core/[color, computed_style, geometry, node, raster_surface]
+import ../input/gamepad
 import ../paint/[layer_color_filter, paint_command, path_geometry]
 import ./gpu_direct_surface
 import ./render_surface
@@ -97,6 +98,7 @@ type
   Canvas2D* = ref object
     commands*: seq[CanvasCommand]
     revision*: uint64
+    onGamepad*: proc(canvas: Canvas2D; event: GamepadEvent): bool {.closure.}
     onInput*: proc(canvas: Canvas2D; event: RenderSurfaceInput): bool {.closure.}
     onFrame*: proc(canvas: Canvas2D; frame: RenderSurfaceFrame): RenderSurfaceFrameResult {.closure.}
     nextFrameObserverId: uint64
@@ -811,6 +813,8 @@ proc renderSurfaceDescriptor*(
   RenderSurfaceDescriptor(
     name: name,
     callbacks: RenderSurfaceCallbacks(
+      onGamepad: proc(event: GamepadEvent): bool =
+        not canvas.onGamepad.isNil and canvas.onGamepad(canvas, event),
       onInput: proc(event: RenderSurfaceInput): bool =
         if canvas.onInput.isNil:
           return false

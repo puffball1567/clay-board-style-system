@@ -911,7 +911,7 @@ Required integration behavior:
 
 - Explicit input ownership and propagation between the Canvas and surrounding
   CBSS controls.
-- SDL3 gamepad integration with hotplug handling, stable-in-session device
+- [SDL3 gamepad integration](gamepads.md) supports hotplug, stable-in-session device
   identity, player assignment, normalized buttons, axes, triggers, and d-pad
   input. CBSS uses SDL3's mapped gamepad API rather than exposing arbitrary
   joystick button numbers as the default contract.

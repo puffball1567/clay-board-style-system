@@ -112,6 +112,27 @@ proc applyAngularImpulse*(body: jolt.Body; impulse: PhysicsPoint3D) =
   body.requireDynamic()
   body.addAngularImpulse(impulse.native)
 
+proc setPhysicsSpring*(joint: jolt.Constraint; spring: PhysicsSpring) =
+  spring.validate()
+  if joint.kind != ConstraintKind.Distance:
+    raise newException(ValueError, "expected a distance joint")
+  joint.setLimitSpring(springSettings(spring.frequencyHz, spring.dampingRatio))
+
+proc addDistanceJoint*(a, b: jolt.Body; anchorA, anchorB: PhysicsPoint3D;
+    length: float32; spring = PhysicsSpring()): jolt.Constraint =
+  ## Keep the returned constraint alive until the joint is no longer needed.
+  checkPhysicsDistanceJoint(anchorA, anchorB, length, spring)
+  if a.motionType != MotionType.Dynamic and b.motionType != MotionType.Dynamic:
+    raise newException(ValueError, "joint requires at least one dynamic body")
+  result = addDistanceConstraint(a, b, anchorA.native, anchorB.native, length, length)
+  # Setting the spring also wakes the attached moving bodies.
+  result.setPhysicsSpring(spring)
+
+proc addDistanceJoint*(a, b: jolt.Body; length: float32;
+    spring = PhysicsSpring()): jolt.Constraint =
+  addDistanceJoint(a, b, a.centerOfMassPosition.point, b.centerOfMassPosition.point,
+    length, spring)
+
 proc queryLayers(layers: openArray[int]): QueryLayerSet =
   var ids: array[maxPhysicsLayers, CollisionLayer]
   var seen: set[0 .. maxPhysicsLayers - 1]

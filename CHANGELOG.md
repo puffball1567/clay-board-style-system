@@ -9,24 +9,47 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ### Added
 
+- [Gamepad input](docs/gamepads.md) for SDL3 forms and Canvas. Navigate
+  controls, receive mapped input on a focused surface or try a controller
+  in the garden demo. Feedback and motion sensors are optional.
 - [Optional physics adapters](docs/physics.md) for Box2D and Jolt, with a
   fixed-step clock, scheduler deadlines, pose snapshots, contact events
   and a Canvas demo. The GUI build keeps its existing dependencies.
+- [Pose interpolation](docs/physics.md#interpolate-poses-for-display) blends
+  the last two 2D or 3D snapshots between physics ticks. The Box2D demo uses
+  the interpolated transform for drawing and live bodies for picking.
 - The physics adapters support additional shapes, mass and surface properties,
   velocity, continuous forces, impulses, torque and closest-hit ray queries.
   Click a column in the demo to launch its top box.
 - Box2D and Jolt now support [collision layers and area queries](docs/physics.md#collision-layers-and-area-queries).
   Filter rays and overlaps independently of physical contacts. Press B in
   the demo to bounce only the boxes near the floor.
+- Box2D and Jolt support [distance joints and springs](docs/physics.md#distance-joints-and-springs).
+  Attach bodies at their centres or at world-space points and change the
+  frequency and damping during simulation.
+- [Media and game Cue triggers](docs/cue-occurrences.md) for timeline
+  markers, meter thresholds, physics contacts and sprite-frame entries.
 - Motion Scene sprites now support per-frame durations, finite and continuous
   playback, pause and resume, and optional frame-entry events. The opt-in
   player schedules wake-ups at frame boundaries.
+- [Camera and video preview](docs/camera-preview.md) on Canvas with
+  explicit SDL3 camera selection, permission state and timestamped frames.
 - Canvas can display finite orthogonal Tiled JSON maps using application-owned
   atlases. The new garden demo shows animated water, layer toggling, zoom and
   scrolling. Only visible animated tiles request frame deadlines.
+- [Optional audio mixer and capture](docs/audio.md) with scheduled sound
+  effects, streamed music, spatial positions, offline mixing and a bounded
+  microphone buffer.
 - An optional Tiled layer cache keeps one raster per visible, nonempty layer.
   Frame changes and published atlas edits update the affected cells. The
   garden demo uses the cache with SDL3 retained rendering.
+- [Physics debug drawing](docs/physics.md#debug-drawing) overlays bounded
+  Box2D and Jolt wireframes on Canvas. Press D in `nimble physicsBoxes` to
+  show collision outlines, contacts and normals. Jolt capture requires
+  the optional debug renderer build.
+- [Tiled map selection](docs/tiled-maps.md#inspect-a-map-in-a-form) supports
+  clicks, arrow keys and a clipped selection overlay. Run `nimble tiledPanel`
+  to try the map and standard buttons in one form.
 
 ### Changed
 
@@ -35,6 +58,12 @@ release. Before 1.0, minor releases may contain public API changes.
   scrolling changes the number of draw commands.
 - CPU raster sampling and SDL3 texture uploads borrow the published pixel
   buffer, avoiding whole-image copies for individual samples and partial uploads.
+
+### Fixed
+
+- The prepared joltnim 0.2.0 binding releases the body and world references
+  held by a destroyed constraint. Rerun `tools/physics/prepare_joltnim.sh`
+  on the original binding before building the new joint code.
 
 ## [0.8.0] - 2026-12-14
 

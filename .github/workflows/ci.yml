@@ -77,6 +77,27 @@ jobs:
       - name: Check generated contracts, public API, and discovered examples
         run: nimble ciPreflight -y
 
+  audio:
+    name: Optional audio mixer and capture
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Nim
+        uses: jiro4989/setup-nim-action@1dba098c77a0e800c96a7d92a0888ac2af26f19f # v2
+        with:
+          nim-version: '2.2.10'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify offline PCM, streaming and silent devices under Valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y valgrind
+          sh tests/audio/run_native.sh
+
   physics:
     name: Optional physics and GUI isolation
     needs: preflight
@@ -125,6 +146,8 @@ jobs:
           export CBSS_JOLT_ROOT="$PWD/physics-deps/jolt"
           export CBSS_JOLT_LIB="$PWD/nimcache/jolt-build/libJolt.a"
           sh tools/physics/build_jolt.sh
+          export CBSS_JOLT_DEBUG_LIB="$PWD/nimcache/jolt-debug-build/libJolt.a"
+          CBSS_JOLT_DEBUG_RENDERER=1 sh tools/physics/build_jolt.sh nimcache/jolt-debug-build
           sh tests/physics/run_native.sh
 
   nim:
@@ -836,7 +859,7 @@ jobs:
           nim-version: '2.2.10'
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Check SDL3 form and native text lifetimes under ARC and ORC
+      - name: Check SDL3 forms, native text and gamepads under ARC and ORC
         run: |
           sudo apt-get update
           sudo apt-get install -y valgrind
@@ -848,6 +871,10 @@ jobs:
               --out:"$RUNNER_TEMP/form_$model" tests/integration/test_sdl3_form_window.nim
             valgrind --vgdb=no --leak-check=full --errors-for-leak-kinds=definite,indirect \
               --error-exitcode=99 "$RUNNER_TEMP/form_$model"
+            nim c --mm:"$model" -d:useMalloc --path:src -d:cbssSdl3LinkMode=bundled \
+              -d:cbssRuntimeRoot="$PWD/vendor/sdl3" --nimcache:"$RUNNER_TEMP/gamepad_cache_$model" \
+              --out:"$RUNNER_TEMP/gamepad_$model" tests/backends/test_sdl3_gamepad.nim
+            valgrind --vgdb=no --leak-check=full --error-exitcode=99 "$RUNNER_TEMP/gamepad_$model"
           done
 
   release-hygiene:
@@ -880,6 +907,7 @@ jobs:
       - preflight
       - nim
       - nim-orc
+      - audio
       - physics
       - bgfx-contract
       - linux-atspi
