@@ -1782,6 +1782,10 @@ analysis. Continuous amplitude, spectrum, sensor, and frame data remain
 bounded Streams or parameter sources; typed threshold, beat, marker, and
 section occurrences trigger Cue sessions.
 
+The optional [media and game adapters](cue-occurrences.md) deliver
+timestamped markers, meter crossings, contact events and sprite entries
+through the existing typed Signal trigger. Core tests use a virtual clock.
+
 This boundary keeps CBSS useful beyond conventional controls: animation and
 video editing, music-synchronized promotion video, generative design, motion
 graphics, game UI, and later GPU scenes can share one deterministic trigger,
