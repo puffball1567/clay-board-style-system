@@ -1,6 +1,7 @@
 import std/[algorithm, os, osproc, sequtils, strutils, tempfiles]
 
 const excludedTests = [
+  "tests/audio/test_audio.nim",
   "tests/backends/test_bgfx_adapter_compile.nim",
   "tests/backends/test_bgfx_direct_pixels.nim",
   "tests/backends/test_bgfx_host_noop.nim",

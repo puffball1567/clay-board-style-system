@@ -7,7 +7,7 @@ license       = "Apache-2.0"
 srcDir        = "src"
 bin           = @["cbss_configure"]
 installDirs   = @["include", "drivers", "native", "licenses", "docs", "schema"]
-installExt    = @["nim"]
+installExt    = @["nim", "c"]
 skipDirs      = @["target"]
 
 requires "nim >= 2.2.0"

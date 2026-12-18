@@ -77,6 +77,27 @@ jobs:
       - name: Check generated contracts, public API, and discovered examples
         run: nimble ciPreflight -y
 
+  audio:
+    name: Optional audio mixer and capture
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Nim
+        uses: jiro4989/setup-nim-action@1dba098c77a0e800c96a7d92a0888ac2af26f19f # v2
+        with:
+          nim-version: '2.2.10'
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify offline PCM, streaming and silent devices under Valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y valgrind
+          sh tests/audio/run_native.sh
+
   physics:
     name: Optional physics and GUI isolation
     needs: preflight
@@ -880,6 +901,7 @@ jobs:
       - preflight
       - nim
       - nim-orc
+      - audio
       - physics
       - bgfx-contract
       - linux-atspi
