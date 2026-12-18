@@ -943,7 +943,7 @@ Required integration behavior:
 
 [Optional physics adapters](physics.md) connect application-owned Box2D,
 Jolt or custom worlds to scheduler deadlines and pose snapshots. They are
-part of the release following 0.8.0 and remain independent of the renderer.
+available in version 0.9.0 and remain independent of the renderer.
 
 CBSS does not own gameplay loops, physics solvers, map meaning, AI, sprite artwork, or
 application rules. It provides image-sequence and map-layer presentation plus
