@@ -690,6 +690,11 @@ task physicsBoxes, "Drop Box2D bodies onto a Canvas (requires box2d 0.1.1)":
   exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
   exec "nim c -r -d:release --mm:arc --path:src -d:cbssSdl3LinkMode=bundled -d:cbssRuntimeRoot=vendor/sdl3 --nimcache:nimcache/physics_boxes --out:nimcache/physics_boxes_demo examples/physics_boxes.nim"
 
+task cameraPreview, "Show an animated test pattern without opening a camera":
+  exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
+  exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
+  exec "env LD_LIBRARY_PATH=native/cosmic_text_bridge/target/release:native/image_bridge/target/release nim c -r -d:release --mm:arc --path:src --nimcache:nimcache/camera_preview_cache --out:nimcache/camera_preview examples/camera_preview.nim"
+
 task tiledGarden, "Explore a Tiled map with animated water and two layers":
   exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
   exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
