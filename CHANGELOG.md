@@ -12,6 +12,9 @@ release. Before 1.0, minor releases may contain public API changes.
 - [Optional physics adapters](docs/physics.md) for Box2D and Jolt, with a
   fixed-step clock, scheduler deadlines, pose snapshots, contact events
   and a Canvas demo. The GUI build keeps its existing dependencies.
+- [Pose interpolation](docs/physics.md#interpolate-poses-for-display) blends
+  the last two 2D or 3D snapshots between physics ticks. The Box2D demo uses
+  the interpolated transform for drawing and live bodies for picking.
 - The physics adapters support additional shapes, mass and surface properties,
   velocity, continuous forces, impulses, torque and closest-hit ray queries.
   Click a column in the demo to launch its top box.

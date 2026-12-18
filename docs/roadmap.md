@@ -1495,6 +1495,8 @@ Implemented on the development branch
 
 - Bounded fixed steps, per-tick controls, UI deadlines, pose snapshots,
   contact start and end events, and 2D Canvas placement.
+- [Display interpolation](physics.md#interpolate-poses-for-display) for
+  2D poses and 3D quaternion poses using the fixed-step clock's remainder.
 - Boxes, circles, convex 2D polygons, spheres and vertical capsules.
 - Mass, density, friction, restitution, linear and angular velocity, forces,
   acceleration, impulses, torque and closest-hit segment queries.

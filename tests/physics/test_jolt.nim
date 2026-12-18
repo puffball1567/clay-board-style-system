@@ -16,6 +16,12 @@ proc run() =
   for i in 1 .. 120:
     let frame = clock.advancePhysics(world, 16_666_667)
     doAssert frame.steps == 1 and frame.droppedContacts == 0
+    if i == 1:
+      let current = falling.physicsPose
+      let halfway = interpolatePose(start, current, 0.5)
+      doAssert current.position.y < halfway.position.y and halfway.position.y < start.position.y
+      doAssert abs(halfway.rotation[3]) > 0.999
+      doAssert falling.physicsPose == current
     for event in frame.contacts:
       if event.phase == contactStarted:
         doAssert (event.first == ground.bodyKey and event.second == falling.bodyKey) or
