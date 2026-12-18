@@ -33,6 +33,10 @@ release. Before 1.0, minor releases may contain public API changes.
 - An optional Tiled layer cache keeps one raster per visible, nonempty layer.
   Frame changes and published atlas edits update the affected cells. The
   garden demo uses the cache with SDL3 retained rendering.
+- [Physics debug drawing](docs/physics.md#debug-drawing) overlays bounded
+  Box2D and Jolt wireframes on Canvas. Press D in `nimble physicsBoxes` to
+  show collision outlines, contacts and normals. Jolt capture requires
+  the optional debug renderer build.
 
 ### Changed
 

@@ -1,4 +1,5 @@
 import std/[math, options]
+import ./debug3d
 import clay_board_style_system/physics3d
 import jolt
 import ./query_contract, ./joint_contract
@@ -42,6 +43,7 @@ proc run() =
   doAssert not ground.isAlive
 
 run()
+exerciseDebug3D()
 
 proc controls() =
   const zero = (0'f32, 0'f32, 0'f32)

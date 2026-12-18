@@ -125,6 +125,8 @@ jobs:
           export CBSS_JOLT_ROOT="$PWD/physics-deps/jolt"
           export CBSS_JOLT_LIB="$PWD/nimcache/jolt-build/libJolt.a"
           sh tools/physics/build_jolt.sh
+          export CBSS_JOLT_DEBUG_LIB="$PWD/nimcache/jolt-debug-build/libJolt.a"
+          CBSS_JOLT_DEBUG_RENDERER=1 sh tools/physics/build_jolt.sh nimcache/jolt-debug-build
           sh tests/physics/run_native.sh
 
   nim:

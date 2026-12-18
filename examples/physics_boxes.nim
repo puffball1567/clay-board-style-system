@@ -1,8 +1,8 @@
 ## Click a column to launch its top box. B lifts boxes near the floor.
-## Space drops a box, R resets and Escape exits.
+## D toggles physics diagnostics, Space drops a box, R resets and Escape exits.
 import std/[monotimes, options, os, strutils, times]
 import clay_board_style_system
-import clay_board_style_system/physics2d
+import clay_board_style_system/physics_debug2d
 import clay_board_style_system/backends/sdl3/renderer
 
 const
@@ -12,7 +12,7 @@ const
   lanes = [-1.8'f32, 0, 1.8, -0.3, 2.3, -2.5, 0.8]
 
 proc run() =
-  var window = initSdl3Renderer("CBSS Drop | Click to launch   B to bounce   Space to drop   R to reset",
+  var window = initSdl3Renderer("CBSS Drop | Click to launch   B bounce   D debug   Space drop   R reset",
     640, 400, resizable = false)
   defer: window.close()
   let world = newPhysics2D()
@@ -35,6 +35,7 @@ proc run() =
 
   reset()
   let smoke = getEnv("CBSS_PHYSICS_SMOKE") == "1"
+  var showDebug = false
   let canvas = newCanvas2D()
   let origin = vec2(320, 360)
   proc launch(pixelX: float32) =
@@ -90,6 +91,11 @@ proc run() =
       canvas.fillRect(rect(-16, -16, 32, 5), rgb(1, 0.96, 0.85))
       canvas.fillRect(rect(-16, 14, 12, 3), rim)
       canvas.restore()
+    if showDebug or (smoke and steps == 120):
+      let debug = world.capturePhysicsDebug(contacts = true)
+      let count = canvas.commands.len
+      canvas.drawPhysicsDebug(debug, origin, scale, width = 2)
+      if smoke: doAssert canvas.commands.len > count and not debug.truncated
     window.render(canvas.paintCommands(NodeId(1), rect(0, 0, 640, 400)), rgb(0.07, 0.1, 0.17))
     if smoke:
       if steps == 60: drop()
@@ -122,6 +128,8 @@ proc run() =
         of " ": drop()
         of "b":
           if not event.repeat: bounce()
+        of "d":
+          if not event.repeat: showDebug = not showDebug
         of "r": reset()
         else: continue
         break
