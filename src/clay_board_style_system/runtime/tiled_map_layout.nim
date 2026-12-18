@@ -7,6 +7,8 @@ import ./tiled_map
 const maxTiledVisibleCells* = 65_536
 
 type
+  TiledCell* = tuple[column, row: int]
+
   TiledViewport* = object
     bounds: Rect
     origin: Vec2
@@ -46,7 +48,7 @@ proc grid(m: TiledMap; layer: TiledLayer; view: TiledViewport): TiledGrid =
   result.y1 = int(clamp(ceil(y + bounds.h / result.stepY), 0.0, m.height.float64))
 
 proc cellAt*(m: TiledMap; layer: int; view: TiledViewport;
-    point: Vec2): Option[tuple[column, row: int]] =
+    point: Vec2): Option[TiledCell] =
   ## Convert a Canvas-local position to a grid cell, including empty cells.
   let g = m.grid(m.layerAt(layer), view)
   if not view.bounds.contains(point): return
@@ -61,15 +63,27 @@ proc destination*(g: TiledGrid; column, row: int): Rect =
   rect(float32(g.left + column.float64 * g.stepX),
     float32(g.top + row.float64 * g.stepY), g.stepX.float32, g.stepY.float32)
 
+proc visibleGrid*(m: TiledMap; layer: int; view: TiledViewport): TiledGrid =
+  ## Single-layer lookup for navigation without allocating the full draw plan.
+  let info = m.layerAt(layer)
+  if info.visible and info.opacity > 0:
+    result = m.grid(info, view)
+
+proc visibleCellBounds*(m: TiledMap; layer: int; view: TiledViewport;
+    cell: TiledCell): Option[Rect] =
+  ## Return the visible portion in Canvas-local coordinates, including empty cells.
+  let g = m.visibleGrid(layer, view)
+  if cell.column in g.x0 ..< g.x1 and cell.row in g.y0 ..< g.y1:
+    let bounds = view.bounds.intersection(g.destination(cell.column, cell.row))
+    if not bounds.isEmpty: result = some(bounds)
+
 proc visibleGrids*(m: TiledMap; view: TiledViewport): seq[TiledGrid] =
   if m.isNil or view.zoom <= 0:
     raise newException(ValueError, "invalid Tiled map or viewport")
   result = newSeq[TiledGrid](m.layerCount)
   var remaining = maxTiledVisibleCells
   for index in 0 ..< m.layerCount:
-    let layer = m.layerAt(index)
-    if not layer.visible or layer.opacity == 0: continue
-    let g = m.grid(layer, view)
+    let g = m.visibleGrid(index, view)
     remaining -= (g.x1 - g.x0) * (g.y1 - g.y0)
     if remaining < 0:
       raise newException(ValueError, "Tiled viewport exceeds visible cell budget")

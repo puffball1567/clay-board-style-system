@@ -27,6 +27,9 @@ release. Before 1.0, minor releases may contain public API changes.
 - An optional Tiled layer cache keeps one raster per visible, nonempty layer.
   Frame changes and published atlas edits update the affected cells. The
   garden demo uses the cache with SDL3 retained rendering.
+- [Tiled map selection](docs/tiled-maps.md#inspect-a-map-in-a-form) supports
+  clicks, arrow keys and a clipped selection overlay. Run `nimble tiledPanel`
+  to try the map and standard buttons in one form.
 
 ### Changed
 

@@ -4,7 +4,7 @@ import std/options
 import ../core/geometry
 import ./[canvas, frame_scheduler, tiled_map, tiled_map_layout]
 
-export tiled_map_layout except TiledGrid, visibleGrids, destination
+export tiled_map_layout except TiledGrid, visibleGrid, visibleGrids, destination
 
 type
   TiledDrawResult* = object

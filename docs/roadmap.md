@@ -1538,15 +1538,16 @@ Implemented on the development branch:
   and SDL3 renderers use those regions to limit repainting. Pixel-aligned
   views retain overlapping rows and columns when scrolling across tile
   boundaries. Wrapped draws reuse the same texture when the grid fits.
+- The [garden inspector](tiled-maps.md#inspect-a-map-in-a-form) supports
+  pointer selection, arrow navigation and focus traversal between the map
+  and form controls. The selection overlay follows the visible grid.
 
 Remaining work:
 
-- Pointer, keyboard and focus routing between a tiled panel and surrounding
-  controls.
 - Evaluate TMX/XML and additional map orientations after the orthogonal JSON
   path is stable.
-- Examples for animated application decoration, data-dense tiled views, game
-  HUDs, and a UI panel using a tile map as a normal visual surface.
+- Examples for animated application decoration, data-dense tiled views and
+  game HUDs.
 
 The user-facing API should remain declarative where possible. CSS-inspired
 styles describe how a surface is placed and composed; typed Nim data and
