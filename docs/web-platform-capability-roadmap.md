@@ -34,7 +34,7 @@ libraries practical.
 | Links and document navigation | native `Link` and navigation stack | Planned | In-process destinations replace browser document navigation. |
 | Canvas | first-class CBSS Canvas and 2D drawing context | Planned | Must behave as a normal CBSS box with clipping, focus, and retained rendering. |
 | SVG/vector drawing | paths, fills, strokes, images, and text through Canvas | Planned | SVG text parsing is not required; vector capabilities are exposed as typed APIs. |
-| Image, video, and camera elements | native media/image surfaces | Planned | Decoding and device access use dedicated adapters or packages. |
+| Image, video, and camera elements | native media/image surfaces | In progress | [Camera previews](camera-preview.md) and decoder-supplied RGBA frames use Canvas. |
 | Drag and drop | existing synthetic lifecycle plus typed payloads, previews, automatic scrolling, accessibility, and native drop adapters | Runtime / Planned | Basic pointer events exist. The complete platform primitive is planned; browser `DataTransfer` compatibility is not a goal. |
 | Clipboard | typed clipboard actions and platform adapters | In progress | Clipboard policy remains explicit and local to the application. |
 | Browser document parser | HTML parser and document mutation API | No plan | Nim source constructs the UI directly. |
@@ -87,7 +87,7 @@ browser.
 | Pen, touch, pressure, tilt, rotation, eraser, and proximity | Planned | Values remain capability-gated because hardware and OS support vary. |
 | Sprite animation, tile maps, and Tiled-exported map rendering | Planned | Optional SDL-native modules share CBSS renderer, resource, input, and frame lifecycles. |
 | SDL3 GPU Canvas | Planned | GPU workloads remain inside Canvas and do not create a second interpretation of ordinary styles. |
-| Camera, video, and audio surfaces | Planned | Media adapters have explicit resource and permission lifecycles. |
+| Camera, video, and audio surfaces | In progress | [Camera and video preview](camera-preview.md) supports explicit device and permission lifecycles. Audio remains planned. |
 | External renderer surfaces | Planned | A versioned `ExternalSurface` contract supports Canvas composition without coupling CBSS to a particular renderer. |
 | C ABI | Runtime | Other languages can construct and control CBSS through stable opaque handles. Tree, style, events, focus, Canvas, frame requests, named-keyframe registration, monotonic motion advancement, dirty domains, deadlines, reduced motion, and lifecycle payloads are available. Foreign-language convenience wrappers and paint-command span patching remain later work. |
 | Native accessibility bridges | Planned | Export the semantic/focus model through the relevant OS accessibility system. |

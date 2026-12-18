@@ -1556,7 +1556,7 @@ simulation, save state, and map semantics remain application responsibilities.
 
 ## Camera And Audio Media Capability
 
-Status: `Planned`
+Status: `In progress`
 
 CBSS should make camera previews, media visualization, and sound usable in the
 same native application without treating them as browser-only features. Media
@@ -1566,18 +1566,15 @@ business policy.
 
 ### Camera And Video Input
 
-Planned work:
+The [camera and video preview](camera-preview.md) accepts timestamped RGBA
+frames on a normal Canvas. The optional SDL3 provider enumerates cameras and
+formats and starts a selected device only after an explicit request. It
+reports permission and disconnection state. Same-size frames reuse the
+raster and invalidate the mounted view for paint.
 
-- A camera/video-input surface whose preview is a normal CBSS layout
-  participant, with sizing, clipping, opacity, transform, stacking, and input
-  behavior consistent with Canvas and image surfaces.
-- Explicit device enumeration, selection, permissions, lifecycle, format,
-  frame-rate, resize, and error reporting through platform adapters.
-- Frame delivery to Canvas or GPU Canvas for effects, overlays, computer
-  vision, recording integrations, and visualization without copying unrelated
-  UI layers.
-- Clear consent boundaries: CBSS never opens a camera implicitly, and the
-  application owns user intent, persistence, upload, and recording policy.
+Tests cover a custom provider, empty enumeration, padded SDL rows, resizing
+and independent Canvas invalidation. Physical camera and platform permission
+checks remain open. Applications own recording, upload and retention.
 
 ### Audio
 
