@@ -10,6 +10,40 @@ or left stick to pan, south to toggle the layer and east to exit.
 The [demo](../examples/tiled_map_demo.nim) builds its atlas in memory and
 embeds [garden.tmj](../examples/assets/garden.tmj) at compile time.
 
+## Inspect a map in a form
+
+Run `nimble tiledPanel` to open the [garden inspector](../examples/tiled_panel.nim).
+Click a plot and move the selection with the arrow keys. Tab moves to the
+layer and selection buttons. Enter activates the focused button. Shift+Tab
+moves back to the map. This view samples the terrain at time zero.
+
+![The garden inspector with the map focused above two buttons](tiled-panel.png)
+
+Import `clay_board_style_system/runtime/tiled_map_input` alongside the drawing
+modules. Make the Canvas node focusable and pass its local input to
+`selectTiledCell`. Keep the selection in the application so it can also drive
+a label, property editor or overlay.
+
+```nim
+var selected = none(TiledCell)
+scene.node.setFocusable()
+scene.canvas.onInput = proc(canvas: Canvas2D; input: RenderSurfaceInput): bool =
+  let previous = selected
+  result = m.selectTiledCell(0, view, selected, input)
+  if previous != selected:
+    canvas.clear()
+    canvas.drawTiledMap(m, view)
+    let bounds = m.visibleCellBounds(0, view, selected.get)
+    if bounds.isSome:
+      canvas.strokeRect(bounds.get, rgb(1, 1, 1), 2)
+```
+
+Only clicks inside the visible grid and unmodified arrows are consumed.
+Arrows start at the first visible cell when the old selection is offscreen
+and stop at the viewport edges. The returned bounds use the same zoom,
+layer offsets and clipping as drawing. Empty cells can be selected. Hidden
+or fully transparent layers do not accept selection.
+
 ## Draw a map
 
 Import the two opt-in modules. Parse the JSON once and bind each tileset's

@@ -695,6 +695,11 @@ task tiledGarden, "Explore a Tiled map with animated water and two layers":
   exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
   exec "env LD_LIBRARY_PATH=native/cosmic_text_bridge/target/release:native/image_bridge/target/release nim c -r -d:release --mm:arc --path:src --nimcache:nimcache/tiled_garden --out:nimcache/tiled_map_demo examples/tiled_map_demo.nim"
 
+task tiledPanel, "Inspect a Tiled map alongside form controls":
+  exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
+  exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
+  exec "env LD_LIBRARY_PATH=native/cosmic_text_bridge/target/release:native/image_bridge/target/release nim c -r -d:release --mm:arc --path:src --nimcache:nimcache/tiled_panel --out:nimcache/tiled_panel_demo examples/tiled_panel.nim"
+
 task v08Studio, "Explore color filters, pixel editing and animated curves":
   exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
   exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
