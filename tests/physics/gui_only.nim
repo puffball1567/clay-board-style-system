@@ -1,6 +1,9 @@
 ## This probe must build with no optional physics imports or installed bindings.
 import clay_board_style_system
 static:
+  doAssert not declared(newAudioMixer)
+  doAssert not declared(newAudioCapture)
+  doAssert not declared(newSdl3CameraInput)
   doAssert not declared(capturePhysicsDebug)
   doAssert not declared(drawPhysicsDebug)
   doAssert not declared(newPhysics2D)

@@ -72,4 +72,23 @@ suite "Tiled panel selection":
     check driver.press("ArrowDown")
     check "Column 1 " in panel.status.text
 
+  test "gamepad navigates plots, activates the layer button and returns to the map":
+    let panel = buildGardenPanel()
+    let driver = initCbssTestDriver(panel.ui, size(panelWidth, panelHeight))
+    var nav: GamepadNavigation
+    template pressPad(value: GamepadButton): bool =
+      panel.ui.dispatchGamepad(driver.input, nav,
+        GamepadEvent(kind: gekButtonDown, id: 1, button: value))
+    check pressPad(gbDpadRight)
+    check pressPad(gbDpadRight)
+    check "Column 2 " in panel.status.text
+    check pressPad(gbRightShoulder)
+    check driver.focusedTarget == some(panel.toggle.container.nodeId)
+    check pressPad(gbSouth)
+    check panel.toggle.state.label == "Show garden layer"
+    check pressPad(gbLeftShoulder)
+    check driver.focusedTarget == some(panel.scene.node.nodeId)
+    check pressPad(gbDpadDown)
+    check "Row 2" in panel.status.text
+
 resetOutputFormatters()

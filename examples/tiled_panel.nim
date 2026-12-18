@@ -97,4 +97,4 @@ proc buildGardenPanel*(): GardenPanel =
 when isMainModule:
   import clay_board_style_system/backends/sdl3/form_window
   buildGardenPanel().ui.runFormWindow("Garden inspector", panelWidth, panelHeight,
-    resizable = false)
+    resizable = false, gamepads = true)

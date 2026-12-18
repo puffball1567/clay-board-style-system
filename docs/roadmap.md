@@ -1505,8 +1505,8 @@ Implemented on the development branch
 - [Distance joints and springs](physics.md#distance-joints-and-springs)
   with centre or world-space attachments and live frequency and damping
   changes in both engines.
-
-Remaining physics work for 0.9 includes interpolated poses and debug drawing.
+- [Debug drawing](physics.md#debug-drawing) captures bounded wireframes for
+  Canvas, Box2D contact normals and optional Jolt velocity lines.
 
 The native test target is Linux x86-64 with both ARC and ORC. Gameplay,
 engine-specific simulation features and 3D rendering
@@ -2341,12 +2341,14 @@ described in the [release notes](../CHANGELOG.md#080---2026-12-14).
 The following numbers are provisional planning targets.
 
 - **Version 0.9** focuses on games and multimedia alongside ordinary UI.
-  Sprite playback, orthogonal Tiled maps, tile caching and the first
-  [physics adapters](physics.md) are on the development branch.
-  [SDL3 gamepads](gamepads.md) support form navigation, modal focus,
-  raw Canvas input and optional feedback. Remaining work includes expanded
-  physics support, mixed tile-map panels, camera/video surfaces, audio and
-  media/game Cue adapters.
+  The 0.9 integration includes sprite playback, [Tiled panels](tiled-maps.md),
+  [Box2D and Jolt](physics.md) with joints, interpolated poses and debug
+  drawing, [gamepad navigation and Canvas input](gamepads.md),
+  [camera previews](camera-preview.md), [audio mixing and capture](audio.md)
+  and [media and game Cue triggers](cue-occurrences.md).
+  Automated input and media checks use virtual or silent devices. Physical
+  controllers, cameras, microphones and output devices need separate hardware
+  checks. Integration and release are tracked independently.
 - **Version 0.10** covers touch and expressive input, gesture arbitration,
   tablet workflows and integration with application controls.
 - **Version 1.0** targets API and ABI stability, cross-language coverage,
@@ -2366,7 +2368,7 @@ and procedural-geometry authoring, materials and lights, frame submission, and
 coordinate conversion and picking for tools. It should reuse the existing
 Canvas/RenderSurface placement, input routing, clipping, frame scheduling, and
 bgfx host contracts. The camera here is a 3D viewpoint, separate from the
-camera/video-input capability planned for Version 0.9.
+[camera/video input](camera-preview.md) introduced for Version 0.9.
 
 This is an opt-in foundation, not a mandatory 3D engine. Applications or
 specialized libraries still own modeling workflows, asset pipelines, physics,

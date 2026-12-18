@@ -27,6 +27,8 @@ release. Before 1.0, minor releases may contain public API changes.
 - Box2D and Jolt support [distance joints and springs](docs/physics.md#distance-joints-and-springs).
   Attach bodies at their centres or at world-space points and change the
   frequency and damping during simulation.
+- [Media and game Cue triggers](docs/cue-occurrences.md) for timeline
+  markers, meter thresholds, physics contacts and sprite-frame entries.
 - Motion Scene sprites now support per-frame durations, finite and continuous
   playback, pause and resume, and optional frame-entry events. The opt-in
   player schedules wake-ups at frame boundaries.
@@ -45,6 +47,9 @@ release. Before 1.0, minor releases may contain public API changes.
   Box2D and Jolt wireframes on Canvas. Press D in `nimble physicsBoxes` to
   show collision outlines, contacts and normals. Jolt capture requires
   the optional debug renderer build.
+- [Tiled map selection](docs/tiled-maps.md#inspect-a-map-in-a-form) supports
+  clicks, arrow keys and a clipped selection overlay. Run `nimble tiledPanel`
+  to try the map and standard buttons in one form.
 
 ### Changed
 

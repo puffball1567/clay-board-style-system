@@ -15,7 +15,9 @@ embeds [garden.tmj](../examples/assets/garden.tmj) at compile time.
 Run `nimble tiledPanel` to open the [garden inspector](../examples/tiled_panel.nim).
 Click a plot and move the selection with the arrow keys. Tab moves to the
 layer and selection buttons. Enter activates the focused button. Shift+Tab
-moves back to the map. This view samples the terrain at time zero.
+moves back to the map. The d-pad and left stick move the selection,
+the shoulders move focus and the south button activates a focused control.
+This view samples the terrain at time zero.
 
 ![The garden inspector with the map focused above two buttons](tiled-panel.png)
 

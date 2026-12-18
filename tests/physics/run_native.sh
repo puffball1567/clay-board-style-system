@@ -11,9 +11,9 @@ echo "Checking the default GUI binary"
 nim c -r --hints:off --path:src --nimcache:"$work/gui" --out:"$work/probe" tests/physics/gui_only.nim
 nm -C "$work/probe" > "$work/symbols"
 readelf -d "$work/probe" >> "$work/symbols"
-if grep -Ei 'b2CreateWorld|JPH::|libJolt|libbox2d|box2d\.nim|/physics(2d|3d|_layers|_debug(2d|3d)?)?\.nim' \
+if grep -Ei 'ma_engine_init|cbss_mixer_open|audio_bridge.c|b2CreateWorld|JPH::|libJolt|libbox2d|box2d\.nim|/physics(2d|3d|_layers|_debug(2d|3d)?)?\.nim' \
     "$work/symbols" "$work/gui/"*.json; then
-  echo "Unexpected physics dependency in the default GUI build" >&2
+  echo "Unexpected audio or physics dependency in the default GUI build" >&2
   exit 1
 fi
 

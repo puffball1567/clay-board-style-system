@@ -87,7 +87,7 @@ browser.
 | Pen, touch, pressure, tilt, rotation, eraser, and proximity | Planned | Values remain capability-gated because hardware and OS support vary. |
 | Sprite animation, tile maps, and Tiled-exported map rendering | Planned | Optional SDL-native modules share CBSS renderer, resource, input, and frame lifecycles. |
 | SDL3 GPU Canvas | Planned | GPU workloads remain inside Canvas and do not create a second interpretation of ordinary styles. |
-| Camera, video, and audio surfaces | In progress | [Camera and video preview](camera-preview.md) supports explicit device and permission lifecycles. Audio remains planned. |
+| Camera, video, and audio surfaces | In progress | [Camera and video preview](camera-preview.md) supports explicit device and permission lifecycles. [Audio](audio.md) supports offline and device mixing, streaming and bounded capture. |
 | External renderer surfaces | Planned | A versioned `ExternalSurface` contract supports Canvas composition without coupling CBSS to a particular renderer. |
 | C ABI | Runtime | Other languages can construct and control CBSS through stable opaque handles. Tree, style, events, focus, Canvas, frame requests, named-keyframe registration, monotonic motion advancement, dirty domains, deadlines, reduced motion, and lifecycle payloads are available. Foreign-language convenience wrappers and paint-command span patching remain later work. |
 | Native accessibility bridges | Planned | Export the semantic/focus model through the relevant OS accessibility system. |

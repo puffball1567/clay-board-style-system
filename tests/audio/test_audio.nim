@@ -1,5 +1,6 @@
 import std/[os, tempfiles, unittest]
 import clay_board_style_system/audio
+import clay_board_style_system/runtime/[cue_media, signal]
 
 proc testWave(): string =
   # Four signed 16-bit stereo frames at 48 kHz.
@@ -28,6 +29,24 @@ suite "optional audio":
     check not voice.isOpen
     expect AudioError: voice.play()
     voice.close()
+
+  test "media markers share the playback clock across a delayed UI tick":
+    let mixer = newAudioMixer()
+    defer: mixer.close()
+    let track = newMediaMarkers([
+      MediaMarker[string](position: 1, value: "intro"),
+      MediaMarker[string](position: 4, value: "hit")])
+    var seen: seq[string]
+    let sub = track.occurrences.subscribe(proc(marker: MediaMarker[string]) =
+      seen.add marker.value)
+    defer: discard track.occurrences.unsubscribe(sub)
+    let sound = mixer.newSound([0.5'f32, 0.5])
+    sound.play(atFrame = 4)
+    var samples: array[12, float32]
+    mixer.mixInto(samples)
+    check track.advanceTo(mixer.frameClock.int64) == 2
+    check samples[8] == 0.5 and seen == @["intro", "hit"]
+    check track.advanceTo(mixer.frameClock.int64) == 0
 
   test "independent group gain, pan, looping and pause":
     let mixer = newAudioMixer()
