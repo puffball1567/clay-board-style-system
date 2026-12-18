@@ -7,6 +7,8 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-18
+
 ### Added
 
 - [Gamepad input](docs/gamepads.md) for SDL3 forms and Canvas. Navigate

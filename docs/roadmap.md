@@ -1484,14 +1484,14 @@ thread/snapshot boundary, interaction model, batching rules, and separate 3D
 integration boundary are specified in
 [render-surface-roadmap.md](render-surface-roadmap.md#complex-game-frontend-architecture).
 
-### Optional Physics In The Current Development Cycle
+### Optional Physics In Version 0.9
 
-The release following 0.8.0 includes [optional physics adapters](physics.md).
+Version 0.9.0 includes [optional physics adapters](physics.md).
 Box2D is the standard 2D choice and Jolt via joltnim is the standard 3D
 choice. Each has its own import. Applications can use the shared clock and
 pose types with a different engine, or omit physics entirely.
 
-Implemented on the development branch
+Available in 0.9.0
 
 - Bounded fixed steps, per-tick controls, UI deadlines, pose snapshots,
   contact start and end events, and 2D Canvas placement.
@@ -1525,7 +1525,7 @@ bundle Tiled itself: its visual-surface module reads the needed subset of a
 Tiled-exported JSON map, operates on that map data, and draws it through the
 shared SDL/Canvas path.
 
-Implemented on the development branch:
+Available in 0.9.0
 
 - [Duration-based sprite playback](motion-scene.md#duration-based-sprite-playback)
   uses retained Motion Scene atlas regions. Clips support per-frame durations,
@@ -2338,17 +2338,18 @@ languages. The complete terminology and boundary design is in
 Version 0.7.0 shipped the [visual rendering foundation](#version-07-visual-rendering-release-scope).
 Version 0.8.0 expanded GPU rendering, Canvas and Motion Scene support as
 described in the [release notes](../CHANGELOG.md#080---2026-12-14).
+Version 0.9.0 brings games and multimedia into native forms. The
+[release](../CHANGELOG.md#090---2026-12-18) includes sprite playback,
+[Tiled panels](tiled-maps.md), [Box2D and Jolt](physics.md) with joints,
+interpolated poses and debug drawing, [gamepad navigation and Canvas
+input](gamepads.md), [camera previews](camera-preview.md),
+[audio mixing and capture](audio.md) and [media and game Cue
+triggers](cue-occurrences.md). Automated checks cover CBSS input routing,
+frame handling and audio processing with virtual devices, simulated frames
+and silent audio. Device-specific compatibility requires separate testing.
+
 The following numbers are provisional planning targets.
 
-- **Version 0.9** focuses on games and multimedia alongside ordinary UI.
-  The 0.9 integration includes sprite playback, [Tiled panels](tiled-maps.md),
-  [Box2D and Jolt](physics.md) with joints, interpolated poses and debug
-  drawing, [gamepad navigation and Canvas input](gamepads.md),
-  [camera previews](camera-preview.md), [audio mixing and capture](audio.md)
-  and [media and game Cue triggers](cue-occurrences.md).
-  Automated input and media checks use virtual or silent devices. Physical
-  controllers, cameras, microphones and output devices need separate hardware
-  checks. Integration and release are tracked independently.
 - **Version 0.10** covers touch and expressive input, gesture arbitration,
   tablet workflows and integration with application controls.
 - **Version 1.0** targets API and ABI stability, cross-language coverage,
