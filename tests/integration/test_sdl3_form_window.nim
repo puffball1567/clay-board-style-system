@@ -3,7 +3,7 @@ import std/[options, os, unittest]
 import clay_board_style_system
 import clay_board_style_system/backends/sdl3/[form_window, renderer]
 import clay_board_style_system/vendor/sdl3
-import ../../examples/first_form
+import ../../examples/[first_form, touch_canvas]
 
 # This file runs in its own test process. Exercise the real SDL queue and
 # software renderer without opening a desktop window or contacting an IME.
@@ -241,6 +241,42 @@ suite "SDL3 form window":
     check abs(gestures[0].scale - 2) < 1e-8
     check abs(gestures[0].rotation - 1.57079632679) < 1e-8
     check gestures[1].phase == tgpCancel
+
+  test "touch Canvas demo responds to keys and keeps Tab and Enter for the form":
+    let demo = buildTouchCanvas()
+    var transforms: seq[Affine2D]
+    proc observe(event: Sdl3Event) =
+      if event.kind != sekKeyDown:
+        return
+      var current = identityAffine2D()
+      for command in demo.view.canvas.commands:
+        if command.kind == cckPushTransform:
+          current = command.transform
+      transforms.add current
+
+    proc exercise(layout: LayoutResult; frame: Sdl3CapturedFrame): bool =
+      key(0x4000004f'u32, 1) # Right
+      key(122, 2) # Z
+      key(113, 3) # Q
+      key(9, 4) # Tab to Reset view
+      key(101, 5) # E must leave the Canvas unchanged while the button has focus.
+      key(13, 6) # Enter on Reset view
+      key(9, 7, shift = true)
+      key(0x40000050'u32, 8) # Left, back on the Canvas
+      finish()
+      false
+
+    demo.ui.runFormWindow("Touch Canvas keyboard", 480, 442,
+      afterEvent = observe, captureFirstFrame = exercise)
+    require transforms.len == 8
+    check transforms[0].tx == 16
+    check abs(transforms[1].m11 - 1.15) < 1e-5
+    check transforms[2].m12 < 0
+    check transforms[3] == transforms[2]
+    check transforms[4] == transforms[3]
+    check transforms[5] == identityAffine2D()
+    check transforms[6] == identityAffine2D()
+    check transforms[7].tx == -16
 
 # Release unittest's global console formatter before the Valgrind exit check.
 resetOutputFormatters()

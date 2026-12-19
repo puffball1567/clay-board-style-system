@@ -2643,8 +2643,10 @@ Additional fingers retain their initial targets and deliver raw samples
 without changing focus or triggering clicks. A contact identifies both the
 SDL touch source and the finger within it.
 
-Try `nimble touchCanvas` on a touchscreen. `Canvas2D.onTouchGesture` opts in
-to pan, pinch and rotation. The callback reports window-space centers,
+Run `nimble touchCanvas` to try pan, pinch and rotation. Use the keyboard
+arrows to move, Z/X to zoom and Q/E to rotate. Tab moves focus to Reset view.
+Press Enter to reset and Shift+Tab to return to Canvas.
+`Canvas2D.onTouchGesture` reports window-space centers,
 displacement, scale, angle and begin, update, end or cancellation. The
 recognizer is scoped to each mounted surface. Raw samples remain available to
 the Canvas input callback.
