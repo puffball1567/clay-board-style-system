@@ -2643,6 +2643,12 @@ Additional fingers retain their initial targets and deliver raw samples
 without changing focus or triggering clicks. A contact identifies both the
 SDL touch source and the finger within it.
 
+Try `nimble touchCanvas` on a touchscreen. `Canvas2D.onTouchGesture` opts in
+to pan, pinch and rotation. The callback reports window-space centers,
+displacement, scale, angle and begin, update, end or cancellation. The
+recognizer is scoped to each mounted surface. Raw samples remain available to
+the Canvas input callback.
+
 ### Official Platform Primitive Candidates
 
 CBSS may provide more than the smallest paint and event mechanisms when a

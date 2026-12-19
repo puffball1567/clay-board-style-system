@@ -210,5 +210,37 @@ suite "SDL3 form window":
     check samples == @[(iekTouchStart, 2'u64, false), (iekTouchMove, 2'u64, true),
       (iekTouchCancel, 2'u64, true)]
 
+  test "Canvas recognizes two SDL fingers and cancels the transform on blur":
+    let ui = initUiRoot()
+    let surface = ui.canvas(newCanvas2D(), uiStyle([width(160), height(160)]))
+    var gestures: seq[TouchGesture]
+    surface.canvas.onTouchGesture = proc(canvas: Canvas2D; gesture: TouchGesture) =
+      gestures.add gesture
+
+    proc finger(kind: SDL_EventType; id: uint64; x, y: float32) =
+      var event: SDL_Event
+      event.tfinger = SDL_TouchFingerEvent(
+        `type`: kind, touchID: 1, fingerID: cast[SDL_FingerID](id),
+        x: x, y: y, pressure: 0.75)
+      push(event)
+
+    proc exercise(layout: LayoutResult; frame: Sdl3CapturedFrame): bool =
+      finger(SDL_EVENT_FINGER_DOWN, 1, 0.25, 0.25)
+      finger(SDL_EVENT_FINGER_DOWN, 2, 0.50, 0.25)
+      finger(SDL_EVENT_FINGER_MOTION, 2, 0.25, 0.75)
+      var event: SDL_Event
+      event.window = SDL_WindowEvent(`type`: SDL_EVENT_WINDOW_FOCUS_LOST)
+      push(event)
+      finish()
+      false
+
+    ui.runFormWindow("Pinch", 160, 160, captureFirstFrame = exercise)
+    require gestures.len == 2
+    check gestures[0].kind == tgTransform and gestures[0].phase == tgpBegin
+    check gestures[0].center == vec2(40, 80)
+    check abs(gestures[0].scale - 2) < 1e-8
+    check abs(gestures[0].rotation - 1.57079632679) < 1e-8
+    check gestures[1].phase == tgpCancel
+
 # Release unittest's global console formatter before the Valgrind exit check.
 resetOutputFormatters()
