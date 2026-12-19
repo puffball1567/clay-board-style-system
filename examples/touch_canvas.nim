@@ -38,7 +38,8 @@ proc run() =
     canvas.fillRect(rect(163, 245, 66, 5), blue)
     canvas.restore()
 
-  let drawing = view.canvas
+  # The mounted view and UiRoot own the Canvas throughout this form's lifetime.
+  let drawing {.cursor.} = view.canvas
   drawing.onTouchGesture = proc(canvas: Canvas2D; gesture: TouchGesture) =
     if gesture.phase == tgpCancel:
       return
