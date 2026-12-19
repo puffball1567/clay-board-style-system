@@ -67,4 +67,56 @@ suite "continuous touch gestures":
     check gesture.feedAt(tgsCancel, 2, NaN.float32, 0).get.phase == tgpCancel
     check gesture.feedAt(tgsMove, 1, 20, 20).isNone
 
+  test "a second nearby tap from the same device emits one double tap":
+    var gesture = initTouchGestureRecognizer(doubleTapIntervalNs = 100)
+    discard gesture.feedAt(tgsDown, 1, 10, 20, 10)
+    let first = gesture.feedAt(tgsUp, 1, 11, 20, 20).get
+    check first.kind == tgTap and first.phase == tgpEnd
+    check first.center == vec2(11, 20)
+    discard gesture.feedAt(tgsDown, 2, 12, 20, 30)
+    check gesture.feedAt(tgsUp, 2, 12, 20, 40).get.kind == tgDoubleTap
+    discard gesture.feedAt(tgsDown, 3, 12, 20, 50)
+    check gesture.feedAt(tgsUp, 3, 12, 20, 55).get.kind == tgTap
+    discard gesture.feedAt(tgsDown, 4, 12, 20, 60, device = 2)
+    check gesture.feedAt(tgsUp, 4, 12, 20, 65, device = 2).get.kind == tgTap
+    discard gesture.feedAt(tgsDown, 5, 40, 20, 70, device = 2)
+    check gesture.feedAt(tgsUp, 5, 40, 20, 75, device = 2).get.kind == tgTap
+    discard gesture.feedAt(tgsDown, 6, 40, 20, 176, device = 2)
+    check gesture.feedAt(tgsUp, 6, 40, 20, 181, device = 2).get.kind == tgTap
+
+  test "a timer fires a long press once before release":
+    var gesture = initTouchGestureRecognizer(longPressDelayNs = 50)
+    discard gesture.feedAt(tgsDown, 1, 10, 20, 100)
+    discard gesture.feedAt(tgsMove, 1, 11, 22, 120)
+    check gesture.nextLongPressDeadline == some(150'u64)
+    check gesture.advanceTouchTime(149).isNone
+    let held = gesture.advanceTouchTime(160).get
+    check held.kind == tgLongPress and held.timestamp == 150
+    check held.center == vec2(11, 22)
+    check gesture.nextLongPressDeadline.isNone
+    check gesture.advanceTouchTime(170).isNone
+    check gesture.feedAt(tgsMove, 1, 80, 22, 175).isNone
+    check gesture.feedAt(tgsUp, 1, 80, 22, 180).isNone
+    discard gesture.feedAt(tgsDown, 2, 10, 20, 200)
+    let released = gesture.feedAt(tgsUp, 2, 10, 20, 251).get
+    check released.kind == tgLongPress and released.timestamp == 250
+
+  test "movement, another finger, and cancellation disarm long press":
+    var gesture = initTouchGestureRecognizer(longPressDelayNs = 50)
+    discard gesture.feedAt(tgsDown, 1, 10, 20, 100)
+    check gesture.feedAt(tgsMove, 1, 17, 20, 110).get.kind == tgPan
+    check gesture.nextLongPressDeadline.isNone
+    check gesture.advanceTouchTime(150).isNone
+    check gesture.feedAt(tgsUp, 1, 10, 20, 155).get.kind == tgPan
+    discard gesture.feedAt(tgsDown, 1, 10, 20, 200)
+    discard gesture.feedAt(tgsDown, 2, 20, 20, 225)
+    check gesture.nextLongPressDeadline.isNone
+    check gesture.feedAt(tgsUp, 2, 20, 20, 245).isNone
+    check gesture.advanceTouchTime(275).isNone
+    check gesture.feedAt(tgsUp, 1, 10, 20, 280).isNone
+    discard gesture.feedAt(tgsDown, 3, 10, 20, 300)
+    check gesture.feedAt(tgsCancel, 3, 10, 20, 330).isNone
+    check gesture.nextLongPressDeadline.isNone
+    check gesture.advanceTouchTime(400).isNone
+
 resetOutputFormatters()

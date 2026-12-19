@@ -9,6 +9,7 @@ import ../../input/events
 import ../../layout/[layout, scroll_state]
 import ../../runtime/[focus, gamepad_navigation, render_surface, text_focus, ui_root]
 import ../../text/[cosmic_text_engine, font_registry, text_engine]
+import ../../vendor/sdl3
 import ./[renderer, text_event_guard]
 
 type
@@ -154,6 +155,7 @@ proc runFormWindow*(
   discard ui.reconcileFocus(state.interaction)
   var capture = not captureFirstFrame.isNil
   while true:
+    ui.pumpSurfaceInputDeadlines(SDL3.getTicksNS())
     let viewport = renderer.windowSize()
     discard ui.takeFrameRequest()
     discard ui.consumeInvalidation()
@@ -190,8 +192,17 @@ proc runFormWindow*(
         return
 
     var event: Sdl3Event
+    var timeout = -1
     if ui.surfaces.needsSurfaceFrame() or ui.hasPendingInvalidation():
-      let timeout = max(0, 17 - int((getMonoTime() - now).inMilliseconds))
+      timeout = max(0, 17 - int((getMonoTime() - now).inMilliseconds))
+    let inputDeadline = ui.surfaces.nextSurfaceInputDeadline()
+    if inputDeadline.isSome:
+      let ticks = SDL3.getTicksNS()
+      let remaining = if inputDeadline.get > ticks: inputDeadline.get - ticks else: 0'u64
+      let waitMs = remaining div 1_000_000 + uint64(remaining mod 1_000_000 != 0)
+      let inputTimeout = min(waitMs, int32.high.uint64).int
+      timeout = if timeout < 0: inputTimeout else: min(timeout, inputTimeout)
+    if timeout >= 0:
       if not renderer.waitEventTimeout(event, timeout):
         continue
     elif not renderer.waitEvent(event):

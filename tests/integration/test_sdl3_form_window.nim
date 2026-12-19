@@ -210,7 +210,7 @@ suite "SDL3 form window":
     check samples == @[(iekTouchStart, 2'u64, false), (iekTouchMove, 2'u64, true),
       (iekTouchCancel, 2'u64, true)]
 
-  test "Canvas recognizes two SDL fingers and cancels the transform on blur":
+  test "Canvas recognizes SDL taps and cancels a two-finger transform on blur":
     let ui = initUiRoot()
     let surface = ui.canvas(newCanvas2D(), uiStyle([width(160), height(160)]))
     var gestures: seq[TouchGesture]
@@ -225,6 +225,10 @@ suite "SDL3 form window":
       push(event)
 
     proc exercise(layout: LayoutResult; frame: Sdl3CapturedFrame): bool =
+      finger(SDL_EVENT_FINGER_DOWN, 3, 0.25, 0.25)
+      finger(SDL_EVENT_FINGER_UP, 3, 0.25, 0.25)
+      finger(SDL_EVENT_FINGER_DOWN, 4, 0.25, 0.25)
+      finger(SDL_EVENT_FINGER_UP, 4, 0.25, 0.25)
       finger(SDL_EVENT_FINGER_DOWN, 1, 0.25, 0.25)
       finger(SDL_EVENT_FINGER_DOWN, 2, 0.50, 0.25)
       finger(SDL_EVENT_FINGER_MOTION, 2, 0.25, 0.75)
@@ -235,12 +239,14 @@ suite "SDL3 form window":
       false
 
     ui.runFormWindow("Pinch", 160, 160, captureFirstFrame = exercise)
-    require gestures.len == 2
-    check gestures[0].kind == tgTransform and gestures[0].phase == tgpBegin
-    check gestures[0].center == vec2(40, 80)
-    check abs(gestures[0].scale - 2) < 1e-8
-    check abs(gestures[0].rotation - 1.57079632679) < 1e-8
-    check gestures[1].phase == tgpCancel
+    require gestures.len == 4
+    check gestures[0].kind == tgTap
+    check gestures[1].kind == tgDoubleTap
+    check gestures[2].kind == tgTransform and gestures[2].phase == tgpBegin
+    check gestures[2].center == vec2(40, 80)
+    check abs(gestures[2].scale - 2) < 1e-8
+    check abs(gestures[2].rotation - 1.57079632679) < 1e-8
+    check gestures[3].phase == tgpCancel
 
   test "touch Canvas demo responds to keys and keeps Tab and Enter for the form":
     let demo = buildTouchCanvas()
@@ -277,6 +283,40 @@ suite "SDL3 form window":
     check transforms[5] == identityAffine2D()
     check transforms[6] == identityAffine2D()
     check transforms[7].tx == -16
+
+  test "SDL3 wakes an otherwise idle Canvas for a long press":
+    let ui = initUiRoot()
+    let surface = ui.canvas(newCanvas2D(), uiStyle([width(160), height(160)]))
+    var timer: SDL_TimerID
+    var held: Option[TouchGesture]
+    var startedAt = 0'u64
+    proc stopTest(data: pointer; id: SDL_TimerID; delay: uint32): uint32 {.cdecl.} =
+      var quitEvent: SDL_Event
+      quitEvent.`type` = uint32(SDL_EVENT_QUIT)
+      discard SDL3.pushEvent(addr quitEvent)
+      0
+    surface.canvas.onTouchGesture = proc(canvas: Canvas2D; gesture: TouchGesture) =
+      if gesture.kind == tgLongPress:
+        held = some(gesture)
+        discard SDL3.removeTimer(timer)
+        finish()
+    proc observe(event: Sdl3Event) =
+      if event.kind == sekTouchStart:
+        startedAt = event.timestamp
+    proc exercise(layout: LayoutResult; frame: Sdl3CapturedFrame): bool =
+      timer = SDL3.addTimer(2500, stopTest, nil)
+      doAssert timer != 0
+      var event: SDL_Event
+      event.tfinger = SDL_TouchFingerEvent(
+        `type`: SDL_EVENT_FINGER_DOWN, touchID: 1, fingerID: 1,
+        x: 0.25, y: 0.25, pressure: 0.75)
+      push(event)
+      false
+    ui.runFormWindow("Long press", 160, 160, afterEvent = observe,
+      captureFirstFrame = exercise)
+    require held.isSome
+    check held.get.center == vec2(40, 40)
+    check held.get.timestamp == startedAt + defaultLongPressDelayNs
 
 # Release unittest's global console formatter before the Valgrind exit check.
 resetOutputFormatters()

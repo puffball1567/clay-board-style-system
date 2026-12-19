@@ -103,7 +103,7 @@ type
     onGamepad*: proc(canvas: Canvas2D; event: GamepadEvent): bool {.closure.}
     onInput*: proc(canvas: Canvas2D; event: RenderSurfaceInput): bool {.closure.}
     onTouchGesture*: proc(canvas: Canvas2D; event: TouchGesture) {.closure.}
-      ## Opt in to one-finger pan and two-finger pinch/rotation on this surface.
+      ## Opt in to tap, long press, pan and two-finger pinch/rotation.
     onFrame*: proc(canvas: Canvas2D; frame: RenderSurfaceFrame): RenderSurfaceFrameResult {.closure.}
     nextFrameObserverId: uint64
     frameObservers: seq[CanvasFrameObserverBinding]
@@ -828,6 +828,8 @@ proc renderSurfaceDescriptor*(
       onGamepad: proc(event: GamepadEvent): bool =
         not canvas.onGamepad.isNil and canvas.onGamepad(canvas, event),
       onInput: proc(event: RenderSurfaceInput): bool =
+        if event.event.kind == iekBlur:
+          cancelGestures()
         if not canvas.onTouchGesture.isNil and
             event.event.kind in {iekTouchStart, iekTouchMove, iekTouchEnd, iekTouchCancel} and
             event.event.pointer.isSome and event.event.position.isSome:
@@ -847,6 +849,15 @@ proc renderSurfaceDescriptor*(
           result = true
         if not canvas.onInput.isNil:
           result = canvas.onInput(canvas, event) or result,
+      inputDeadline: proc(): Option[uint64] =
+        if canvas.onTouchGesture.isNil: none(uint64)
+        else: gestures.nextLongPressDeadline(),
+      onInputDeadline: proc(nowNs: uint64) =
+        let gesture = gestures.advanceTouchTime(nowNs)
+        if gesture.isSome and not canvas.onTouchGesture.isNil:
+          lastTouchTime = nowNs
+          canvas.onTouchGesture(canvas, gesture.get),
+      onInputCanceled: cancelGestures,
       onFrame: proc(frame: RenderSurfaceFrame): RenderSurfaceFrameResult =
         result = rsfIdle
         if not canvas.onFrame.isNil and

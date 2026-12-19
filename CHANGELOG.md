@@ -13,6 +13,8 @@ release. Before 1.0, minor releases may contain public API changes.
   ordinary controls while additional fingers send separate samples to their
   original targets, including Canvas surfaces. Window blur cancels all
   active contacts.
+- Canvas can recognize taps, double taps and long presses. The SDL3 form
+  host wakes for a pending long press without polling or animating the view.
 
 ## [0.9.0] - 2026-12-18
 

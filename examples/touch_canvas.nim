@@ -55,7 +55,7 @@ proc buildTouchCanvas*(): tuple[ui: UiRoot, view: CanvasHandle] =
   # The mounted view and UiRoot own the Canvas throughout this form's lifetime.
   let drawing {.cursor.} = view.canvas
   drawing.onTouchGesture = proc(canvas: Canvas2D; gesture: TouchGesture) =
-    if gesture.phase == tgpCancel:
+    if gesture.kind notin {tgPan, tgTransform} or gesture.phase == tgpCancel:
       return
     if gesture.phase == tgpBegin:
       beforeGesture = transform

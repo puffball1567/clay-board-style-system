@@ -1,5 +1,5 @@
-## Continuous gestures for one target. Feed raw window coordinates before
-## changing the viewport transform. The host decides which target owns input.
+## Gestures for one target. Feed raw window coordinates and timestamps in
+## nanoseconds from the same monotonic clock used to advance long presses.
 import std/[math, options]
 import ../core/geometry
 
@@ -16,7 +16,7 @@ type
     timestamp*: uint64
 
   TouchGestureKind* = enum
-    tgPan, tgTransform
+    tgPan, tgTransform, tgTap, tgDoubleTap, tgLongPress
 
   TouchGesturePhase* = enum
     tgpBegin, tgpUpdate, tgpEnd, tgpCancel
@@ -35,22 +35,77 @@ type
     count: int
     suppressed: bool
     active: Option[TouchGesture]
+    lastTap: Option[TouchGestureSample]
     startCenter: Vec2
     startDistance, previousAngle: float64
     panThreshold: float32
+    startTime, doubleTapIntervalNs, longPressDelayNs: uint64
 
-const defaultTouchPanThreshold* = 6'f32
-const minimumFingerSeparation = 1.0
+const
+  defaultTouchPanThreshold* = 6'f32
+  defaultDoubleTapIntervalNs* = 300_000_000'u64
+  defaultLongPressDelayNs* = 500_000_000'u64
+  minimumFingerSeparation = 1.0
 
 proc finite(value: SomeFloat): bool =
   value.classify notin {fcNan, fcInf, fcNegInf}
 
 proc initTouchGestureRecognizer*(
-    panThreshold = defaultTouchPanThreshold
+    panThreshold = defaultTouchPanThreshold;
+    doubleTapIntervalNs = defaultDoubleTapIntervalNs;
+    longPressDelayNs = defaultLongPressDelayNs
 ): TouchGestureRecognizer =
   if not panThreshold.finite or panThreshold < 0:
     raise newException(ValueError, "Pan threshold must be finite and non-negative")
   result.panThreshold = panThreshold
+  result.doubleTapIntervalNs = doubleTapIntervalNs
+  result.longPressDelayNs = longPressDelayNs
+
+proc distance(a, b: Vec2): float64 =
+  hypot(b.x.float64 - a.x.float64, b.y.float64 - a.y.float64)
+
+proc nextLongPressDeadline*(recognizer: TouchGestureRecognizer): Option[uint64] =
+  ## Only the first stationary contact can arm a long press. Zero delay
+  ## disables long presses. An unrepresentable deadline stays unarmed.
+  let delay = recognizer.longPressDelayNs
+  if recognizer.count == 1 and not recognizer.suppressed and
+      recognizer.active.isNone and delay != 0 and
+      delay <= uint64.high - recognizer.startTime:
+    result = some(recognizer.startTime + delay)
+
+proc advanceTouchTime*(
+    recognizer: var TouchGestureRecognizer; nowNs: uint64
+): Option[TouchGesture] =
+  let due = recognizer.nextLongPressDeadline()
+  if due.isNone or nowNs < due.get:
+    return
+  recognizer.suppressed = true
+  recognizer.lastTap = none(TouchGestureSample)
+  some(TouchGesture(kind: tgLongPress, phase: tgpEnd, timestamp: due.get,
+    center: recognizer.contacts[0].position, scale: 1))
+
+proc finishTap(
+    recognizer: var TouchGestureRecognizer; sample: TouchGestureSample
+): Option[TouchGesture] =
+  if recognizer.suppressed or recognizer.count != 1 or
+      sample.timestamp < recognizer.startTime or
+      recognizer.startCenter.distance(sample.position) > recognizer.panThreshold:
+    recognizer.lastTap = none(TouchGestureSample)
+    return
+  let longPress = recognizer.advanceTouchTime(sample.timestamp)
+  if longPress.isSome:
+    return longPress
+  var kind = tgTap
+  if recognizer.lastTap.isSome and recognizer.doubleTapIntervalNs != 0:
+    let previous = recognizer.lastTap.get
+    if previous.contact.deviceId == sample.contact.deviceId and
+        recognizer.startTime >= previous.timestamp and
+        sample.timestamp - previous.timestamp <= recognizer.doubleTapIntervalNs and
+        previous.position.distance(sample.position) <= recognizer.panThreshold.float64 * 2:
+      kind = tgDoubleTap
+  recognizer.lastTap = if kind == tgTap: some(sample) else: none(TouchGestureSample)
+  some(TouchGesture(kind: kind, phase: tgpEnd, timestamp: sample.timestamp,
+    center: sample.position, scale: 1))
 
 proc contactIndex(recognizer: TouchGestureRecognizer; contact: TouchGestureContact): int =
   for i in 0 ..< recognizer.count:
@@ -91,6 +146,7 @@ proc cancel*(recognizer: var TouchGestureRecognizer; timestamp: uint64): Option[
   result = recognizer.finish(tgpCancel, timestamp)
   recognizer.count = 0
   recognizer.suppressed = false
+  recognizer.lastTap = none(TouchGestureSample)
 
 proc update(
     recognizer: var TouchGestureRecognizer; timestamp: uint64;
@@ -154,21 +210,31 @@ proc feed*(
     inc recognizer.count
     if recognizer.count == 1:
       recognizer.startCenter = sample.position
+      recognizer.startTime = sample.timestamp
     else:
+      recognizer.lastTap = none(TouchGestureSample)
       result = recognizer.finish(tgpCancel, sample.timestamp)
       recognizer.setTransformOrigin()
   of tgsMove:
     if index >= 0 and sample.position != recognizer.contacts[index].position:
       recognizer.contacts[index] = sample
       result = recognizer.update(sample.timestamp, allowBegin = true)
+      if result.isSome:
+        recognizer.lastTap = none(TouchGestureSample)
   of tgsUp, tgsCancel:
     if index < 0:
       return
-    if sample.kind == tgsUp and sample.position.x.finite and sample.position.y.finite:
+    let canRelease = sample.kind == tgsUp and sample.position.x.finite and
+      sample.position.y.finite
+    if canRelease:
       recognizer.contacts[index] = sample
       discard recognizer.update(sample.timestamp, allowBegin = false)
     result = recognizer.finish(
-      if sample.kind == tgsUp: tgpEnd else: tgpCancel, sample.timestamp)
+      if canRelease: tgpEnd else: tgpCancel, sample.timestamp)
+    if result.isNone and canRelease:
+      result = recognizer.finishTap(sample)
+    elif not canRelease:
+      recognizer.lastTap = none(TouchGestureSample)
     if index == 0 and recognizer.count == 2:
       recognizer.contacts[0] = recognizer.contacts[1]
     dec recognizer.count

@@ -2651,6 +2651,12 @@ displacement, scale, angle and begin, update, end or cancellation. The
 recognizer is scoped to each mounted surface. Raw samples remain available to
 the Canvas input callback.
 
+A first tap is reported on release. A second nearby tap from the same device
+within 300 ms reports a double tap. A stationary contact held for 500 ms
+reports a single long press. Starting a pan, adding another finger, or
+canceling a contact disarms the hold. The SDL3 form host wakes at the
+deadline without requesting animation frames while the finger is still.
+
 ### Official Platform Primitive Candidates
 
 CBSS may provide more than the smallest paint and event mechanisms when a

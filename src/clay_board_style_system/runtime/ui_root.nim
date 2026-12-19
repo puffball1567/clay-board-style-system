@@ -1771,6 +1771,13 @@ proc syncRenderSurfaces*(
           surface, root.canvases[surface].revision
         )
 
+proc pumpSurfaceInputDeadlines*(root: UiRoot; nowNs: uint64) =
+  if root.surfaces.nextSurfaceInputDeadline().isSome:
+    root.surfaces.runSurfaceInputDeadlines(nowNs, proc(node: NodeId): bool =
+      root.tree.isValid(node) and root.tree.isWithinFocusScope(node) and
+        not root.tree.isInert(node)
+    )
+
 proc runRenderSurfaceFrames*(root: UiRoot; nowSeconds: float64): int {.discardable.} =
   result = root.surfaces.runSurfaceFrames(nowSeconds)
   if result == 0:
