@@ -1646,6 +1646,59 @@ suite "input events":
     check released.pointer.get.pressure == 0
     check not released.pointer.get.contact
 
+  test "simultaneous contacts keep their own targets without stealing the primary click":
+    var tree = initTree()
+    let first = tree.addBox(id = "first")
+    let second = tree.addBox(id = "second")
+    let regions = [
+      HitRegion(node: first, rect: rect(0, 0, 20, 20)),
+      HitRegion(node: second, rect: rect(30, 0, 20, 20))
+    ]
+    var state = initInteractionState()
+    var registry = initEventRegistry()
+    var secondaryMoves = 0
+    registry.onPointerMove(second, proc(event: DispatchResult): EventOutcome =
+      fail()
+      ignoredEvent())
+    registry.onTouchMove(second, proc(event: DispatchResult): EventOutcome =
+      check event.event.isSecondaryTouch
+      check event.touchCaptured
+      check event.local == some(vec2(-20, 5))
+      inc secondaryMoves
+      ignoredEvent())
+
+    var a = touchStartEvent(vec2(10, 5), deviceId = 8)
+    a.touchDeviceId = 41
+    var b = touchStartEvent(vec2(35, 5), deviceId = 8)
+    b.touchDeviceId = 42
+    discard state.processInput(tree, regions, a)
+    let start = state.processInput(tree, regions, b)
+    check start.len == 1 and start[0].target == some(second)
+    check start[0].event.isSecondaryTouch
+    check state.activeTouchCount == 2
+    check state.processInput(tree, regions, b).len == 0
+
+    var move = touchMoveEvent(vec2(10, 5), deviceId = 8)
+    move.touchDeviceId = b.touchDeviceId
+    discard registry.handle(state.processInput(tree, regions, move))
+    check secondaryMoves == 1
+
+    var released = touchEndEvent(vec2(10, 5), deviceId = 8)
+    released.touchDeviceId = a.touchDeviceId
+    let ended = state.processInput(tree, regions, released)
+    check ended.anyIt(it.event.kind == iekClick and it.target == some(first))
+    check state.activeTouchCount == 1
+    discard registry.handle(state.processInput(tree, regions, move))
+    check secondaryMoves == 2
+
+    let canceled = state.cancelTouchContacts(tree, regions, 99)
+    check canceled.len == 1 and canceled[0].target == some(second)
+    check canceled[0].event.kind == iekTouchCancel
+    check canceled[0].event.timestamp == 99
+    check canceled[0].event.touchDeviceId == 42
+    check state.activeTouchCount == 0
+    check state.processInput(tree, regions, released).len == 0
+
   test "js and ts style event slots can be registered":
     var registry = initEventRegistry()
     let node = NodeId(1)

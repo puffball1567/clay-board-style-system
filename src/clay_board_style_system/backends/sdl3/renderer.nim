@@ -233,6 +233,7 @@ type
       wheelX*, wheelY*, wheelMouseX*, wheelMouseY*: float32
     of sekTouchStart, sekTouchMove, sekTouchEnd, sekTouchCancel:
       touchX*, touchY*, touchDx*, touchDy*: float32
+      touchDeviceId*: uint64
     of sekPenProximityIn, sekPenProximityOut:
       discard
     of sekPenButtonDown, sekPenButtonUp:
@@ -514,12 +515,14 @@ proc pointerInputEvent*(event: Sdl3Event): Option[InputEvent] =
   of sekTouchStart:
     result = some(InputEvent(
       kind: iekTouchStart,
+      touchDeviceId: event.touchDeviceId,
       position: some(vec2(event.touchX, event.touchY)),
       pointer: event.pointer
     ))
   of sekTouchMove:
     result = some(InputEvent(
       kind: iekTouchMove,
+      touchDeviceId: event.touchDeviceId,
       position: some(vec2(event.touchX, event.touchY)),
       delta: some(vec2(event.touchDx, event.touchDy)),
       pointer: event.pointer
@@ -527,12 +530,14 @@ proc pointerInputEvent*(event: Sdl3Event): Option[InputEvent] =
   of sekTouchEnd:
     result = some(InputEvent(
       kind: iekTouchEnd,
+      touchDeviceId: event.touchDeviceId,
       position: some(vec2(event.touchX, event.touchY)),
       pointer: event.pointer
     ))
   of sekTouchCancel:
     result = some(InputEvent(
       kind: iekTouchCancel,
+      touchDeviceId: event.touchDeviceId,
       position: some(vec2(event.touchX, event.touchY)),
       pointer: event.pointer
     ))
@@ -1417,6 +1422,7 @@ proc pollEventFromRaw(
       let point = target.touchPoint(raw.tfinger.x, raw.tfinger.y)
       event = Sdl3Event(
         kind: sekTouchStart,
+        touchDeviceId: uint64(raw.tfinger.touchID),
         timestamp: raw.tfinger.timestamp,
         touchX: point.x,
         touchY: point.y,
@@ -1434,6 +1440,7 @@ proc pollEventFromRaw(
       let delta = target.touchPoint(raw.tfinger.dx, raw.tfinger.dy)
       event = Sdl3Event(
         kind: sekTouchMove,
+        touchDeviceId: uint64(raw.tfinger.touchID),
         timestamp: raw.tfinger.timestamp,
         touchX: point.x,
         touchY: point.y,
@@ -1450,6 +1457,7 @@ proc pollEventFromRaw(
       let point = target.touchPoint(raw.tfinger.x, raw.tfinger.y)
       event = Sdl3Event(
         kind: sekTouchEnd,
+        touchDeviceId: uint64(raw.tfinger.touchID),
         timestamp: raw.tfinger.timestamp,
         touchX: point.x,
         touchY: point.y,
@@ -1466,6 +1474,7 @@ proc pollEventFromRaw(
       let point = target.touchPoint(raw.tfinger.x, raw.tfinger.y)
       event = Sdl3Event(
         kind: sekTouchCancel,
+        touchDeviceId: uint64(raw.tfinger.touchID),
         timestamp: raw.tfinger.timestamp,
         touchX: point.x,
         touchY: point.y,
