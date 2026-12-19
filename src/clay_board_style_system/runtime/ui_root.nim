@@ -1363,7 +1363,8 @@ proc bindRenderSurfaceEvents(root: UiRoot; node: NodeHandle; surface: RenderSurf
       let handled = target.root.surfaces.dispatchSurfaceInput(
         surface,
         event.event,
-        captured = pointerCaptured
+        captured = if event.event.isSecondaryTouch: event.touchCaptured
+          else: pointerCaptured
       )
       case event.event.kind
       of iekPointerDown, iekTouchStart:

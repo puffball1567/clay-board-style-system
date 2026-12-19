@@ -1,10 +1,12 @@
 import std/[math, options, tables]
 
 import ../core/[color, computed_style, geometry, node, raster_surface]
-import ../input/gamepad
+import ../input/[events, gamepad, touch_gestures]
 import ../paint/[layer_color_filter, paint_command, path_geometry]
 import ./gpu_direct_surface
 import ./render_surface
+
+export touch_gestures
 
 type
   CanvasCommandKind* = enum
@@ -100,6 +102,8 @@ type
     revision*: uint64
     onGamepad*: proc(canvas: Canvas2D; event: GamepadEvent): bool {.closure.}
     onInput*: proc(canvas: Canvas2D; event: RenderSurfaceInput): bool {.closure.}
+    onTouchGesture*: proc(canvas: Canvas2D; event: TouchGesture) {.closure.}
+      ## Opt in to one-finger pan and two-finger pinch/rotation on this surface.
     onFrame*: proc(canvas: Canvas2D; frame: RenderSurfaceFrame): RenderSurfaceFrameResult {.closure.}
     nextFrameObserverId: uint64
     frameObservers: seq[CanvasFrameObserverBinding]
@@ -810,15 +814,39 @@ proc renderSurfaceDescriptor*(
     name = "canvas-2d";
     onUnmount: proc() {.closure.} = nil
 ): RenderSurfaceDescriptor =
+  var gestures = initTouchGestureRecognizer()
+  var lastTouchTime: uint64
+
+  proc cancelGestures() =
+    let canceled = gestures.cancel(lastTouchTime)
+    if canceled.isSome and not canvas.onTouchGesture.isNil:
+      canvas.onTouchGesture(canvas, canceled.get)
+
   RenderSurfaceDescriptor(
     name: name,
     callbacks: RenderSurfaceCallbacks(
       onGamepad: proc(event: GamepadEvent): bool =
         not canvas.onGamepad.isNil and canvas.onGamepad(canvas, event),
       onInput: proc(event: RenderSurfaceInput): bool =
-        if canvas.onInput.isNil:
-          return false
-        canvas.onInput(canvas, event),
+        if not canvas.onTouchGesture.isNil and
+            event.event.kind in {iekTouchStart, iekTouchMove, iekTouchEnd, iekTouchCancel} and
+            event.event.pointer.isSome and event.event.position.isSome:
+          let sample = event.event
+          let kind =
+            case sample.kind
+            of iekTouchStart: tgsDown
+            of iekTouchMove: tgsMove
+            of iekTouchEnd: tgsUp
+            else: tgsCancel
+          lastTouchTime = sample.timestamp
+          let gesture = gestures.feed(TouchGestureSample(kind: kind,
+            contact: (sample.touchDeviceId, sample.pointer.get.deviceId),
+            position: sample.position.get, timestamp: sample.timestamp))
+          if gesture.isSome:
+            canvas.onTouchGesture(canvas, gesture.get)
+          result = true
+        if not canvas.onInput.isNil:
+          result = canvas.onInput(canvas, event) or result,
       onFrame: proc(frame: RenderSurfaceFrame): RenderSurfaceFrameResult =
         result = rsfIdle
         if not canvas.onFrame.isNil and
@@ -826,8 +854,15 @@ proc renderSurfaceDescriptor*(
           result = rsfRequestNext
         if canvas.runFrameObservers(frame) == rsfRequestNext:
           result = rsfRequestNext,
+      onVisibility: proc(visible: bool) =
+        if not visible:
+          cancelGestures(),
+      onDeviceLost: cancelGestures,
       onUnmount: proc() =
-        if not onUnmount.isNil:
-          onUnmount()
+        try:
+          cancelGestures()
+        finally:
+          if not onUnmount.isNil:
+            onUnmount()
     )
   )

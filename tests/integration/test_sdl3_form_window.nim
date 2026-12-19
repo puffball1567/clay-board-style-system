@@ -3,7 +3,7 @@ import std/[options, os, unittest]
 import clay_board_style_system
 import clay_board_style_system/backends/sdl3/[form_window, renderer]
 import clay_board_style_system/vendor/sdl3
-import ../../examples/first_form
+import ../../examples/[first_form, touch_canvas]
 
 # This file runs in its own test process. Exercise the real SDL queue and
 # software renderer without opening a desktop window or contacting an IME.
@@ -157,6 +157,126 @@ suite "SDL3 form window":
       false
     ui.runFormWindow("Gamepad", 128, 64, captureFirstFrame = exercise, gamepads = true)
     check clicks == 1
+
+  test "SDL finger events activate a form control and blur cancels Canvas contacts":
+    let ui = initUiRoot()
+    let page = ui.box(uiStyle([width(160), height(140), flexDirection(fdColumn)]))
+    ui.pushParent(page)
+    let start = ui.button("Start")
+    let surface = ui.canvas(newCanvas2D(), uiStyle([width(64), height(48)]))
+    ui.popParent()
+    var clicks = 0
+    var samples: seq[(InputEventKind, uint64, bool)]
+    start.onClick = proc(event: DispatchResult): EventOutcome =
+      inc clicks
+      stoppedEvent()
+    surface.canvas.onInput = proc(canvas: Canvas2D; input: RenderSurfaceInput): bool =
+      if input.event.kind in {iekTouchStart, iekTouchMove, iekTouchEnd, iekTouchCancel}:
+        samples.add (input.event.kind, input.event.pointer.get.deviceId, input.captured)
+        check input.event.touchDeviceId == 123
+        return true
+      false
+
+    proc finger(kind: SDL_EventType; id: uint64; x, y: float32) =
+      var event: SDL_Event
+      event.tfinger = SDL_TouchFingerEvent(
+        `type`: kind, touchID: 123, fingerID: cast[SDL_FingerID](id),
+        x: x / 160, y: y / 140, pressure: 0.75)
+      push(event)
+
+    proc exercise(layout: LayoutResult; frame: Sdl3CapturedFrame): bool =
+      var button, canvas: Rect
+      for box in layout.boxes:
+        if box.node == start.container.nodeId: button = box.rect
+        if box.node == surface.node.nodeId: canvas = box.rect
+      doAssert button.w > 0 and canvas.w > 0
+      let buttonPoint = vec2(button.x + button.w / 2, button.y + button.h / 2)
+      let canvasPoint = vec2(canvas.x + canvas.w / 2, canvas.y + canvas.h / 2)
+      finger(SDL_EVENT_FINGER_DOWN, 1, buttonPoint.x, buttonPoint.y)
+      finger(SDL_EVENT_FINGER_DOWN, 2, canvasPoint.x, canvasPoint.y)
+      finger(SDL_EVENT_FINGER_MOTION, 2, 150, 130)
+      finger(SDL_EVENT_FINGER_UP, 1, buttonPoint.x, buttonPoint.y)
+      var event: SDL_Event
+      event.window = SDL_WindowEvent(`type`: SDL_EVENT_WINDOW_FOCUS_LOST)
+      push(event)
+      event.window = SDL_WindowEvent(`type`: SDL_EVENT_WINDOW_FOCUS_GAINED)
+      push(event)
+      finger(SDL_EVENT_FINGER_MOTION, 2, canvasPoint.x, canvasPoint.y)
+      finger(SDL_EVENT_FINGER_UP, 2, canvasPoint.x, canvasPoint.y)
+      finish()
+      false
+    ui.runFormWindow("Touch", 160, 140, captureFirstFrame = exercise)
+    check clicks == 1
+    check samples == @[(iekTouchStart, 2'u64, false), (iekTouchMove, 2'u64, true),
+      (iekTouchCancel, 2'u64, true)]
+
+  test "Canvas recognizes two SDL fingers and cancels the transform on blur":
+    let ui = initUiRoot()
+    let surface = ui.canvas(newCanvas2D(), uiStyle([width(160), height(160)]))
+    var gestures: seq[TouchGesture]
+    surface.canvas.onTouchGesture = proc(canvas: Canvas2D; gesture: TouchGesture) =
+      gestures.add gesture
+
+    proc finger(kind: SDL_EventType; id: uint64; x, y: float32) =
+      var event: SDL_Event
+      event.tfinger = SDL_TouchFingerEvent(
+        `type`: kind, touchID: 1, fingerID: cast[SDL_FingerID](id),
+        x: x, y: y, pressure: 0.75)
+      push(event)
+
+    proc exercise(layout: LayoutResult; frame: Sdl3CapturedFrame): bool =
+      finger(SDL_EVENT_FINGER_DOWN, 1, 0.25, 0.25)
+      finger(SDL_EVENT_FINGER_DOWN, 2, 0.50, 0.25)
+      finger(SDL_EVENT_FINGER_MOTION, 2, 0.25, 0.75)
+      var event: SDL_Event
+      event.window = SDL_WindowEvent(`type`: SDL_EVENT_WINDOW_FOCUS_LOST)
+      push(event)
+      finish()
+      false
+
+    ui.runFormWindow("Pinch", 160, 160, captureFirstFrame = exercise)
+    require gestures.len == 2
+    check gestures[0].kind == tgTransform and gestures[0].phase == tgpBegin
+    check gestures[0].center == vec2(40, 80)
+    check abs(gestures[0].scale - 2) < 1e-8
+    check abs(gestures[0].rotation - 1.57079632679) < 1e-8
+    check gestures[1].phase == tgpCancel
+
+  test "touch Canvas demo responds to keys and keeps Tab and Enter for the form":
+    let demo = buildTouchCanvas()
+    var transforms: seq[Affine2D]
+    proc observe(event: Sdl3Event) =
+      if event.kind != sekKeyDown:
+        return
+      var current = identityAffine2D()
+      for command in demo.view.canvas.commands:
+        if command.kind == cckPushTransform:
+          current = command.transform
+      transforms.add current
+
+    proc exercise(layout: LayoutResult; frame: Sdl3CapturedFrame): bool =
+      key(0x4000004f'u32, 1) # Right
+      key(122, 2) # Z
+      key(113, 3) # Q
+      key(9, 4) # Tab to Reset view
+      key(101, 5) # E must leave the Canvas unchanged while the button has focus.
+      key(13, 6) # Enter on Reset view
+      key(9, 7, shift = true)
+      key(0x40000050'u32, 8) # Left, back on the Canvas
+      finish()
+      false
+
+    demo.ui.runFormWindow("Touch Canvas keyboard", 480, 442,
+      afterEvent = observe, captureFirstFrame = exercise)
+    require transforms.len == 8
+    check transforms[0].tx == 16
+    check abs(transforms[1].m11 - 1.15) < 1e-5
+    check transforms[2].m12 < 0
+    check transforms[3] == transforms[2]
+    check transforms[4] == transforms[3]
+    check transforms[5] == identityAffine2D()
+    check transforms[6] == identityAffine2D()
+    check transforms[7].tx == -16
 
 # Release unittest's global console formatter before the Valgrind exit check.
 resetOutputFormatters()

@@ -2637,6 +2637,20 @@ The gesture layer is an opt-in interpretation above them, not a replacement for
 SDL3 input or an assumption that every touch must become a browser-style
 gesture.
 
+The SDL3 form host receives native finger events and cancels tracked contacts
+on blur. The first touch uses the existing pointer-compatible control path.
+Additional fingers retain their initial targets and deliver raw samples
+without changing focus or triggering clicks. A contact identifies both the
+SDL touch source and the finger within it.
+
+Run `nimble touchCanvas` to try pan, pinch and rotation. Use the keyboard
+arrows to move, Z/X to zoom and Q/E to rotate. Tab moves focus to Reset view.
+Press Enter to reset and Shift+Tab to return to Canvas.
+`Canvas2D.onTouchGesture` reports window-space centers,
+displacement, scale, angle and begin, update, end or cancellation. The
+recognizer is scoped to each mounted surface. Raw samples remain available to
+the Canvas input callback.
+
 ### Official Platform Primitive Candidates
 
 CBSS may provide more than the smallest paint and event mechanisms when a
