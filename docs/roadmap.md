@@ -2637,6 +2637,12 @@ The gesture layer is an opt-in interpretation above them, not a replacement for
 SDL3 input or an assumption that every touch must become a browser-style
 gesture.
 
+The SDL3 form host receives native finger events and cancels tracked contacts
+on blur. The first touch uses the existing pointer-compatible control path.
+Additional fingers retain their initial targets and deliver raw samples
+without changing focus or triggering clicks. A contact identifies both the
+SDL touch source and the finger within it.
+
 ### Official Platform Primitive Candidates
 
 CBSS may provide more than the smallest paint and event mechanisms when a

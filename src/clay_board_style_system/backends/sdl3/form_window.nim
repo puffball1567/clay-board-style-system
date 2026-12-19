@@ -38,32 +38,47 @@ proc dispatch(
   of sekBlur:
     state.blurred = true
     state.navigation.reset()
+    let canceled = state.interaction.cancelTouchContacts(
+      ui.tree, regions, event.timestamp, addr ui.scroll)
+    discard ui.handleEvents(state.interaction, canceled)
     emitFocused(InputEvent(kind: iekBlur))
   of sekFocus:
     ui.invalidateClipboardText()
     if state.blurred:
       state.blurred = false
       emitFocused(InputEvent(kind: iekFocus))
-  of sekPointerMove, sekPointerDown, sekPointerUp, sekPointerCancel, sekWheel:
+  of sekPointerMove, sekPointerDown, sekPointerUp, sekPointerCancel, sekWheel,
+      sekTouchStart, sekTouchMove, sekTouchEnd, sekTouchCancel,
+      sekPenProximityIn, sekPenProximityOut, sekPenButtonDown, sekPenButtonUp:
+    if state.blurred and event.kind in {sekTouchStart, sekTouchMove, sekTouchEnd, sekTouchCancel}:
+      return
     let input =
       if event.kind == sekWheel:
-        wheelEvent(vec2(event.wheelMouseX, event.wheelMouseY), event.scrollDelta())
+        some(wheelEvent(vec2(event.wheelMouseX, event.wheelMouseY), event.scrollDelta()))
       else:
-        event.pointerInputEvent().get
+        event.pointerInputEvent()
+    if input.isNone:
+      return
+    let pointerInput = input.get
+    if event.kind in {sekTouchMove, sekTouchEnd, sekTouchCancel} and
+        not state.interaction.hasTouchContact(pointerInput):
+      return
+    let startsPress = event.kind == sekPointerDown or
+      (event.kind == sekTouchStart and state.interaction.canStartPrimaryTouch)
     var hitTarget = none(NodeId)
-    if event.kind == sekPointerDown:
-      let hit = hitTest(regions, input.position.get)
+    if startsPress:
+      let hit = hitTest(regions, pointerInput.position.get)
       if hit.isSome:
         hitTarget = some(hit.get.node)
       if ui.closeOpenPopups(hitTarget):
         return
     var dispatches = state.interaction.processInput(
-      ui.tree, regions, input, ui.scroll
+      ui.tree, regions, pointerInput, ui.scroll
     )
     ui.normalizeTextControlDispatches(regions, dispatches)
     discard ui.handleEvents(state.interaction, dispatches)
-    if event.kind == sekPointerDown:
-      let textHit = ui.textControlHitAtPoint(regions, input.position.get)
+    if startsPress:
+      let textHit = ui.textControlHitAtPoint(regions, pointerInput.position.get)
       ui.normalizeTextControlFocus(state.interaction,
         if textHit.isSome: some(textHit.get.node) else: hitTarget)
   of sekGamepad:
@@ -183,6 +198,9 @@ proc runFormWindow*(
       continue
     while true:
       if event.kind == sekQuit:
+        let canceled = state.interaction.cancelTouchContacts(
+          ui.tree, regions, event.timestamp, addr ui.scroll)
+        discard ui.handleEvents(state.interaction, canceled)
         return
       if event.kind == sekPointerMove:
         renderer.setCursor(cursorAt(regions, vec2(event.x, event.y)))

@@ -253,6 +253,7 @@ type
     text*: Option[string]
     delta*: Option[Vec2]
     pointer*: Option[PointerData]
+    touchDeviceId*: uint64 ## Touch source. For touch, pointer.deviceId identifies the finger.
     focusOwner*: Option[NodeId]
     focusSerial*: int
     ctrlKey*: bool
@@ -269,8 +270,15 @@ type
     local*: Option[Vec2]
     phase*: EventPhase
     event*: InputEvent
+    touchCaptured*: bool ## Raw input routed back to the contact's initial target.
     actions: EventActionQueue
     actionGeneration: uint64
+
+  TouchContact = object
+    deviceId, fingerId: uint64
+    position: Option[Vec2]
+    target: Option[NodeId]
+    primary: bool
 
   InteractionState* = object
     pressedTarget*: Option[NodeId]
@@ -300,6 +308,7 @@ type
     scrollbarDragging*: bool
     lastClickButton*: int
     clickCount*: int
+    touchContacts: seq[TouchContact]
 
   EventHandler* = proc(event: DispatchResult): EventOutcome {.closure.}
 
@@ -433,11 +442,15 @@ proc requestFocus*(dispatch: DispatchResult): bool {.discardable.} =
     return false
   dispatch.requestFocus(dispatch.currentTarget)
 
+proc isSecondaryTouch*(event: InputEvent): bool =
+  event.pointer.isSome and event.pointer.get.device == pdkTouch and
+    not event.pointer.get.primary
+
 proc capturePointer*(
     dispatch: DispatchResult;
     target: NodeId
 ): bool {.discardable.} =
-  if not dispatch.hasActiveEventActions:
+  if not dispatch.hasActiveEventActions or dispatch.event.isSecondaryTouch:
     return false
   dispatch.actions.pointerAction = epcaCapture
   dispatch.actions.pointerTarget = some(target)
@@ -449,7 +462,7 @@ proc capturePointer*(dispatch: DispatchResult): bool {.discardable.} =
   dispatch.capturePointer(dispatch.currentTarget.get)
 
 proc releasePointer*(dispatch: DispatchResult): bool {.discardable.} =
-  if not dispatch.hasActiveEventActions:
+  if not dispatch.hasActiveEventActions or dispatch.event.isSecondaryTouch:
     return false
   dispatch.actions.pointerAction = epcaRelease
   dispatch.actions.pointerTarget = none(NodeId)
@@ -1533,6 +1546,8 @@ proc invokeBindings(
       dispatch.event.focusOwner.get != dispatch.target.get:
     return ignoredEvent()
   for effectiveKind in dispatch.event.kind.expandedEventKinds:
+    if effectiveKind != dispatch.event.kind and dispatch.event.isSecondaryTouch:
+      continue
     let key = (currentTarget, effectiveKind)
     if key notin registry.bindingIndex:
       continue
@@ -1765,11 +1780,7 @@ proc localForTarget(
     return none(Vec2)
   for region in regions:
     if region.node == target.get:
-      let point = position.get
-      let origin =
-        if region.localOrigin.isSome: region.localOrigin.get
-        else: vec2(region.rect.x, region.rect.y)
-      return some(vec2(point.x - origin.x, point.y - origin.y))
+      return some(region.localPoint(position.get))
   none(Vec2)
 
 proc dragEvent(
@@ -2207,6 +2218,103 @@ proc restrictToFocusScope(state: var InteractionState; tree: var Tree) =
     state.clearDragTransfer()
     tree.updateActiveState(none(NodeId))
 
+const maxTouchContacts* = 32
+
+proc activeTouchCount*(state: InteractionState): int =
+  state.touchContacts.len
+
+proc canStartPrimaryTouch*(state: InteractionState): bool =
+  state.activeTouchCount == 0 and state.pressedTarget.isNone and
+    state.pointerCaptureTarget.isNone
+
+proc touchContactIndex(state: InteractionState; event: InputEvent): int =
+  let finger = if event.pointer.isSome: event.pointer.get.deviceId else: 0'u64
+  for index, contact in state.touchContacts:
+    if contact.deviceId == event.touchDeviceId and contact.fingerId == finger:
+      return index
+  -1
+
+proc hasTouchContact*(state: InteractionState; event: InputEvent): bool =
+  state.touchContactIndex(event) >= 0
+
+proc touchTargetAllowed(tree: Tree; target: Option[NodeId]): bool =
+  target.isSome and tree.isValid(target.get) and
+    tree.isWithinFocusScope(target.get) and not tree.isInert(target.get)
+
+proc processInputImpl(
+    state: var InteractionState;
+    tree: var Tree;
+    regions: openArray[HitRegion];
+    event: InputEvent;
+    scroll: ptr ScrollState
+): seq[DispatchResult]
+
+proc processTouch(
+    state: var InteractionState; tree: var Tree; regions: openArray[HitRegion];
+    event: InputEvent; scroll: ptr ScrollState
+): seq[DispatchResult] =
+  var sample = event
+  if sample.pointer.isNone:
+    sample.pointer = some(touchPointerData(0, 0,
+      event.kind in {iekTouchStart, iekTouchMove}))
+  var index = state.touchContactIndex(sample)
+  case event.kind
+  of iekTouchStart:
+    if index >= 0 or state.touchContacts.len >= maxTouchContacts:
+      return
+    var target = dispatchInput(regions, sample).target
+    if not tree.touchTargetAllowed(target):
+      target = none(NodeId)
+    let primary = state.canStartPrimaryTouch
+    index = state.touchContacts.len
+    state.touchContacts.add TouchContact(deviceId: sample.touchDeviceId,
+      fingerId: sample.pointer.get.deviceId, target: target, primary: primary)
+  of iekTouchMove:
+    if index < 0:
+      # Preserve pointer-compatible hover samples supplied by custom hosts.
+      # They never start or release an interaction.
+      if state.touchContacts.len == 0:
+        let dispatch = dispatchInput(regions, sample)
+        if tree.touchTargetAllowed(dispatch.target):
+          result.add dispatch
+      return
+  of iekTouchEnd, iekTouchCancel:
+    if index < 0:
+      return
+  else:
+    return
+
+  let contact = state.touchContacts[index]
+  sample.pointer.get.primary = contact.primary
+  if event.kind in {iekTouchEnd, iekTouchCancel}:
+    state.touchContacts.delete(index)
+  else:
+    state.touchContacts[index].position = sample.position
+  if contact.primary:
+    let pointerDispatches = processInputImpl(
+      state, tree, regions, sample.pointerEventForTouch(), scroll
+    )
+    result.appendTouchDispatches(sample, pointerDispatches)
+  elif tree.touchTargetAllowed(contact.target):
+    result.add DispatchResult(
+      target: contact.target,
+      local: localForTarget(regions, contact.target, sample.position),
+      event: sample,
+      touchCaptured: event.kind != iekTouchStart
+    )
+
+proc cancelTouchContacts*(
+    state: var InteractionState; tree: var Tree; regions: openArray[HitRegion];
+    timestamp: uint64; scroll: ptr ScrollState = nil
+): seq[DispatchResult] =
+  ## Window hosts call this before losing focus or tearing down their surfaces.
+  while state.touchContacts.len > 0:
+    let contact = state.touchContacts[0]
+    var canceled = touchCancelEvent(contact.position.get(vec2(0, 0)), contact.fingerId)
+    canceled.timestamp = timestamp
+    canceled.touchDeviceId = contact.deviceId
+    result.add state.processTouch(tree, regions, canceled, scroll)
+
 proc processInputImpl(
     state: var InteractionState;
     tree: var Tree;
@@ -2216,13 +2324,15 @@ proc processInputImpl(
 ): seq[DispatchResult] =
   case event.kind
   of iekTouchStart, iekTouchMove, iekTouchEnd, iekTouchCancel:
-    let pointerDispatches = processInputImpl(
-      state, tree, regions, event.pointerEventForTouch(), scroll
-    )
-    result.appendTouchDispatches(event, pointerDispatches)
-    return
+    return state.processTouch(tree, regions, event, scroll)
   else:
     discard
+
+  # A mouse or pen press must not inherit a touch press or capture.
+  if event.kind == iekPointerDown and
+      (event.pointer.isNone or event.pointer.get.device != pdkTouch) and
+      state.touchContacts.len > 0 and state.touchContacts[0].primary:
+    result.add state.cancelTouchContacts(tree, regions, event.timestamp, scroll)
 
   if state.keyboardDragActive and
       (event.kind in {iekPointerDown, iekPointerUp, iekPointerCancel} or
