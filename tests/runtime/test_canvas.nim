@@ -12,6 +12,44 @@ proc resolveUi(ui: UiRoot): tuple[styles: ResolvedTree, layout: LayoutResult] =
   result.layout = computeLayout(ui.tree, result.styles, size(320, 200))
 
 suite "standard canvas surface":
+  test "hiding a Canvas or moving focus into a modal disarms its long press":
+    let ui = initUiRoot()
+    let page = ui.box()
+    let scene = ui.canvas(newCanvas2D(), parent = some(page))
+    let modal = ui.box(parent = some(page))
+    let bounds = rect(0, 0, 80, 60)
+    ui.surfaces.mountSurface(scene.surface, scene.node.nodeId,
+      renderSurfacePlacement(bounds, bounds))
+    var held = 0
+    scene.canvas.onTouchGesture = proc(canvas: Canvas2D; gesture: TouchGesture) =
+      if gesture.kind == tgLongPress:
+        inc held
+    proc press(id, stamp: uint64) =
+      var input = touchStartEvent(vec2(10, 10), deviceId = id)
+      input.timestamp = stamp
+      check ui.surfaces.dispatchSurfaceInput(scene.surface, input)
+      check ui.surfaces.nextSurfaceInputDeadline == some(stamp + defaultLongPressDelayNs)
+
+    press(1, 10)
+    discard ui.surfaces.setSurfaceVisible(scene.surface, false)
+    check ui.surfaces.nextSurfaceInputDeadline.isNone
+    ui.pumpSurfaceInputDeadlines(10 + defaultLongPressDelayNs)
+    check held == 0
+
+    discard ui.surfaces.setSurfaceVisible(scene.surface, true)
+    press(2, 20)
+    ui.tree.setFocusScope(some(modal.nodeId))
+    ui.pumpSurfaceInputDeadlines(30)
+    check ui.surfaces.nextSurfaceInputDeadline.isNone
+    ui.tree.setFocusScope(none(NodeId))
+    ui.pumpSurfaceInputDeadlines(20 + defaultLongPressDelayNs)
+    check held == 0
+
+    press(3, 40)
+    ui.pumpSurfaceInputDeadlines(40 + defaultLongPressDelayNs)
+    check held == 1
+    check ui.surfaces.nextSurfaceInputDeadline.isNone
+
   test "unstyled raster surfaces use their pixel dimensions as intrinsic size":
     let ui = initUiRoot()
     let raster = newRasterSurface(31, 17)

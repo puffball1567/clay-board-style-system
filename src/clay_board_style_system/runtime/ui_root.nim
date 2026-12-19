@@ -1363,7 +1363,8 @@ proc bindRenderSurfaceEvents(root: UiRoot; node: NodeHandle; surface: RenderSurf
       let handled = target.root.surfaces.dispatchSurfaceInput(
         surface,
         event.event,
-        captured = pointerCaptured
+        captured = if event.event.isSecondaryTouch: event.touchCaptured
+          else: pointerCaptured
       )
       case event.event.kind
       of iekPointerDown, iekTouchStart:
@@ -1769,6 +1770,13 @@ proc syncRenderSurfaces*(
         discard root.surfaces.updateSurface(
           surface, root.canvases[surface].revision
         )
+
+proc pumpSurfaceInputDeadlines*(root: UiRoot; nowNs: uint64) =
+  if root.surfaces.nextSurfaceInputDeadline().isSome:
+    root.surfaces.runSurfaceInputDeadlines(nowNs, proc(node: NodeId): bool =
+      root.tree.isValid(node) and root.tree.isWithinFocusScope(node) and
+        not root.tree.isInert(node)
+    )
 
 proc runRenderSurfaceFrames*(root: UiRoot; nowSeconds: float64): int {.discardable.} =
   result = root.surfaces.runSurfaceFrames(nowSeconds)

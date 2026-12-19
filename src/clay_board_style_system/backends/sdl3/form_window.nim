@@ -9,6 +9,7 @@ import ../../input/events
 import ../../layout/[layout, scroll_state]
 import ../../runtime/[focus, gamepad_navigation, render_surface, text_focus, ui_root]
 import ../../text/[cosmic_text_engine, font_registry, text_engine]
+import ../../vendor/sdl3
 import ./[renderer, text_event_guard]
 
 type
@@ -38,32 +39,47 @@ proc dispatch(
   of sekBlur:
     state.blurred = true
     state.navigation.reset()
+    let canceled = state.interaction.cancelTouchContacts(
+      ui.tree, regions, event.timestamp, addr ui.scroll)
+    discard ui.handleEvents(state.interaction, canceled)
     emitFocused(InputEvent(kind: iekBlur))
   of sekFocus:
     ui.invalidateClipboardText()
     if state.blurred:
       state.blurred = false
       emitFocused(InputEvent(kind: iekFocus))
-  of sekPointerMove, sekPointerDown, sekPointerUp, sekPointerCancel, sekWheel:
+  of sekPointerMove, sekPointerDown, sekPointerUp, sekPointerCancel, sekWheel,
+      sekTouchStart, sekTouchMove, sekTouchEnd, sekTouchCancel,
+      sekPenProximityIn, sekPenProximityOut, sekPenButtonDown, sekPenButtonUp:
+    if state.blurred and event.kind in {sekTouchStart, sekTouchMove, sekTouchEnd, sekTouchCancel}:
+      return
     let input =
       if event.kind == sekWheel:
-        wheelEvent(vec2(event.wheelMouseX, event.wheelMouseY), event.scrollDelta())
+        some(wheelEvent(vec2(event.wheelMouseX, event.wheelMouseY), event.scrollDelta()))
       else:
-        event.pointerInputEvent().get
+        event.pointerInputEvent()
+    if input.isNone:
+      return
+    let pointerInput = input.get
+    if event.kind in {sekTouchMove, sekTouchEnd, sekTouchCancel} and
+        not state.interaction.hasTouchContact(pointerInput):
+      return
+    let startsPress = event.kind == sekPointerDown or
+      (event.kind == sekTouchStart and state.interaction.canStartPrimaryTouch)
     var hitTarget = none(NodeId)
-    if event.kind == sekPointerDown:
-      let hit = hitTest(regions, input.position.get)
+    if startsPress:
+      let hit = hitTest(regions, pointerInput.position.get)
       if hit.isSome:
         hitTarget = some(hit.get.node)
       if ui.closeOpenPopups(hitTarget):
         return
     var dispatches = state.interaction.processInput(
-      ui.tree, regions, input, ui.scroll
+      ui.tree, regions, pointerInput, ui.scroll
     )
     ui.normalizeTextControlDispatches(regions, dispatches)
     discard ui.handleEvents(state.interaction, dispatches)
-    if event.kind == sekPointerDown:
-      let textHit = ui.textControlHitAtPoint(regions, input.position.get)
+    if startsPress:
+      let textHit = ui.textControlHitAtPoint(regions, pointerInput.position.get)
       ui.normalizeTextControlFocus(state.interaction,
         if textHit.isSome: some(textHit.get.node) else: hitTarget)
   of sekGamepad:
@@ -139,6 +155,7 @@ proc runFormWindow*(
   discard ui.reconcileFocus(state.interaction)
   var capture = not captureFirstFrame.isNil
   while true:
+    ui.pumpSurfaceInputDeadlines(SDL3.getTicksNS())
     let viewport = renderer.windowSize()
     discard ui.takeFrameRequest()
     discard ui.consumeInvalidation()
@@ -175,14 +192,26 @@ proc runFormWindow*(
         return
 
     var event: Sdl3Event
+    var timeout = -1
     if ui.surfaces.needsSurfaceFrame() or ui.hasPendingInvalidation():
-      let timeout = max(0, 17 - int((getMonoTime() - now).inMilliseconds))
+      timeout = max(0, 17 - int((getMonoTime() - now).inMilliseconds))
+    let inputDeadline = ui.surfaces.nextSurfaceInputDeadline()
+    if inputDeadline.isSome:
+      let ticks = SDL3.getTicksNS()
+      let remaining = if inputDeadline.get > ticks: inputDeadline.get - ticks else: 0'u64
+      let waitMs = remaining div 1_000_000 + uint64(remaining mod 1_000_000 != 0)
+      let inputTimeout = min(waitMs, int32.high.uint64).int
+      timeout = if timeout < 0: inputTimeout else: min(timeout, inputTimeout)
+    if timeout >= 0:
       if not renderer.waitEventTimeout(event, timeout):
         continue
     elif not renderer.waitEvent(event):
       continue
     while true:
       if event.kind == sekQuit:
+        let canceled = state.interaction.cancelTouchContacts(
+          ui.tree, regions, event.timestamp, addr ui.scroll)
+        discard ui.handleEvents(state.interaction, canceled)
         return
       if event.kind == sekPointerMove:
         renderer.setCursor(cursorAt(regions, vec2(event.x, event.y)))

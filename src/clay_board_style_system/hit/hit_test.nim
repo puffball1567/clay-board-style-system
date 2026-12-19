@@ -257,6 +257,16 @@ proc isBetterHit(candidate, current: HitRegion): bool =
   let candidateArea = candidate.rect.w * candidate.rect.h
   candidateArea < currentArea or (candidateArea == currentArea and candidate.zIndex > current.zIndex)
 
+proc localPoint*(region: HitRegion; point: Vec2): Vec2 =
+  ## Convert a window point, including points outside a captured region.
+  let untransformed =
+    if region.shape.isSome and region.shape.get.inverseTransform.isSome:
+      region.shape.get.inverseTransform.get.transformPoint(point)
+    else:
+      point
+  let origin = region.localOrigin.get(vec2(region.rect.x, region.rect.y))
+  vec2(untransformed.x - origin.x, untransformed.y - origin.y)
+
 proc hitTest*(regions: openArray[HitRegion]; point: Vec2): Option[HitTestResult] =
   var best: Option[HitRegion]
   for region in regions:
@@ -277,17 +287,9 @@ proc hitTest*(regions: openArray[HitRegion]; point: Vec2): Option[HitTestResult]
 
   if best.isSome:
     let region = best.get
-    let localPoint =
-      if region.shape.isSome and region.shape.get.inverseTransform.isSome:
-        region.shape.get.inverseTransform.get.transformPoint(point)
-      else:
-        point
-    let origin =
-      if region.localOrigin.isSome: region.localOrigin.get
-      else: vec2(region.rect.x, region.rect.y)
     return some(HitTestResult(
       node: region.node,
-      local: vec2(localPoint.x - origin.x, localPoint.y - origin.y),
+      local: region.localPoint(point),
       cursor: region.cursor,
       kind: region.kind,
       scrollbarTrack: region.scrollbarTrack,
