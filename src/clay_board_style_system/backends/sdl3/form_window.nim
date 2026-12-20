@@ -55,7 +55,9 @@ proc dispatch(
       return
     let input =
       if event.kind == sekWheel:
-        some(wheelEvent(vec2(event.wheelMouseX, event.wheelMouseY), event.scrollDelta()))
+        var wheel = wheelEvent(vec2(event.wheelMouseX, event.wheelMouseY), event.scrollDelta())
+        wheel.timestamp = event.timestamp
+        some(wheel)
       else:
         event.pointerInputEvent()
     if input.isNone:
@@ -72,6 +74,8 @@ proc dispatch(
       if hit.isSome:
         hitTarget = some(hit.get.node)
       if ui.closeOpenPopups(hitTarget):
+        let stopped = state.interaction.stopTouchInertia(ui.tree, ui.scroll, event.timestamp)
+        discard ui.handleEvents(state.interaction, stopped)
         return
     var dispatches = state.interaction.processInput(
       ui.tree, regions, pointerInput, ui.scroll
@@ -147,7 +151,7 @@ proc runFormWindow*(
   ui.configureClipboardTextProvider(proc(): string = clipboardText(1_048_576))
   ui.configureClipboardTextWriter(proc(text: string) = discard setClipboardText(text))
 
-  var state = FormInput(interaction: initInteractionState())
+  var state = FormInput(interaction: initInteractionState(touchInertia = true))
   defer:
     if not state.blurred:
       discard ui.setFocus(state.interaction, none(NodeId))
@@ -155,7 +159,10 @@ proc runFormWindow*(
   discard ui.reconcileFocus(state.interaction)
   var capture = not captureFirstFrame.isNil
   while true:
-    ui.pumpSurfaceInputDeadlines(SDL3.getTicksNS())
+    let ticks = SDL3.getTicksNS()
+    ui.pumpSurfaceInputDeadlines(ticks)
+    let scrolled = state.interaction.advanceTouchInertia(ui.tree, ui.scroll, ticks)
+    discard ui.handleEvents(state.interaction, scrolled)
     let viewport = renderer.windowSize()
     discard ui.takeFrameRequest()
     discard ui.consumeInvalidation()
@@ -195,10 +202,13 @@ proc runFormWindow*(
     var timeout = -1
     if ui.surfaces.needsSurfaceFrame() or ui.hasPendingInvalidation():
       timeout = max(0, 17 - int((getMonoTime() - now).inMilliseconds))
-    let inputDeadline = ui.surfaces.nextSurfaceInputDeadline()
+    var inputDeadline = ui.surfaces.nextSurfaceInputDeadline()
+    let inertiaDeadline = state.interaction.nextTouchInertiaDeadline()
+    if inertiaDeadline.isSome and (inputDeadline.isNone or inertiaDeadline.get < inputDeadline.get):
+      inputDeadline = inertiaDeadline
     if inputDeadline.isSome:
-      let ticks = SDL3.getTicksNS()
-      let remaining = if inputDeadline.get > ticks: inputDeadline.get - ticks else: 0'u64
+      let current = SDL3.getTicksNS()
+      let remaining = if inputDeadline.get > current: inputDeadline.get - current else: 0'u64
       let waitMs = remaining div 1_000_000 + uint64(remaining mod 1_000_000 != 0)
       let inputTimeout = min(waitMs, int32.high.uint64).int
       timeout = if timeout < 0: inputTimeout else: min(timeout, inputTimeout)

@@ -283,6 +283,14 @@ type
     panTarget: Option[NodeId]
     panAxis: TouchPanAxis
     scrollMoved: bool
+    startTime, lastTime, velocityTime: uint64
+    velocity: float64
+
+  TouchInertia = object
+    target: NodeId
+    axis: TouchPanAxis
+    velocity: float64
+    lastTime: uint64
 
   InteractionState* = object
     pressedTarget*: Option[NodeId]
@@ -313,6 +321,8 @@ type
     lastClickButton*: int
     clickCount*: int
     touchContacts: seq[TouchContact]
+    touchInertiaEnabled: bool
+    touchInertia: Option[TouchInertia]
 
   EventHandler* = proc(event: DispatchResult): EventOutcome {.closure.}
 
@@ -1048,7 +1058,9 @@ proc gotPointerCaptureEvent*(target: NodeId): DispatchResult =
 proc lostPointerCaptureEvent*(target: NodeId): DispatchResult =
   DispatchResult(target: some(target), local: none(Vec2), event: InputEvent(kind: iekLostPointerCapture))
 
-proc initInteractionState*(): InteractionState =
+proc initInteractionState*(touchInertia = false): InteractionState =
+  ## Opt in when the host supplies monotonic nanosecond input timestamps
+  ## and pumps advanceTouchInertia at the requested deadline.
   InteractionState(
     pressedTarget: none(NodeId),
     pressedButton: none(int),
@@ -1072,7 +1084,8 @@ proc initInteractionState*(): InteractionState =
     scrollbarDragKind: hrContent,
     scrollbarDragging: false,
     lastClickButton: 0,
-    clickCount: 0
+    clickCount: 0,
+    touchInertiaEnabled: touchInertia
   )
 
 proc dragStartDistance*(state: InteractionState): float32 {.inline.} =
@@ -2256,6 +2269,109 @@ proc processInputImpl(
 proc panComponent(delta: Vec2; axis: TouchPanAxis): float32 =
   if axis == tpaHorizontal: delta.x else: delta.y
 
+proc panDelta(axis: TouchPanAxis; amount: float32): Vec2 =
+  if axis == tpaHorizontal: vec2(amount, 0) else: vec2(0, amount)
+
+const
+  touchInertiaFrameNs = 16_666_667'u64
+  touchInertiaMaxSampleAgeNs = 80_000_000'u64
+  touchInertiaMinSampleNs = 2_000_000'u64
+  touchInertiaMinSpeed = 90.0
+  touchInertiaMaxSpeed = 4800.0
+  touchInertiaDeceleration = 3600.0
+
+proc canScrollTouchAxis(
+    scroll: ScrollState; target: NodeId; axis: TouchPanAxis; velocity: float64
+): bool =
+  let metrics = scroll.metricsFor(target)
+  if metrics.isNone:
+    return false
+  let item = metrics.get
+  if (axis == tpaHorizontal and not item.enabledX) or
+      (axis == tpaVertical and not item.enabledY):
+    return false
+  let offset = item.offset.panComponent(axis)
+  if velocity < 0: offset > 0
+  else: offset < item.maxOffset.panComponent(axis)
+
+proc endTouchScroll(
+    tree: Tree; scroll: var ScrollState; target: NodeId; timestamp: uint64;
+    output: var seq[DispatchResult]
+) =
+  discard scroll.setScrolling(target, false)
+  if tree.isValid(target):
+    output.add DispatchResult(target: some(target), event: InputEvent(
+      kind: iekScrollEnd, timestamp: timestamp))
+
+proc stopTouchInertia*(
+    state: var InteractionState; tree: Tree; scroll: var ScrollState; timestamp: uint64
+): seq[DispatchResult] =
+  if state.touchInertia.isSome:
+    let motion = state.touchInertia.get
+    state.touchInertia = none(TouchInertia)
+    tree.endTouchScroll(scroll, motion.target, timestamp, result)
+
+proc nextTouchInertiaDeadline*(state: InteractionState): Option[uint64] =
+  if state.touchInertia.isSome:
+    let last = state.touchInertia.get.lastTime
+    result = some(last + min(touchInertiaFrameNs, uint64.high - last))
+
+proc advanceTouchInertia*(
+    state: var InteractionState; tree: Tree; scroll: var ScrollState; nowNs: uint64
+): seq[DispatchResult] =
+  let deadline = state.nextTouchInertiaDeadline()
+  if deadline.isNone:
+    return
+  var motion = state.touchInertia.get
+  if not tree.touchTargetAllowed(some(motion.target)) or
+      not scroll.canScrollTouchAxis(motion.target, motion.axis, motion.velocity):
+    return state.stopTouchInertia(tree, scroll, nowNs)
+  if nowNs < deadline.get:
+    return
+
+  let elapsed = (nowNs - motion.lastTime).float64 / 1e9
+  let speed = abs(motion.velocity)
+  let duration = min(elapsed, speed / touchInertiaDeceleration)
+  let direction = if motion.velocity < 0: -1.0 else: 1.0
+  let travel = direction * duration * (speed - 0.5 * touchInertiaDeceleration * duration)
+  let moved = scroll.scrollBy(motion.target, motion.axis.panDelta(travel.float32))
+  if moved:
+    result.add scrollDispatch(motion.target)
+    result[^1].event.timestamp = nowNs
+
+  motion.velocity = direction * max(0.0, speed - touchInertiaDeceleration * elapsed)
+  motion.lastTime = nowNs
+  state.touchInertia = some(motion)
+  if not moved or motion.velocity == 0 or nowNs == uint64.high or
+      not scroll.canScrollTouchAxis(motion.target, motion.axis, motion.velocity):
+    result.add state.stopTouchInertia(tree, scroll, nowNs)
+
+proc samplePanVelocity(contact: var TouchContact; amount: float32; start, nowNs: uint64) =
+  if start == 0 or nowNs <= start:
+    return
+  let elapsed = nowNs - start
+  if elapsed > touchInertiaMaxSampleAgeNs:
+    contact.velocity = 0
+  elif elapsed >= touchInertiaMinSampleNs:
+    contact.velocity = clamp(amount.float64 * 1e9 / elapsed.float64,
+      -touchInertiaMaxSpeed, touchInertiaMaxSpeed)
+    contact.velocityTime = nowNs
+
+proc beginTouchInertia(
+    state: var InteractionState; contact: TouchContact; tree: Tree;
+    scroll: ScrollState; timestamp: uint64
+): bool =
+  let target = contact.panTarget.get
+  if not state.touchInertiaEnabled or state.touchContacts.len > 0 or
+      contact.velocityTime == 0 or timestamp < contact.velocityTime or
+      timestamp - contact.velocityTime > touchInertiaMaxSampleAgeNs or
+      abs(contact.velocity) < touchInertiaMinSpeed or not tree.touchTargetAllowed(some(target)) or
+      not scroll.canScrollTouchAxis(target, contact.panAxis, contact.velocity):
+    return false
+  state.touchInertia = some(TouchInertia(target: target, axis: contact.panAxis,
+    velocity: contact.velocity, lastTime: timestamp))
+  true
+
 proc findTouchScrollTarget(
     tree: Tree; scroll: ScrollState; hit: Option[NodeId];
     axis: TouchPanAxis; step: float32
@@ -2290,12 +2406,14 @@ proc applyTouchPan(
   let point = sample.position.get
   let previous = contact.position.get(point)
   var step = vec2(previous.x - point.x, previous.y - point.y)
+  var velocityStart = contact.lastTime
   if contact.panTarget.isNone:
     if state.touchContacts.len != 1 or state.pointerCaptureTarget.isSome or
         state.scrollbarPointerTarget.isSome or state.dragTarget.isSome or
         not contact.origin.exceededDragThreshold(sample.position, state.dragThreshold):
       return
     let origin = contact.origin.get
+    velocityStart = contact.startTime
     step = vec2(origin.x - point.x, origin.y - point.y)
     let axis = if abs(step.x) > abs(step.y): tpaHorizontal else: tpaVertical
     if axis in contact.blockedPan:
@@ -2323,11 +2441,16 @@ proc applyTouchPan(
   if tree.touchTargetAllowed(contact.panTarget):
     let amount = step.panComponent(contact.panAxis)
     if amount.classify notin {fcNan, fcInf, fcNegInf}:
-      let delta = if contact.panAxis == tpaHorizontal: vec2(amount, 0) else: vec2(0, amount)
       let target = contact.panTarget.get
-      if scroll.scrollBy(target, delta):
+      let previousOffset = scroll.scrollOffset(target).panComponent(contact.panAxis)
+      if scroll.scrollBy(target, contact.panAxis.panDelta(amount)):
         contact.scrollMoved = true
         output.add scrollDispatch(target)
+        if state.touchInertiaEnabled and sample.kind == iekTouchMove:
+          let actual = scroll.scrollOffset(target).panComponent(contact.panAxis) - previousOffset
+          contact.samplePanVelocity(actual, velocityStart, sample.timestamp)
+        elif sample.kind == iekTouchEnd and amount.float64 * contact.velocity < 0:
+          contact.velocity = 0
 
 proc processTouch(
     state: var InteractionState; tree: var Tree; regions: openArray[HitRegion];
@@ -2342,6 +2465,8 @@ proc processTouch(
   of iekTouchStart:
     if index >= 0 or state.touchContacts.len >= maxTouchContacts:
       return
+    if scroll != nil:
+      result.add state.stopTouchInertia(tree, scroll[], sample.timestamp)
     let hit =
       if sample.position.isSome: hitTest(regions, sample.position.get)
       else: none(HitTestResult)
@@ -2355,7 +2480,7 @@ proc processTouch(
     index = state.touchContacts.len
     state.touchContacts.add TouchContact(deviceId: sample.touchDeviceId,
       fingerId: sample.pointer.get.deviceId, origin: sample.position,
-      target: target, primary: primary, blockedPan: blocked)
+      target: target, primary: primary, blockedPan: blocked, startTime: sample.timestamp)
   of iekTouchMove:
     if index < 0:
       # Preserve pointer-compatible hover samples supplied by custom hosts.
@@ -2380,14 +2505,13 @@ proc processTouch(
     state.touchContacts.delete(index)
   else:
     contact.position = sample.position
+    contact.lastTime = sample.timestamp
     state.touchContacts[index] = contact
   if contact.panTarget.isSome:
     if ended and scroll != nil and contact.scrollMoved:
-      let target = contact.panTarget.get
-      discard scroll[].setScrolling(target, false)
-      if tree.isValid(target):
-        result.add DispatchResult(target: some(target), event: InputEvent(
-          kind: iekScrollEnd, timestamp: sample.timestamp))
+      if event.kind != iekTouchEnd or
+          not state.beginTouchInertia(contact, tree, scroll[], sample.timestamp):
+        tree.endTouchScroll(scroll[], contact.panTarget.get, sample.timestamp, result)
     return
   if contact.primary:
     let pointerDispatches = processInputImpl(
@@ -2407,6 +2531,8 @@ proc cancelTouchContacts*(
     timestamp: uint64; scroll: ptr ScrollState = nil
 ): seq[DispatchResult] =
   ## Window hosts call this before losing focus or tearing down their surfaces.
+  if scroll != nil:
+    result.add state.stopTouchInertia(tree, scroll[], timestamp)
   while state.touchContacts.len > 0:
     let contact = state.touchContacts[0]
     var canceled = touchCancelEvent(contact.position.get(vec2(0, 0)), contact.fingerId)
@@ -2426,6 +2552,9 @@ proc processInputImpl(
     return state.processTouch(tree, regions, event, scroll)
   else:
     discard
+
+  if scroll != nil and event.kind in {iekPointerDown, iekWheel}:
+    result.add state.stopTouchInertia(tree, scroll[], event.timestamp)
 
   # A mouse or pen press must not inherit a touch press or capture.
   if event.kind == iekPointerDown and

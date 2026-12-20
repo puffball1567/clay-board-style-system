@@ -18,6 +18,9 @@ release. Before 1.0, minor releases may contain public API changes.
 - A touch drag over scrollable content cancels the pending button press when
   it passes the drag threshold. Taps still click, and controls that already
   captured the touch keep receiving it.
+- SDL3 forms continue scrolling after a fast touch drag. Motion slows to a
+  stop, respects the scroll boundary, and stops early on renewed input
+  or window blur.
 
 ## [0.9.0] - 2026-12-18
 

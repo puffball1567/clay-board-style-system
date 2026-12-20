@@ -36,6 +36,12 @@ proc finish() =
   event.`type` = uint32(SDL_EVENT_QUIT)
   push(event)
 
+proc quitOnTimeout(data: pointer; id: SDL_TimerID; delay: uint32): uint32 {.cdecl.} =
+  var event: SDL_Event
+  event.`type` = uint32(SDL_EVENT_QUIT)
+  discard SDL3.pushEvent(addr event)
+  0
+
 proc hasText(ui: UiRoot; text: string): bool =
   for node in ui.tree.nodes:
     if node.text == text:
@@ -290,11 +296,6 @@ suite "SDL3 form window":
     var timer: SDL_TimerID
     var held: Option[TouchGesture]
     var startedAt = 0'u64
-    proc stopTest(data: pointer; id: SDL_TimerID; delay: uint32): uint32 {.cdecl.} =
-      var quitEvent: SDL_Event
-      quitEvent.`type` = uint32(SDL_EVENT_QUIT)
-      discard SDL3.pushEvent(addr quitEvent)
-      0
     surface.canvas.onTouchGesture = proc(canvas: Canvas2D; gesture: TouchGesture) =
       if gesture.kind == tgLongPress:
         held = some(gesture)
@@ -304,7 +305,7 @@ suite "SDL3 form window":
       if event.kind == sekTouchStart:
         startedAt = event.timestamp
     proc exercise(layout: LayoutResult; frame: Sdl3CapturedFrame): bool =
-      timer = SDL3.addTimer(2500, stopTest, nil)
+      timer = SDL3.addTimer(2500, quitOnTimeout, nil)
       doAssert timer != 0
       var event: SDL_Event
       event.tfinger = SDL_TouchFingerEvent(
@@ -337,19 +338,20 @@ suite "SDL3 form window":
       inc scrollEnds
       ignoredEvent()
 
-    proc finger(kind: SDL_EventType; id: uint64; x, y: float32) =
+    proc finger(kind: SDL_EventType; id: uint64; x, y: float32; stamp: uint64) =
       var event: SDL_Event
       event.tfinger = SDL_TouchFingerEvent(
-        `type`: kind, touchID: 1, fingerID: cast[SDL_FingerID](id),
+        `type`: kind, timestamp: stamp, touchID: 1, fingerID: cast[SDL_FingerID](id),
         x: x / 160, y: y / 120, pressure: 0.75)
       push(event)
 
     proc exercise(layout: LayoutResult; frame: Sdl3CapturedFrame): bool =
-      finger(SDL_EVENT_FINGER_DOWN, 1, 25, 70)
-      finger(SDL_EVENT_FINGER_MOTION, 1, 25, 30)
-      finger(SDL_EVENT_FINGER_UP, 1, 25, 30)
-      finger(SDL_EVENT_FINGER_DOWN, 2, 25, 20)
-      finger(SDL_EVENT_FINGER_UP, 2, 25, 20)
+      let stamp = SDL3.getTicksNS()
+      finger(SDL_EVENT_FINGER_DOWN, 1, 25, 70, stamp)
+      finger(SDL_EVENT_FINGER_MOTION, 1, 25, 30, stamp)
+      finger(SDL_EVENT_FINGER_UP, 1, 25, 30, stamp)
+      finger(SDL_EVENT_FINGER_DOWN, 2, 25, 20, stamp)
+      finger(SDL_EVENT_FINGER_UP, 2, 25, 20, stamp)
       finish()
       false
     ui.runFormWindow("Touch scroll", 160, 120, captureFirstFrame = exercise)
@@ -383,6 +385,46 @@ suite "SDL3 form window":
     check gestures[0].kind == tgPan and gestures[0].phase == tgpBegin
     check gestures[1].kind == tgPan and gestures[1].phase == tgpEnd
     check ui.scroll.scrollOffset(viewport.nodeId).y == 0
+
+  test "a released touch keeps scrolling until the SDL form reaches the boundary":
+    let ui = initUiRoot()
+    let viewport = ui.box(uiStyle([width(160), height(120), flexDirection(fdColumn),
+      decl("overflow-y", keyword("auto"))]))
+    discard ui.box(uiStyle([height(280), minHeight(280)]), parent = some(viewport))
+    var
+      released: bool
+      framesAfterRelease, ends: int
+      timer: SDL_TimerID
+    viewport.onScroll = proc(event: DispatchResult): EventOutcome =
+      if released:
+        inc framesAfterRelease
+      ignoredEvent()
+    viewport.onScrollEnd = proc(event: DispatchResult): EventOutcome =
+      inc ends
+      discard SDL3.removeTimer(timer)
+      finish()
+      ignoredEvent()
+    proc observe(event: Sdl3Event) =
+      if event.kind == sekTouchEnd:
+        released = true
+    proc exercise(layout: LayoutResult; frame: Sdl3CapturedFrame): bool =
+      timer = SDL3.addTimer(2500, quitOnTimeout, nil)
+      doAssert timer != 0
+      let start = SDL3.getTicksNS()
+      for i, kind in [SDL_EVENT_FINGER_DOWN, SDL_EVENT_FINGER_MOTION, SDL_EVENT_FINGER_UP]:
+        var event: SDL_Event
+        event.tfinger = SDL_TouchFingerEvent(
+          `type`: kind, timestamp: start + i.uint64 * 20_000_000,
+          touchID: 1, fingerID: 1, x: 0.25,
+          y: (if kind == SDL_EVENT_FINGER_DOWN: 0.65 else: 0.35), pressure: 0.75)
+        push(event)
+      false
+    ui.runFormWindow("Touch inertia", 160, 120, afterEvent = observe,
+      captureFirstFrame = exercise)
+    check framesAfterRelease >= 2
+    check ends == 1
+    check ui.scroll.scrollOffset(viewport.nodeId).y == 160
+    check not ui.scroll.metricsFor(viewport.nodeId).get.scrolling
 
 # Release unittest's global console formatter before the Valgrind exit check.
 resetOutputFormatters()

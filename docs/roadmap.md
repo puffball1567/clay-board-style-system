@@ -2666,6 +2666,14 @@ An explicit pointer capture made before the drag, such as a Canvas accepting
 gesture input, takes priority. The touched node and its ancestors can limit
 touch scrolling with `touch-action`.
 
+A fast release continues scrolling on the same axis and container. SDL3
+forms schedule updates only while the scroll is moving. The release velocity
+comes from recent touch samples. Motion decelerates independently of frame
+intervals and stops at the boundary, on new touch or pointer input, or on
+blur. A pause before release leaves the container in place. Custom event
+loops can opt in through `initInteractionState(touchInertia = true)` and pump
+`advanceTouchInertia` using the same nanosecond clock as their input events.
+
 ### Official Platform Primitive Candidates
 
 CBSS may provide more than the smallest paint and event mechanisms when a
