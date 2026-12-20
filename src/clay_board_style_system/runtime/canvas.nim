@@ -3,10 +3,11 @@ import std/[math, options, tables]
 import ../core/[color, computed_style, geometry, node, raster_surface]
 import ../input/[events, gamepad, touch_gestures]
 import ../paint/[layer_color_filter, paint_command, path_geometry]
+import ./canvas_stroke
 import ./gpu_direct_surface
 import ./render_surface
 
-export touch_gestures
+export canvas_stroke, touch_gestures
 
 type
   CanvasCommandKind* = enum

@@ -1616,8 +1616,10 @@ as ordinary controls. The C ABI carries the pointer metadata.
 
 [Version 0.10](#version-010-touch-and-expressive-input-scope) adds pen and touch
 coexistence, optional palm rejection and bounded touch-scroll coalescing.
-Canvas continues to receive individual pen samples. Brush-specific
-interpolation and a shared stroke builder remain drawing-layer work.
+Canvas continues to receive individual pen samples. Applications can use
+`CanvasStrokeInterpolator` for bounded position, pressure, and timestamp
+interpolation between samples. Applications choose their brush shape and
+pressure curve. The shared brush engine remains a platform primitive candidate.
 
 ## Versions 0.5 And 0.6 - Parallel Foundation Tracks
 
@@ -2107,10 +2109,9 @@ the AT-SPI registry, and dispatches focus and activation through existing UI
 mechanisms. Invalid snapshots are rejected before publication, all external
 paths and actions are checked against the current snapshot, and teardown is
 idempotent. An external `gdbus` client verifies the live protocol under ARC and
-ORC in an isolated session, with the same lifecycle covered by Valgrind. Text,
-EditableText, and Value remain deliberately unadvertised until their full
-operation surfaces exist; real assistive-technology validation remains distinct
-from protocol integration.
+ORC in an isolated session, with the same lifecycle covered by Valgrind.
+See [Linux AT-SPI Transport](accessibility.md#linux-at-spi-transport)
+for the current text capabilities and verification status.
 
 Executable `box-sizing` is also complete. Quantitative dimensions, min/max
 constraints, and flex-basis now distinguish CSS-default `content-box` from
@@ -2656,8 +2657,9 @@ Automated tests inject SDL finger and pressure events and cover cancellation,
 scrolling and text editing. Physical device verification remains open for
 touchscreen gestures, pen and palm behavior, and platform screen keyboards
 and assistive technology. The Linux AT-SPI adapter exposes menu button
-activation and the accessible control snapshot. Its dedicated Text and
-EditableText interfaces remain outside the implemented surface.
+activation, text and selection queries, caret movement and editing for enabled,
+writable text controls. The isolated D-Bus test covers Japanese and emoji
+offsets, clipboard actions and change notifications.
 
 ### Official Platform Primitive Candidates
 

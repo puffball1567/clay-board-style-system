@@ -100,6 +100,11 @@ Required behavior:
   local coordinates.
 - Pen and touch events translated into Canvas-local coordinates, preserving
   pressure, tilt, rotation, eraser, and proximity data when available.
+- Optional `CanvasStrokeInterpolator` in `Canvas2D.onInput` for filling
+  gaps between samples. Iterate `stroke.strokeSamples(input)` to receive
+  Canvas-local position, pressure and nanosecond time. The default spacing is
+  two logical pixels. Each event contributes at most 256 samples, including
+  its original endpoint. Brush code chooses how to paint each sample.
 - A frame request API for animation, with no continuous redraw while idle.
 - Clipping, overflow, opacity, transform, z-order, and pointer blocking that
   agree with the surrounding CBSS box.

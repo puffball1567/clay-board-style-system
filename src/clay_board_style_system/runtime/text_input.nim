@@ -982,6 +982,40 @@ proc setSelection*(input: TextInputHandle; first, last: int) =
   input.emitSelect()
   input.syncTextChrome()
 
+proc registerAccessibleText(input: TextInputHandle) =
+  if input.state.inputType == TextInputType.password:
+    return
+  input.root.registerAccessibleTextControl(input.container.id, AccessibleTextControl(
+    snapshot: proc(): AccessibleTextState =
+      AccessibleTextState(text: input.state.value, caret: input.state.caret,
+        first: input.state.selectionStart, last: input.state.selectionEnd,
+        editable: not (input.state.disabled or input.state.readOnly)),
+    select: proc(first, last: int): bool =
+      if input.state.disabled:
+        return false
+      input.setSelection(first, last)
+      true,
+    replace: proc(first, last: int; text: string): bool =
+      let previous = input.state.value
+      if input.state.disabled or input.state.readOnly or first < 0 or last < first or last > previous.len:
+        return false
+      let remaining = input.state.effectiveMaxLength() - (previous.len - (last - first))
+      let inserted = text.truncateAtRuneBoundary(max(0, remaining))
+      if text.len > 0 and inserted.len == 0:
+        return false
+      if previous[first ..< last] == inserted:
+        return true
+      input.state.selectionStart = first
+      input.state.selectionEnd = last
+      input.state.clampSelection()
+      input.state.caret = input.state.selectionEnd
+      if inserted.len != 0:
+        input.insertText(inserted, emitValue = true)
+      elif input.deleteSelection():
+        input.emitValueEvents()
+      true
+  ))
+
 proc moveCaretToPoint*(input: TextInputHandle; local: Vec2; extendSelection = false) =
   if not input.container.valid():
     return
@@ -1225,6 +1259,7 @@ proc textInput*(
   result.setVisibleText()
 
   let input = result
+  input.registerAccessibleText()
   let ownDisabled = params.disabled
   root.registerFieldsetTarget(proc(disabled: bool) =
     input.setDisabled(ownDisabled or disabled)

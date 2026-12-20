@@ -1407,6 +1407,38 @@ proc setSelection*(area: TextAreaHandle; first, last: int) =
   area.root.tree.setAttribute(area.container.id, "selection-end", $area.state.selectionEnd)
   area.root.tree.setAttribute(area.container.id, "scroll-y", $area.state.scrollY)
 
+proc registerAccessibleText(area: TextAreaHandle) =
+  area.root.registerAccessibleTextControl(area.container.id, AccessibleTextControl(
+    snapshot: proc(): AccessibleTextState =
+      AccessibleTextState(text: area.state.value, caret: area.state.caret,
+        first: area.state.selectionStart, last: area.state.selectionEnd,
+        editable: not (area.state.disabled or area.state.readOnly)),
+    select: proc(first, last: int): bool =
+      if area.state.disabled:
+        return false
+      area.setSelection(first, last)
+      true,
+    replace: proc(first, last: int; text: string): bool =
+      let previous = area.state.value
+      if area.state.disabled or area.state.readOnly or first < 0 or last < first or last > previous.len:
+        return false
+      let remaining = area.state.effectiveMaxLength() - (previous.len - (last - first))
+      let inserted = text.truncateAtRuneBoundary(max(0, remaining))
+      if text.len > 0 and inserted.len == 0:
+        return false
+      if previous[first ..< last] == inserted:
+        return true
+      area.state.selectionStart = first
+      area.state.selectionEnd = last
+      area.state.clampSelection()
+      area.state.caret = area.state.selectionEnd
+      if inserted.len != 0:
+        area.insertText(inserted, emitValue = true)
+      elif area.deleteSelection():
+        area.emitValueEvents()
+      true
+  ))
+
 proc moveCaretToPoint*(area: TextAreaHandle; local: Vec2; extendSelection = false) =
   if not area.container.valid():
     return
@@ -1753,6 +1785,7 @@ proc textArea*(
   result.syncScrollbarStyle(result.caretLines())
 
   let area = result
+  area.registerAccessibleText()
   let ownDisabled = params.disabled
   root.registerFieldsetTarget(proc(disabled: bool) =
     area.setDisabled(ownDisabled or disabled)

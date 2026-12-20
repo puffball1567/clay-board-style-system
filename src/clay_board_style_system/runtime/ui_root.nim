@@ -33,6 +33,15 @@ type
   FieldsetRegister* = proc(setter: DisabledSetter) {.closure.}
   ClipboardTextProvider* = proc(): string {.closure.}
   ClipboardTextWriter* = proc(text: string) {.closure.}
+  AccessibleTextState* = object
+    text*: string
+    caret*, first*, last*: int ## UTF-8 byte offsets.
+    editable*: bool
+
+  AccessibleTextControl* = object
+    snapshot*: proc(): AccessibleTextState {.closure.}
+    select*: proc(first, last: int): bool {.closure.}
+    replace*: proc(first, last: int; text: string): bool {.closure.}
   PopupCloser* = proc(target: Option[NodeId]): bool {.closure.}
   ComponentRetention* = ref RootObj
   ComponentUnmountCallback* = proc(component: ComponentRetention) {.nimcall.}
@@ -101,6 +110,7 @@ type
     clipboardTextWriter*: ClipboardTextWriter
     clipboardTextCache: string
     clipboardTextCached: bool
+    accessibleTextControls: Table[NodeId, AccessibleTextControl]
     popupClosers*: seq[PopupCloserBinding]
     mountedComponents: seq[MountedComponentBinding]
     animations: AnimationClock
@@ -193,6 +203,19 @@ proc initUiRoot*(): UiRoot =
 proc invalidate*(root: UiRoot; domain: DirtyDomain) =
   if not root.isNil:
     root.pendingInvalidation.markDirty(domain)
+
+proc registerAccessibleTextControl*(
+    root: UiRoot; target: NodeId; control: AccessibleTextControl
+) =
+  if root.tree.isValid(target):
+    root.accessibleTextControls[target] = control
+
+proc accessibleTextControl*(root: UiRoot; target: NodeId): Option[AccessibleTextControl] =
+  if root.tree.isValid(target) and root.tree.isWithinFocusScope(target) and
+      not root.tree.isInert(target) and not root.tree.isAccessibleHidden(target) and
+      root.tree.semanticInfo(target).role != arPasswordText and
+      target in root.accessibleTextControls:
+    result = some(root.accessibleTextControls[target])
 
 proc invalidate*(root: UiRoot; domains: set[DirtyDomain]) =
   if not root.isNil:
@@ -1148,6 +1171,7 @@ proc disposeSubtree*(
     root.validationDependencies.del source
   for id in removedIds:
     root.validationRefreshActive.excl id
+    root.accessibleTextControls.del id
 
   for id in removedIds:
     let surface = root.tree.nodes[id.nodeIndex].renderSurfaceId

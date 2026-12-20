@@ -29,6 +29,12 @@ release. Before 1.0, minor releases may contain public API changes.
   menu. Drag either handle to adjust the selection. The menu uses the existing
   clipboard actions, and the SDL3 renderer exposes screen keyboard availability
   and visibility.
+- Canvas applications can interpolate stroke samples between pointer events.
+  The opt-in helper preserves event endpoints and interpolates position,
+  pressure, and time in Canvas-local coordinates.
+- The Linux AT-SPI transport exposes text, caret and selection queries for
+  text inputs and textareas. Assistive clients can edit writable fields
+  through the existing control and clipboard operations.
 
 ### Changed
 

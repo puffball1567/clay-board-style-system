@@ -5,7 +5,9 @@ repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
 tmp_dir="$(mktemp -d)"
 fixture="$tmp_dir/atspi_fixture"
 log="$tmp_dir/fixture.log"
+signals="$tmp_dir/text-signals.log"
 fixture_pid=""
+monitor_pid=""
 memory_model="${CBSS_MEMORY_MODEL:-arc}"
 use_valgrind="${CBSS_ATSPI_VALGRIND:-0}"
 atspi_null_path="/org/a11y/atspi/null"
@@ -19,6 +21,10 @@ case "$memory_model" in
 esac
 
 cleanup() {
+  if [[ -n "$monitor_pid" ]]; then
+    kill "$monitor_pid" 2>/dev/null || true
+    wait "$monitor_pid" 2>/dev/null || true
+  fi
   if [[ -n "$fixture_pid" ]] && kill -0 "$fixture_pid" 2>/dev/null; then
     kill "$fixture_pid" 2>/dev/null || true
     wait "$fixture_pid" 2>/dev/null || true
@@ -32,6 +38,9 @@ report_failure() {
   if [[ -f "$log" ]]; then
     printf '%s\n' "--- AT-SPI fixture log ---" >&2
     cat "$log" >&2
+  fi
+  if [[ -f "$signals" ]]; then
+    cat "$signals" >&2
   fi
   exit "$status"
 }
@@ -80,6 +89,17 @@ root_path="$(awk '/^ROOT / { print $2; exit }' "$log")"
 button_path="$(awk '/^BUTTON / { print $2; exit }' "$log")"
 checkbox_path="$(awk '/^CHECKBOX / { print $2; exit }' "$log")"
 slider_path="$(awk '/^SLIDER / { print $2; exit }' "$log")"
+entry_path="$(awk '/^ENTRY / { print $2; exit }' "$log")"
+readonly_path="$(awk '/^READONLY / { print $2; exit }' "$log")"
+password_path="$(awk '/^PASSWORD / { print $2; exit }' "$log")"
+
+atspi_call() {
+  local path="$1"
+  local method="$2"
+  shift 2
+  gdbus call --address "$address" --dest "$bus_name" --object-path "$path" \
+    --method "$method" "$@"
+}
 
 toolkit_result="$(gdbus call --address "$address" --dest "$bus_name" \
   --object-path "$root_path" --method org.freedesktop.DBus.Properties.Get \
@@ -140,9 +160,59 @@ action_result="$(gdbus call --address "$address" --dest "$bus_name" \
   --object-path "$button_path" --method org.a11y.atspi.Action.DoAction 0)"
 [[ "$action_result" == *"true"* ]]
 
+text="org.a11y.atspi.Text"
+editable="org.a11y.atspi.EditableText"
+interfaces="org.a11y.atspi.Accessible.GetInterfaces"
+[[ "$(atspi_call "$entry_path" "$interfaces")" == *"$editable"* ]]
+[[ "$(atspi_call "$readonly_path" "$interfaces")" == *"$text"* ]]
+[[ "$(atspi_call "$readonly_path" "$interfaces")" != *"$editable"* ]]
+[[ "$(atspi_call "$password_path" "$interfaces")" != *"$text"* ]]
+[[ "$(atspi_call "$entry_path" org.freedesktop.DBus.Properties.Get "$text" CharacterCount)" == '(<4>,)' ]]
+[[ "$(atspi_call "$entry_path" "$text.GetText" 1 3)" == "('日🙂',)" ]]
+[[ "$(atspi_call "$entry_path" "$text.GetCharacterAtOffset" 2)" == '(128578,)' ]]
+[[ "$(atspi_call "$readonly_path" "$text.GetStringAtOffset" 7 3)" == "('second', 6, 12)" ]]
+
+stdbuf -oL gdbus monitor --address "$address" --dest "$bus_name" \
+  --object-path "$entry_path" >"$signals" 2>&1 &
+monitor_pid="$!"
+for _ in $(seq 1 100); do
+  if grep -q 'is owned by' "$signals"; then
+    break
+  fi
+  sleep 0.02
+done
+grep -q 'is owned by' "$signals"
+
+[[ "$(atspi_call "$entry_path" "$text.AddSelection" 1 3)" == '(true,)' ]]
+[[ "$(atspi_call "$entry_path" "$text.GetNSelections")" == '(1,)' ]]
+[[ "$(atspi_call "$entry_path" "$text.GetSelection" 0)" == '(1, 3)' ]]
+[[ "$(atspi_call "$entry_path" "$text.SetSelection" 0 2 3)" == '(true,)' ]]
+[[ "$(atspi_call "$entry_path" "$text.GetSelection" 0)" == '(2, 3)' ]]
+[[ "$(atspi_call "$entry_path" "$text.RemoveSelection" 0)" == '(true,)' ]]
+[[ "$(atspi_call "$entry_path" "$text.GetNSelections")" == '(0,)' ]]
+[[ "$(atspi_call "$entry_path" "$text.SetCaretOffset" 5)" == '(false,)' ]]
+[[ "$(atspi_call "$entry_path" "$text.SetCaretOffset" 2)" == '(true,)' ]]
+[[ "$(atspi_call "$entry_path" org.freedesktop.DBus.Properties.Get "$text" CaretOffset)" == '(<2>,)' ]]
+
+[[ "$(atspi_call "$entry_path" "$editable.InsertText" 2 '界🙂' 4)" == '(true,)' ]]
+[[ "$(atspi_call "$entry_path" "$text.GetText" 0 5)" == "('A日界🙂B',)" ]]
+[[ "$(atspi_call "$entry_path" "$editable.CopyText" 1 3)" == '()' ]]
+[[ "$(atspi_call "$entry_path" "$editable.DeleteText" 1 3)" == '(true,)' ]]
+[[ "$(atspi_call "$entry_path" "$editable.PasteText" 2)" == '(true,)' ]]
+[[ "$(atspi_call "$entry_path" "$text.GetText" 0 5)" == "('A🙂日界B',)" ]]
+[[ "$(atspi_call "$entry_path" "$editable.CutText" 1 2)" == '(true,)' ]]
+[[ "$(atspi_call "$entry_path" "$text.GetText" 0 4)" == "('A日界B',)" ]]
+[[ "$(atspi_call "$entry_path" "$editable.SetTextContents" '完了🙂')" == '(true,)' ]]
+[[ "$(atspi_call "$entry_path" "$text.GetText" 0 3)" == "('完了🙂',)" ]]
+
 wait "$fixture_pid"
 fixture_pid=""
+grep -q "TextChanged ('insert', 2, 1," "$signals"
+grep -q "TextChanged ('delete', 1, 2," "$signals"
+grep -q "TextCaretMoved" "$signals"
+grep -q "TextSelectionChanged" "$signals"
 grep -q '^ACTIVATIONS 1$' "$log"
+grep -q '^EDITS 5$' "$log"
 grep -q '^CLOSED true$' "$log"
 
 printf 'Linux AT-SPI D-Bus session integration passed under %s.\n' \
