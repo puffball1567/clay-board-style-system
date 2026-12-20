@@ -841,11 +841,14 @@ proc renderSurfaceDescriptor*(
             of iekTouchEnd: tgsUp
             else: tgsCancel
           lastTouchTime = sample.timestamp
-          let gesture = gestures.feed(TouchGestureSample(kind: kind,
+          let outcome = gestures.feedEvents(TouchGestureSample(kind: kind,
             contact: (sample.touchDeviceId, sample.pointer.get.deviceId),
             position: sample.position.get, timestamp: sample.timestamp))
-          if gesture.isSome:
-            canvas.onTouchGesture(canvas, gesture.get)
+          let callback = canvas.onTouchGesture
+          if outcome.gesture.isSome:
+            callback(canvas, outcome.gesture.get)
+          if outcome.swipe.isSome and canvas.onTouchGesture == callback:
+            callback(canvas, outcome.swipe.get)
           result = true
         if not canvas.onInput.isNil:
           result = canvas.onInput(canvas, event) or result,

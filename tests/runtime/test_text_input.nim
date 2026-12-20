@@ -3,6 +3,39 @@ import std/[options, strutils, unittest]
 import clay_board_style_system
 import clay_board_style_system/generated/default_properties
 
+suite "touch selection handles":
+  test "dragging the first handle keeps the opposite endpoint anchored":
+    let ui = initUiRoot()
+    let field = ui.textInput(TextInputParams(value: "alpha beta"),
+      style = uiStyle([width(220), height(40)]))
+    field.focus()
+    field.setSelection(8, 8)
+    var menu = contextMenuEvent(vec2(0, 0), 3)
+    menu.pointer = some(touchPointerData(1, 0, false))
+    discard ui.handleEvent(DispatchResult(target: some(field.container.nodeId), event: menu))
+    check field.selectedText == "beta"
+
+    var diagnostics: Diagnostics
+    let styles = resolveTreeStyles(ui.tree, ui.styleSheets(), defaultProperties(), diagnostics)
+    let layout = computeLayout(ui.tree, styles, size(220, 40))
+    var fieldOrigin: Vec2
+    var handle: Option[Rect]
+    for item in layout.boxes:
+      if item.node == field.container.nodeId:
+        fieldOrigin = vec2(item.rect.x, item.rect.y)
+      if ui.tree.nodes[item.node.nodeIndex].hasGroup("touch-selection-handle") and
+          (handle.isNone or item.rect.x < handle.get.x):
+        handle = some(item.rect)
+    require handle.isSome
+    let grab = vec2(handle.get.x + handle.get.w / 2 - fieldOrigin.x,
+      handle.get.y + handle.get.h / 2 - fieldOrigin.y)
+    discard ui.handleEvent(DispatchResult(target: some(field.container.nodeId), local: some(grab),
+      event: touchStartEvent(grab, deviceId = 2)))
+    let left = vec2(0, grab.y)
+    discard ui.handleEvent(DispatchResult(target: some(field.container.nodeId), local: some(left),
+      event: touchMoveEvent(left, deviceId = 2)))
+    check field.selectedText == "alpha beta"
+
 suite "text input component":
   proc lengthDecl(rule: StyleRule; property: string): Option[float32] =
     for declaration in rule.declarations:

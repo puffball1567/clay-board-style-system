@@ -1699,6 +1699,59 @@ suite "input events":
     check state.activeTouchCount == 0
     check state.processInput(tree, regions, released).len == 0
 
+  test "pen contact allows independent touch input or suppresses it by policy":
+    for policy in [prDisabled, prWhilePenDown]:
+      var tree = initTree()
+      let target = tree.addBox()
+      let regions = [HitRegion(node: target, rect: rect(0, 0, 80, 40))]
+      var state = initInteractionState(palmRejection = policy)
+      let pen = PointerData(device: pdkPenDirect, deviceId: 5, axes: {paPressure},
+        pressure: 0.4, primary: true, contact: true, inProximity: true)
+      discard state.processInput(tree, regions, pointerDownEvent(vec2(12, 10), 0, some(pen)))
+      let touch = state.processInput(tree, regions, touchStartEvent(vec2(8, 8), deviceId = 1))
+      check touch.len == (if policy == prDisabled: 1 else: 0)
+      if touch.len > 0:
+        check touch[0].event.isSecondaryTouch
+        discard state.processInput(tree, regions, touchEndEvent(vec2(8, 8), deviceId = 1))
+      let removed = state.processInput(tree, regions, penProximityEvent(false, pen))
+      check removed.anyIt(it.event.kind == iekPointerCancel and it.target == some(target))
+      check state.pressedTarget.isNone
+      let next = state.processInput(tree, regions, touchStartEvent(vec2(8, 8), deviceId = 2))
+      check next.anyIt(it.event.kind == iekTouchStart and not it.event.isSecondaryTouch)
+
+  test "opt-in palm rejection cancels existing touches when a pen starts drawing":
+    var tree = initTree()
+    let target = tree.addBox()
+    let regions = [HitRegion(node: target, rect: rect(0, 0, 80, 40))]
+    var state = initInteractionState(palmRejection = prWhilePenDown)
+    discard state.processInput(tree, regions, touchStartEvent(vec2(8, 8), deviceId = 1))
+    let pen = PointerData(device: pdkPenUnknown, deviceId: 5, contact: true, primary: true)
+    let down = state.processInput(tree, regions, pointerDownEvent(vec2(12, 10), 0, some(pen)))
+    check down.anyIt(it.event.kind == iekTouchCancel)
+    check state.activeTouchCount == 0
+    let canceled = state.cancelPenContacts(tree, regions, 5)
+    check canceled.anyIt(it.event.kind == iekPointerCancel)
+    check state.processInput(tree, regions, touchMoveEvent(vec2(8, 9), deviceId = 1)).len == 0
+    check state.canStartPrimaryTouch
+
+  test "starting a pen stroke preserves a finger already delivering raw input":
+    var tree = initTree()
+    let target = tree.addBox()
+    let regions = [HitRegion(node: target, rect: rect(0, 0, 80, 40))]
+    var state = initInteractionState()
+    discard state.processInput(tree, regions, touchStartEvent(vec2(8, 8), deviceId = 1))
+    let pen = PointerData(device: pdkPenDirect, deviceId: 5, contact: true, primary: true)
+    let down = state.processInput(tree, regions, pointerDownEvent(vec2(12, 10), 0, some(pen)))
+    check down.anyIt(it.event.kind == iekPointerCancel and it.target == some(target))
+    check not down.anyIt(it.event.kind == iekTouchCancel)
+    let motion = state.processInput(tree, regions, touchMoveEvent(vec2(15, 8), deviceId = 1))
+    require motion.len == 1
+    check motion[0].event.kind == iekTouchMove and motion[0].event.isSecondaryTouch
+    check motion[0].target == some(target)
+    let released = state.processInput(tree, regions, touchEndEvent(vec2(15, 8), deviceId = 1))
+    check released.len == 1 and released[0].event.kind == iekTouchEnd
+    check state.pressedTarget == some(target)
+
   test "js and ts style event slots can be registered":
     var registry = initEventRegistry()
     let node = NodeId(1)

@@ -910,6 +910,12 @@ proc textInputCursor*(target: Sdl3Renderer): int =
 proc textInputActive*(target: Sdl3Renderer): bool =
   target.textInputRunning
 
+proc screenKeyboardAvailable*(target: Sdl3Renderer): bool =
+  not target.window.isNil and SDL3.hasScreenKeyboardSupport()
+
+proc screenKeyboardVisible*(target: Sdl3Renderer): bool =
+  not target.window.isNil and SDL3.screenKeyboardShown(target.window)
+
 proc setImeCandidatesEnabled*(target: var Sdl3Renderer; enabled: bool) =
   target.imeCandidatesEnabled = enabled
 

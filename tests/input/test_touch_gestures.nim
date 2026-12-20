@@ -119,4 +119,20 @@ suite "continuous touch gestures":
     check gesture.nextLongPressDeadline.isNone
     check gesture.advanceTouchTime(400).isNone
 
+  test "a fast directional swipe follows pan end and a pause only ends the pan":
+    for stopped in [false, true]:
+      var gesture = initTouchGestureRecognizer()
+      discard gesture.feedAt(tgsDown, 1, 80, 40, 100_000_000)
+      check gesture.feedAt(tgsMove, 1, 20, 45, 140_000_000).get.phase == tgpBegin
+      let ended = gesture.feedEvents(TouchGestureSample(kind: tgsUp,
+        contact: (1'u64, 1'u64), position: vec2(20, 45),
+        timestamp: if stopped: 240_000_000'u64 else: 150_000_000'u64))
+      check ended.gesture.get.kind == tgPan and ended.gesture.get.phase == tgpEnd
+      if stopped:
+        check ended.swipe.isNone
+      else:
+        check ended.swipe.get.kind == tgSwipe and ended.swipe.get.direction == tsdLeft
+        check ended.swipe.get.translation == vec2(-60, 5)
+      check gesture.feedAt(tgsUp, 1, 20, 45).isNone
+
 resetOutputFormatters()

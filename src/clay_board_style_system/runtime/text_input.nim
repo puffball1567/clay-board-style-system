@@ -4,6 +4,7 @@ import ../core/[color, computed_style, declaration, geometry, node, rule, select
 import ../input/events
 import ../text/text_engine
 import ./form
+import ./touch_text_selection
 import ./ui_root
 import ./validation
 
@@ -58,6 +59,7 @@ type
     horizontalScroll*: float32
     caretStyleIndex*: Option[int]
     selectionStyleIndex*: Option[int]
+    touchSelection: TouchSelectionChrome
     validation*: ValidationBinding[string]
 
   TextInputVisibleInfo = tuple[
@@ -544,6 +546,7 @@ proc syncSelectionStyle(input: TextInputHandle; visible: TextInputVisibleInfo) =
   var width = 0.0'f32
   var top = 0.0'f32
   var height = 0.0'f32
+  var handles: array[2, Option[Vec2]]
   var show = input.state.focused and bounds.first != bounds.last and first < last
   if show:
     let startCaret = input.root.textEngine.caret(TextCaretInput(
@@ -572,6 +575,14 @@ proc syncSelectionStyle(input: TextInputHandle; visible: TextInputVisibleInfo) =
     show = width > 0.0'f32
     top = min(startCaret.position.y, endCaret.position.y)
     height = max(1.0'f32, max(startCaret.height, endCaret.height))
+    if input.state.touchSelection.enabled:
+      for index, caret in [startCaret, endCaret]:
+        let x = caret.position.x - input.state.horizontalScroll
+        let y = input.state.textVerticalOffset + caret.position.y + caret.height * 0.75'f32
+        if x >= 0 and x <= input.effectiveTextMaxWidth().get(float32.high) and
+            ((index == 0 and bounds.first >= visibleStart) or
+              (index == 1 and bounds.last <= visibleEnd)):
+          handles[index] = some(vec2(input.state.textLeftInset + x, y))
   let sheet = styleSheet([
     rule(
       target(input.selectionNode.id),
@@ -590,6 +601,7 @@ proc syncSelectionStyle(input: TextInputHandle; visible: TextInputVisibleInfo) =
   else:
     input.root.componentStyles.add sheet
     input.state.selectionStyleIndex = some(input.root.componentStyles.len - 1)
+  input.state.touchSelection.syncTouchSelection(input.container, handles)
 
 proc setVisibleText(input: TextInputHandle) =
   when defined(cbssTracePerf):
@@ -1019,6 +1031,8 @@ proc blur*(input: TextInputHandle) =
   if not input.container.valid():
     return
   input.state.focused = false
+  input.state.touchSelection.enabled = false
+  input.state.touchSelection.dragAnchor = none(int)
   input.container.removeState(esFocus)
   input.state.collapseSelection()
   input.state.composingText = ""
@@ -1229,7 +1243,11 @@ proc textInput*(
     if button in [0, 1] and event.local.isSome:
       input.focus()
       input.state.selecting = true
-      input.moveCaretToPoint(event.local.get, extendSelection = event.event.shiftKey)
+      if event.event.pointer.isNone or event.event.pointer.get.device != pdkTouch or
+          not input.state.touchSelection.beginHandleDrag(event.local.get, input.state.selectionBounds()):
+        input.state.touchSelection.enabled = false
+        input.state.touchSelection.dragAnchor = none(int)
+        input.moveCaretToPoint(event.local.get, extendSelection = event.event.shiftKey)
       discard event.capturePointer()
     ignoredEvent()
   )
@@ -1239,6 +1257,8 @@ proc textInput*(
       input.state.selecting = false
       return stoppedEvent()
     if input.state.selecting and event.local.isSome:
+      if input.state.touchSelection.dragAnchor.isSome:
+        input.state.selectionStart = input.state.touchSelection.dragAnchor.get
       input.moveCaretToPoint(event.local.get, extendSelection = true)
     ignoredEvent()
   )
@@ -1247,17 +1267,30 @@ proc textInput*(
       input.state.selecting = false
       return stoppedEvent()
     if input.state.selecting and event.local.isSome:
+      if input.state.touchSelection.dragAnchor.isSome:
+        input.state.selectionStart = input.state.touchSelection.dragAnchor.get
       input.moveCaretToPoint(event.local.get, extendSelection = true)
     ignoredEvent()
   )
   root.events.addInternalEventHandler(input.container.id, iekPointerUp, proc(event: DispatchResult): EventOutcome =
     input.state.selecting = false
+    input.state.touchSelection.dragAnchor = none(int)
     discard event.releasePointer()
     ignoredEvent()
   )
   root.events.addInternalEventHandler(input.container.id, iekPointerCancel, proc(event: DispatchResult): EventOutcome =
     input.state.selecting = false
+    input.state.touchSelection.dragAnchor = none(int)
     discard event.releasePointer()
+    ignoredEvent()
+  )
+  root.events.addInternalEventHandler(input.container.id, iekContextMenu, proc(event: DispatchResult): EventOutcome =
+    if event.event.pointer.isSome and event.event.pointer.get.device == pdkTouch and
+        input.state.inputType != TextInputType.password:
+      input.state.touchSelection.enabled = true
+      let bounds = if input.state.hasSelection(): input.state.selectionBounds()
+        else: touchSelectionBounds(input.state.value, input.state.caret)
+      input.setSelection(bounds.first, bounds.last)
     ignoredEvent()
   )
   root.events.addInternalEventHandler(input.container.id, iekDragEnd, proc(event: DispatchResult): EventOutcome =

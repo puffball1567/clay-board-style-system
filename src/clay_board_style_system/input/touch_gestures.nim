@@ -16,7 +16,10 @@ type
     timestamp*: uint64
 
   TouchGestureKind* = enum
-    tgPan, tgTransform, tgTap, tgDoubleTap, tgLongPress
+    tgPan, tgTransform, tgTap, tgDoubleTap, tgLongPress, tgSwipe
+
+  TouchSwipeDirection* = enum
+    tsdNone, tsdLeft, tsdRight, tsdUp, tsdDown
 
   TouchGesturePhase* = enum
     tgpBegin, tgpUpdate, tgpEnd, tgpCancel
@@ -29,6 +32,10 @@ type
     translation*: Vec2 ## Total displacement from the gesture origin.
     scale*: float64 ## Total scale relative to the original finger separation.
     rotation*: float64 ## Total rotation in radians, clockwise in window coordinates.
+    direction*: TouchSwipeDirection ## Set for tgSwipe.
+
+  TouchGestureEvents* = object
+    gesture*, swipe*: Option[TouchGesture]
 
   TouchGestureRecognizer* = object
     contacts: array[2, TouchGestureSample]
@@ -40,11 +47,16 @@ type
     startDistance, previousAngle: float64
     panThreshold: float32
     startTime, doubleTapIntervalNs, longPressDelayNs: uint64
+    swipeDistance: float32
+    swipeDurationNs: uint64
 
 const
   defaultTouchPanThreshold* = 6'f32
   defaultDoubleTapIntervalNs* = 300_000_000'u64
   defaultLongPressDelayNs* = 500_000_000'u64
+  defaultSwipeDistance* = 40'f32
+  defaultSwipeDurationNs* = 350_000_000'u64
+  maxSwipeReleaseDelayNs = 80_000_000'u64
   minimumFingerSeparation = 1.0
 
 proc finite(value: SomeFloat): bool =
@@ -53,13 +65,19 @@ proc finite(value: SomeFloat): bool =
 proc initTouchGestureRecognizer*(
     panThreshold = defaultTouchPanThreshold;
     doubleTapIntervalNs = defaultDoubleTapIntervalNs;
-    longPressDelayNs = defaultLongPressDelayNs
+    longPressDelayNs = defaultLongPressDelayNs;
+    swipeDistance = defaultSwipeDistance;
+    swipeDurationNs = defaultSwipeDurationNs
 ): TouchGestureRecognizer =
   if not panThreshold.finite or panThreshold < 0:
     raise newException(ValueError, "Pan threshold must be finite and non-negative")
   result.panThreshold = panThreshold
   result.doubleTapIntervalNs = doubleTapIntervalNs
   result.longPressDelayNs = longPressDelayNs
+  if not swipeDistance.finite or swipeDistance < 0:
+    raise newException(ValueError, "Swipe distance must be finite and non-negative")
+  result.swipeDistance = swipeDistance
+  result.swipeDurationNs = swipeDurationNs
 
 proc distance(a, b: Vec2): float64 =
   hypot(b.x.float64 - a.x.float64, b.y.float64 - a.y.float64)
@@ -192,7 +210,7 @@ proc update(
   recognizer.active = some(event)
   some(event)
 
-proc feed*(
+proc feedGesture(
     recognizer: var TouchGestureRecognizer; sample: TouchGestureSample
 ): Option[TouchGesture] =
   ## Track up to two fingers. A surviving finger must lift before another
@@ -239,3 +257,34 @@ proc feed*(
       recognizer.contacts[0] = recognizer.contacts[1]
     dec recognizer.count
     recognizer.suppressed = recognizer.count > 0
+
+proc feedEvents*(
+    recognizer: var TouchGestureRecognizer; sample: TouchGestureSample
+): TouchGestureEvents =
+  ## A successful swipe follows the end of its pan in the same input batch.
+  let swipeCandidate = sample.kind == tgsUp and recognizer.count == 1 and
+    recognizer.contacts[0].contact == sample.contact and
+    sample.timestamp >= recognizer.contacts[0].timestamp and
+    sample.timestamp - recognizer.contacts[0].timestamp <= maxSwipeReleaseDelayNs and
+    sample.timestamp >= recognizer.startTime and recognizer.swipeDurationNs != 0 and
+    sample.timestamp - recognizer.startTime <= recognizer.swipeDurationNs
+  result.gesture = recognizer.feedGesture(sample)
+  if swipeCandidate and result.gesture.isSome:
+    var pan = result.gesture.get
+    let x = pan.translation.x
+    let y = pan.translation.y
+    if pan.kind == tgPan and pan.phase == tgpEnd and
+        max(abs(x), abs(y)) >= recognizer.swipeDistance:
+      pan.kind = tgSwipe
+      pan.direction =
+        if abs(x) >= abs(y):
+          if x < 0: tsdLeft else: tsdRight
+        elif y < 0: tsdUp
+        else: tsdDown
+      result.swipe = some(pan)
+
+proc feed*(
+    recognizer: var TouchGestureRecognizer; sample: TouchGestureSample
+): Option[TouchGesture] =
+  ## Use feedEvents to receive the additional swipe notification.
+  recognizer.feedGesture(sample)

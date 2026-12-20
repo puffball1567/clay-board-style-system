@@ -1601,44 +1601,23 @@ is played, captured, mixed, or recorded.
 
 ## Pen, Touch, And Expressive Input
 
-Status: `In progress`
-
 CBSS should support pen input as more than mouse emulation. A stylus can still
 participate in ordinary pointer interaction, while Canvas, drawing controls,
 and applications that need it can receive the richer pen data without losing
 the common event model.
 
-Planned work:
+The shared `PointerData` contract carries stable-in-process device identity,
+contact, buttons, eraser, proximity and source timestamps. Optional axes
+include pressure, tangential pressure, tilt, rotation, distance and slider.
+The reported axis set distinguishes an unavailable value from a reported zero.
+SDL3 converts pen down, up, motion, axis, button and proximity events.
+Canvas supplies local and window coordinates and uses the same capture path
+as ordinary controls. The C ABI carries the pointer metadata.
 
-- Implemented on the Version 0.3 development line: one typed pointer metadata
-  contract shared by mouse, touch, and pen; source timestamps;
-  stable-in-process device identity;
-  optional pressure, tangential pressure, x/y tilt, rotation, distance, and
-  slider axes; contact, buttons, eraser, and proximity state; SDL3 event
-  conversion; Canvas/RenderSurface-local routing; C ABI transport; and
-  deterministic injected-event tests. Axis availability is explicit and no
-  unsupported value is fabricated.
-
-- A typed `PenEvent` carrying stable-in-session device identity, local and
-  window coordinates, contact state, buttons, eraser-tip state, and timestamp.
-- Normalized pressure, tangential pressure, x/y tilt, barrel rotation,
-  distance/proximity, and slider data when the operating system and device
-  provide each axis.
-- Down, up, motion, axis, button, proximity-in, and proximity-out handling,
-  with pointer capture and Canvas-local coordinate conversion that agree with
-  mouse and touch behavior.
-- High-rate motion coalescing and stroke interpolation that preserve drawing
-  quality without triggering a layout or full UI repaint for every sample.
-- Declarative drawing surfaces where CSS-inspired styles control box placement,
-  clipping, compositing, opacity, transform, and stacking; typed brush and
-  application data control pressure-to-width, opacity, texture, and eraser
-  behavior.
-- Capability reporting and graceful fallback to ordinary pointer input. Not
-  every OS, driver, or pen reports every axis, so unavailable data must be
-  distinguishable from a meaningful zero value.
-- Native device tests where contributors have compatible hardware, alongside
-  deterministic injected-event tests for routing, pressure curves, and stroke
-  generation.
+[Version 0.10](#version-010-touch-and-expressive-input-scope) adds pen and touch
+coexistence, optional palm rejection and bounded touch-scroll coalescing.
+Canvas continues to receive individual pen samples. Brush-specific
+interpolation and a shared stroke builder remain drawing-layer work.
 
 ## Versions 0.5 And 0.6 - Parallel Foundation Tracks
 
@@ -2612,31 +2591,6 @@ portable public contract.
 
 ### Version 0.10 Touch And Expressive Input Scope
 
-The existing pointer metadata, touch source identity, pen axes, pressure,
-tilt, rotation, eraser state, capture, and injected-event foundations remain in
-place. Version 0.10 completes application-facing touch interaction:
-
-- stable multi-touch contact tracking with per-contact identity, local and
-  window coordinates, capture, cancellation, and deterministic cleanup;
-- typed pan, pinch/zoom, rotate, swipe, tap, double-tap, long-press, and
-  configurable gesture recognizers built above raw pointer/touch events;
-- explicit gesture arbitration so scrolling, controls, Canvas drawing, and
-  application gestures do not all consume the same contact accidentally;
-- touch-oriented kinetic scrolling, drag thresholds, overscroll policy, and
-  high-rate coalescing without layout or full-tree work per sample;
-- pen and touch coexistence, optional palm-rejection policy, pressure-driven
-  Canvas input, and capability reporting for hardware-dependent axes;
-- touch focus, virtual-keyboard, text-selection handle, context-menu, and
-  accessibility behavior through platform adapters where the OS exposes the
-  required capability; and
-- deterministic injected multi-contact tests plus native device scenarios for
-  supported contributor hardware.
-
-Raw events remain available to games, drawing tools, and specialized controls.
-The gesture layer is an opt-in interpretation above them, not a replacement for
-SDL3 input or an assumption that every touch must become a browser-style
-gesture.
-
 The SDL3 form host receives native finger events and cancels tracked contacts
 on blur. The first touch uses the existing pointer-compatible control path.
 Additional fingers retain their initial targets and deliver raw samples
@@ -2656,6 +2610,10 @@ within 300 ms reports a double tap. A stationary contact held for 500 ms
 reports a single long press. Starting a pan, adding another finger, or
 canceling a contact disarms the hold. The SDL3 form host wakes at the
 deadline without requesting animation frames while the finger is still.
+After a one-finger pan travels at least 40 logical pixels on its dominant
+axis within 350 ms, a quick release emits `tgSwipe` after the pan end.
+`TouchGesture.direction` identifies the direction. Use
+`TouchGestureRecognizer.feedEvents` for both notifications in custom hosts.
 
 In scrollable content, a primary touch can click a control until it moves
 past the drag threshold. A drag cancels the pending press when a scroll
@@ -2673,6 +2631,33 @@ intervals and stops at the boundary, on new touch or pointer input, or on
 blur. A pause before release leaves the container in place. Custom event
 loops can opt in through `initInteractionState(touchInertia = true)` and pump
 `advanceTouchInertia` using the same nanosecond clock as their input events.
+The form host groups up to 32 adjacent moves for an owned scroll within 20 ms.
+It dispatches reversals and contact boundaries in order, and delivers every
+sample to raw Canvas input and the optional `afterEvent` observer.
+
+Pen strokes retain independent raw finger input by default. When a pen takes
+over an existing pointer-compatible press, the finger can still deliver raw
+samples to its original target. Set `palmRejection = prWhilePenDown` on
+`runFormWindow` or `initInteractionState` to cancel active touches on pen
+contact and suppress new contacts until the last pen lifts or leaves proximity.
+Inspect the sample's `PointerData.axes` for reported capabilities such as
+pressure and tilt.
+
+In `textInput` and `textArea`, holding a finger over text selects an ASCII
+word or a Unicode grapheme. The selection handles extend or shrink that range.
+The edit menu uses the existing Cut, Copy, Paste, Delete and Select All
+actions. Its items expose accessible button actions, and the text control
+updates its selection attributes. Password fields skip the touch edit menu.
+The SDL3 host starts platform text input for focused fields. SDL3 renderer
+queries report whether the platform provides a screen keyboard and whether
+it is visible.
+
+Automated tests inject SDL finger and pressure events and cover cancellation,
+scrolling and text editing. Physical device verification remains open for
+touchscreen gestures, pen and palm behavior, and platform screen keyboards
+and assistive technology. The Linux AT-SPI adapter exposes menu button
+activation and the accessible control snapshot. Its dedicated Text and
+EditableText interfaces remain outside the implemented surface.
 
 ### Official Platform Primitive Candidates
 

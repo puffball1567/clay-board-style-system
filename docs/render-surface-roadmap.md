@@ -153,10 +153,11 @@ grant file access, borrow arbitrary application memory indefinitely, or infer
 pixel ownership from a raw pointer.
 
 This surface is the minimum efficient display boundary for a desktop drawing
-application. Existing mouse and pen events can drive strokes in Version 0.7;
-the multi-touch gestures, gesture arbitration, and palm rejection planned for
-Version 0.10 improve touch-tablet workflows but are not prerequisites for
-mouse- or pen-driven drawing.
+application. Existing mouse and pen events can drive strokes in Version 0.7.
+Version 0.10 adds multi-touch gestures, gesture arbitration, and optional
+palm rejection for touch-tablet workflows. See
+[Version 0.10 Touch And Expressive Input Scope](roadmap.md#version-010-touch-and-expressive-input-scope)
+for the SDL3 host settings and verification status.
 
 Sprites and tile maps are first-class Canvas drawing targets. They are not a
 second layout system: a `SpriteAnimation` or `TileMap` lives inside a resolved

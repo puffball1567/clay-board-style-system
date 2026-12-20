@@ -21,6 +21,20 @@ release. Before 1.0, minor releases may contain public API changes.
 - SDL3 forms continue scrolling after a fast touch drag. Motion slows to a
   stop, respects the scroll boundary, and stops early on renewed input
   or window blur.
+- Canvas reports directional swipes after the end of a fast one-finger pan.
+- SDL3 forms can receive pen strokes and raw finger input at the same time.
+  Set `palmRejection = prWhilePenDown` to suppress finger contacts while a pen
+  tip is down. Canvas continues to receive individual pen pressure samples.
+- Hold a finger on a text input or textarea to select text and open its edit
+  menu. Drag either handle to adjust the selection. The menu uses the existing
+  clipboard actions, and the SDL3 renderer exposes screen keyboard availability
+  and visibility.
+
+### Changed
+
+- SDL3 forms combine adjacent same-direction touch moves after a scroll
+  container takes ownership. Reversals, contact transitions and raw Canvas
+  samples still receive separate dispatches.
 
 ## [0.9.0] - 2026-12-18
 

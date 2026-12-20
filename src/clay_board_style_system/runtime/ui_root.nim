@@ -1252,6 +1252,7 @@ proc defaultContextMenuPanelStyle(root: UiRoot): UiStyle =
 proc syncDefaultContextMenuStyle*(root: UiRoot) =
   if root.defaultContextMenuNode.isNone:
     return
+  root.tree.setAccessibleHidden(root.defaultContextMenuNode.get, not root.defaultContextMenuOpen)
   let sheet = styleSheet([
     rule(target(root.defaultContextMenuNode.get), root.defaultContextMenuPanelStyle().declarations, priority = 5000)
   ])
@@ -1975,10 +1976,15 @@ proc defaultContextMenuItemDisabledStyle(): UiStyle =
   ])
 
 proc dispatchDefaultContextMenuAction(root: UiRoot; item: ContextMenuItem): bool =
+  if not root.defaultContextMenuOpen:
+    return false
   if item.disabled or root.defaultContextMenuTarget.isNone:
     discard root.closeDefaultContextMenu()
     return true
   let target = root.defaultContextMenuTarget.get
+  if not root.tree.isValid(target) or not root.tree.isWithinFocusScope(target) or
+      root.tree.isInert(target) or esDisabled in root.tree.nodes[target.nodeIndex].states:
+    return root.closeDefaultContextMenu()
   case item.action
   of cmaCut:
     discard root.events.emit(root.tree, target, cutEvent())
@@ -2033,6 +2039,13 @@ proc activateDefaultContextMenuAt*(root: UiRoot; point: Vec2): bool =
     return false
   root.dispatchDefaultContextMenuAction(root.defaultContextMenuItems[index.get])
 
+proc bindDefaultContextMenuItem(node: NodeHandle; item: ContextMenuItem) =
+  let activate = proc(event: DispatchResult): EventOutcome =
+    if node.root.dispatchDefaultContextMenuAction(item): handledEvent()
+    else: ignoredEvent()
+  node.root.events.addInternalEventHandler(node.id, iekPointerDown, activate)
+  node.root.events.addInternalEventHandler(node.id, iekClick, activate)
+
 proc mountDefaultContextMenu*(
     root: UiRoot;
     parent: NodeHandle;
@@ -2045,20 +2058,12 @@ proc mountDefaultContextMenu*(
   root.syncDefaultContextMenuStyle()
   for item in items:
     let node = root.text(result, item.label, defaultContextMenuItemStyle(), groups = ["context-menu-item"])
+    root.tree.setAccessibleRole(node.id, arButton)
     root.applyHoverStyle(node, defaultContextMenuItemHoverStyle(), priority = 5001)
     root.applyStateStyle(node, {esDisabled}, defaultContextMenuItemDisabledStyle(), priority = 5001)
     root.tree.setState(node.id, esDisabled, item.disabled)
     root.defaultContextMenuItemNodes.add node.id
-    let captured = item
-    root.events.addInternalEventHandler(node.id, iekPointerDown, proc(event: DispatchResult): EventOutcome =
-      if menu.root.dispatchDefaultContextMenuAction(captured):
-        handledEvent()
-      else:
-        ignoredEvent()
-    )
-    root.events.addInternalEventHandler(node.id, iekClick, proc(event: DispatchResult): EventOutcome =
-      handledEvent()
-    )
+    node.bindDefaultContextMenuItem(item)
 
   root.events.addInternalEventHandler(result.id, iekKeyDown, proc(event: DispatchResult): EventOutcome =
     if event.event.key.isSome and event.event.key.get == "Escape":
