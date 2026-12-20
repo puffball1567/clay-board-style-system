@@ -33,12 +33,21 @@ proc main() =
   let enabled = ui.checkbox("Enabled", style = fixedStyle(140, 32))
   let volume = ui.slider(value = 25, min = 0, max = 100,
     style = fixedStyle(180, 32))
+  let entry = ui.textInput(TextInputParams(value: "A日🙂B"), style = fixedStyle(160, 32))
+  let readOnly = ui.textArea(TextAreaParams(value: "first\nsecond", readOnly: true),
+    style = fixedStyle(160, 48))
+  let password = ui.textInput(TextInputParams(value: "secret", inputType: TextInputType.password),
+    style = fixedStyle(160, 32))
   ui.popParent()
 
   var activations = 0
+  var edits = 0
   save.onClick = proc(event: DispatchResult): EventOutcome =
     inc activations
     true
+  entry.container.onChange = proc(event: DispatchResult): EventOutcome =
+    inc edits
+    ignoredEvent()
 
   let transport = initLinuxAtspiTransport(ui)
   if not transport.connected():
@@ -65,14 +74,19 @@ proc main() =
   stdout.writeLine("BUTTON " & objectPathFor(save.container.nodeId))
   stdout.writeLine("CHECKBOX " & objectPathFor(enabled.container.nodeId))
   stdout.writeLine("SLIDER " & objectPathFor(volume.container.nodeId))
+  stdout.writeLine("ENTRY " & objectPathFor(entry.container.nodeId))
+  stdout.writeLine("READONLY " & objectPathFor(readOnly.container.nodeId))
+  stdout.writeLine("PASSWORD " & objectPathFor(password.container.nodeId))
   stdout.flushFile()
 
   let deadline = epochTime() + 8.0
   while epochTime() < deadline:
-    discard transport.poll()
+    if transport.poll() > 0:
+      discard adapter.refresh(ui, ui.layoutFor(), "CBSS AT-SPI fixture", "test")
     sleep(2)
 
   stdout.writeLine("ACTIVATIONS " & $activations)
+  stdout.writeLine("EDITS " & $edits)
   transport.close()
   transport.close()
   doAssert not transport.connected()

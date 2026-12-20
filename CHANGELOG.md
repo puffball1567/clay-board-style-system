@@ -7,6 +7,41 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ## [Unreleased]
 
+### Added
+
+- SDL3 forms receive native touch events. The first contact can operate
+  ordinary controls while additional fingers send separate samples to their
+  original targets, including Canvas surfaces. Window blur cancels all
+  active contacts.
+- Canvas can recognize taps, double taps and long presses. The SDL3 form
+  host wakes for a pending long press without polling or animating the view.
+- A touch drag over scrollable content cancels the pending button press when
+  it passes the drag threshold. Taps still click, and controls that already
+  captured the touch keep receiving it.
+- SDL3 forms continue scrolling after a fast touch drag. Motion slows to a
+  stop, respects the scroll boundary, and stops early on renewed input
+  or window blur.
+- Canvas reports directional swipes after the end of a fast one-finger pan.
+- SDL3 forms can receive pen strokes and raw finger input at the same time.
+  Set `palmRejection = prWhilePenDown` to suppress finger contacts while a pen
+  tip is down. Canvas continues to receive individual pen pressure samples.
+- Hold a finger on a text input or textarea to select text and open its edit
+  menu. Drag either handle to adjust the selection. The menu uses the existing
+  clipboard actions, and the SDL3 renderer exposes screen keyboard availability
+  and visibility.
+- Canvas applications can interpolate stroke samples between pointer events.
+  The opt-in helper preserves event endpoints and interpolates position,
+  pressure, and time in Canvas-local coordinates.
+- The Linux AT-SPI transport exposes text, caret and selection queries for
+  text inputs and textareas. Assistive clients can edit writable fields
+  through the existing control and clipboard operations.
+
+### Changed
+
+- SDL3 forms combine adjacent same-direction touch moves after a scroll
+  container takes ownership. Reversals, contact transitions and raw Canvas
+  samples still receive separate dispatches.
+
 ## [0.9.0] - 2026-12-18
 
 ### Added

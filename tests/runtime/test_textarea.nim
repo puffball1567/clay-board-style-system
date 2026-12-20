@@ -3,6 +3,17 @@ import std/[options, strutils, unittest]
 import clay_board_style_system
 import clay_board_style_system/generated/default_properties
 
+suite "touch selection":
+  test "the multiline hold selects a complete non-ASCII grapheme":
+    let ui = initUiRoot()
+    let area = ui.textArea(TextAreaParams(value: "abc 日本語"))
+    area.focus()
+    area.setSelection(4, 4)
+    var menu = contextMenuEvent(vec2(0, 0), 3)
+    menu.pointer = some(touchPointerData(1, 0, false))
+    discard ui.handleEvent(DispatchResult(target: some(area.container.nodeId), event: menu))
+    check area.selectedText == "日"
+
 suite "textarea element":
   proc lengthDecl(rule: StyleRule; property: string): Option[float32] =
     for declaration in rule.declarations:
