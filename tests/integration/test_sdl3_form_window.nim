@@ -318,5 +318,71 @@ suite "SDL3 form window":
     check held.get.center == vec2(40, 40)
     check held.get.timestamp == startedAt + defaultLongPressDelayNs
 
+  test "touch scroll cancels a button press while a short tap still clicks":
+    let ui = initUiRoot()
+    let viewport = ui.box(uiStyle([width(160), height(120), flexDirection(fdColumn),
+      decl("overflow-y", keyword("auto"))]))
+    ui.pushParent(viewport)
+    let control = ui.button("Open", uiStyle([width(100), height(100), minHeight(100)]))
+    discard ui.box(uiStyle([height(200), minHeight(200)]))
+    ui.popParent()
+    var clicks, cancels, scrollEnds: int
+    control.onClick = proc(event: DispatchResult): EventOutcome =
+      inc clicks
+      stoppedEvent()
+    control.container.onTouchCancel = proc(event: DispatchResult): EventOutcome =
+      inc cancels
+      handledEvent()
+    viewport.onScrollEnd = proc(event: DispatchResult): EventOutcome =
+      inc scrollEnds
+      ignoredEvent()
+
+    proc finger(kind: SDL_EventType; id: uint64; x, y: float32) =
+      var event: SDL_Event
+      event.tfinger = SDL_TouchFingerEvent(
+        `type`: kind, touchID: 1, fingerID: cast[SDL_FingerID](id),
+        x: x / 160, y: y / 120, pressure: 0.75)
+      push(event)
+
+    proc exercise(layout: LayoutResult; frame: Sdl3CapturedFrame): bool =
+      finger(SDL_EVENT_FINGER_DOWN, 1, 25, 70)
+      finger(SDL_EVENT_FINGER_MOTION, 1, 25, 30)
+      finger(SDL_EVENT_FINGER_UP, 1, 25, 30)
+      finger(SDL_EVENT_FINGER_DOWN, 2, 25, 20)
+      finger(SDL_EVENT_FINGER_UP, 2, 25, 20)
+      finish()
+      false
+    ui.runFormWindow("Touch scroll", 160, 120, captureFirstFrame = exercise)
+    check abs(ui.scroll.scrollOffset(viewport.nodeId).y - 40) < 0.001
+    check clicks == 1
+    check cancels == 1
+    check scrollEnds == 1
+
+  test "a Canvas accepting touch keeps its pan inside a scroll view":
+    let ui = initUiRoot()
+    let viewport = ui.box(uiStyle([width(160), height(120), flexDirection(fdColumn),
+      decl("overflow-y", keyword("auto"))]))
+    ui.pushParent(viewport)
+    let view = ui.canvas(newCanvas2D(), uiStyle([width(100), height(100), minHeight(100)]))
+    discard ui.box(uiStyle([height(200), minHeight(200)]))
+    ui.popParent()
+    var gestures: seq[TouchGesture]
+    view.canvas.onTouchGesture = proc(canvas: Canvas2D; gesture: TouchGesture) =
+      gestures.add gesture
+    proc exercise(layout: LayoutResult; frame: Sdl3CapturedFrame): bool =
+      for kind in [SDL_EVENT_FINGER_DOWN, SDL_EVENT_FINGER_MOTION, SDL_EVENT_FINGER_UP]:
+        var event: SDL_Event
+        event.tfinger = SDL_TouchFingerEvent(
+          `type`: kind, touchID: 1, fingerID: 1, x: 0.25,
+          y: (if kind == SDL_EVENT_FINGER_DOWN: 0.50 else: 0.25), pressure: 0.75)
+        push(event)
+      finish()
+      false
+    ui.runFormWindow("Canvas over scroll", 160, 120, captureFirstFrame = exercise)
+    require gestures.len == 2
+    check gestures[0].kind == tgPan and gestures[0].phase == tgpBegin
+    check gestures[1].kind == tgPan and gestures[1].phase == tgpEnd
+    check ui.scroll.scrollOffset(viewport.nodeId).y == 0
+
 # Release unittest's global console formatter before the Valgrind exit check.
 resetOutputFormatters()

@@ -15,6 +15,9 @@ release. Before 1.0, minor releases may contain public API changes.
   active contacts.
 - Canvas can recognize taps, double taps and long presses. The SDL3 form
   host wakes for a pending long press without polling or animating the view.
+- A touch drag over scrollable content cancels the pending button press when
+  it passes the drag threshold. Taps still click, and controls that already
+  captured the touch keep receiving it.
 
 ## [0.9.0] - 2026-12-18
 

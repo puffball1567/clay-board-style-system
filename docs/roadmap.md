@@ -2657,6 +2657,15 @@ reports a single long press. Starting a pan, adding another finger, or
 canceling a contact disarms the hold. The SDL3 form host wakes at the
 deadline without requesting animation frames while the finger is still.
 
+In scrollable content, a primary touch can click a control until it moves
+past the drag threshold. A drag cancels the pending press when a scroll
+container takes over. It locks to the dominant axis and keeps the container
+until release or cancellation. A nested container at its boundary can hand
+the initial drag to an ancestor according to its overscroll setting.
+An explicit pointer capture made before the drag, such as a Canvas accepting
+gesture input, takes priority. The touched node and its ancestors can limit
+touch scrolling with `touch-action`.
+
 ### Official Platform Primitive Candidates
 
 CBSS may provide more than the smallest paint and event mechanisms when a
