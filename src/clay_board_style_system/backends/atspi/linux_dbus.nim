@@ -509,10 +509,13 @@ proc interfaceArray(node: AtspiNode): ptr GVariant =
   arrayVariant("s", values)
 
 proc stateArray(node: AtspiNode): ptr GVariant =
-  var values: seq[ptr GVariant]
-  for code in node.states.stateCodes():
-    values.add g_variant_new_uint32(code)
-  arrayVariant("u", values)
+  # libatspi decodes GetState as two 32-bit words of a single state bitset.
+  var words: array[2, uint32]
+  for state in node.states:
+    let code = state.stateCode()
+    let word = (code div 32).int
+    words[word] = words[word] or (1'u32 shl (code mod 32))
+  arrayVariant("u", [g_variant_new_uint32(words[0]), g_variant_new_uint32(words[1])])
 
 proc childrenArray(transport: LinuxAtspiTransport;
     node: AtspiNode): ptr GVariant =

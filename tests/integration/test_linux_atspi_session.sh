@@ -125,8 +125,8 @@ slider_role="$(gdbus call --address "$address" --dest "$bus_name" \
 
 state_result="$(gdbus call --address "$address" --dest "$bus_name" \
   --object-path "$button_path" --method org.a11y.atspi.Accessible.GetState)"
-[[ "$state_result" == *"uint32 8"* ]]
-[[ "$state_result" == *"[uint32 8, 11,"* ]]
+control_states=$(( (1 << 8) | (1 << 11) | (1 << 24) | (1 << 25) | (1 << 30) ))
+[[ "$state_result" == "([uint32 $control_states, 0],)" ]]
 
 interfaces_result="$(gdbus call --address "$address" --dest "$bus_name" \
   --object-path "$button_path" --method org.a11y.atspi.Accessible.GetInterfaces)"
@@ -167,6 +167,10 @@ interfaces="org.a11y.atspi.Accessible.GetInterfaces"
 [[ "$(atspi_call "$readonly_path" "$interfaces")" == *"$text"* ]]
 [[ "$(atspi_call "$readonly_path" "$interfaces")" != *"$editable"* ]]
 [[ "$(atspi_call "$password_path" "$interfaces")" != *"$text"* ]]
+entry_states=$(( control_states | (1 << 7) | (1 << 26) ))
+readonly_states=$(( control_states | (1 << 17) ))
+[[ "$(atspi_call "$entry_path" org.a11y.atspi.Accessible.GetState)" == "([uint32 $entry_states, 64],)" ]]
+[[ "$(atspi_call "$readonly_path" org.a11y.atspi.Accessible.GetState)" == "([uint32 $readonly_states, 2112],)" ]]
 [[ "$(atspi_call "$entry_path" org.freedesktop.DBus.Properties.Get "$text" CharacterCount)" == '(<4>,)' ]]
 [[ "$(atspi_call "$entry_path" "$text.GetText" 1 3)" == "('日🙂',)" ]]
 [[ "$(atspi_call "$entry_path" "$text.GetCharacterAtOffset" 2)" == '(128578,)' ]]
