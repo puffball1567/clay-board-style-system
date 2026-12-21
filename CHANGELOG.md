@@ -7,6 +7,8 @@ release. Before 1.0, minor releases may contain public API changes.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-21
+
 ### Added
 
 - SDL3 forms receive native touch events. The first contact can operate

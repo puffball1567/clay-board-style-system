@@ -239,9 +239,25 @@ cbss_configure system
 The selection is written to the application's ignored `.cbss/` directory.
 CBSS does not ship native runtime binaries inside its Nimble package.
 
-## What Version 0.9.0 Contains
+## What Version 0.10.0 Contains
 
-### New in 0.9.0
+### New in 0.10.0
+
+Run `nimble touchCanvas` to try Canvas pan, pinch, and rotation. On a
+keyboard, use the arrow keys to move, **Z/X** to zoom, and **Q/E** to rotate.
+Press Tab to reach **Reset view**, then press Enter.
+
+- [SDL3 touch input](docs/roadmap.md#version-010-touch-and-expressive-input-scope)
+  with multiple contacts, Canvas gestures, inertial scrolling, and touch
+  selection handles and editing menus in text controls.
+- Pen and touch can operate together. Forms can opt in to suppress touch
+  while a pen tip is down, and Canvas can interpolate position, pressure,
+  and time between stroke samples.
+- [Linux AT-SPI](docs/accessibility.md#linux-at-spi-transport) exposes text,
+  caret, and selection operations. Assistive clients can edit writable
+  text fields through the existing control and clipboard actions.
+
+### Games and media
 
 Run `nimble tiledPanel` to try a map and ordinary form controls in one window.
 Select a plot with the pointer or arrow keys, then press Tab to reach the
@@ -367,7 +383,7 @@ Accepting a value as metadata does not mean that layout or paint consumes it.
 
 ## Current Boundaries
 
-Version 0.9.0 is a developer preview. Public APIs may change before 1.0.
+Version 0.10.0 is a developer preview. Public APIs may change before 1.0.
 
 - Linux x86_64 with SDL3 is the only Tier 1 runtime target.
 - Windows and macOS native runtime validation is incomplete.
