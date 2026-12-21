@@ -2592,6 +2592,9 @@ portable public contract.
 
 ### Version 0.10 Touch And Expressive Input Scope
 
+Version 0.10.0 includes the SDL3 touch and pen features below, the opt-in
+Canvas stroke interpolator, and Linux AT-SPI text queries and editing.
+
 The SDL3 form host receives native finger events and cancels tracked contacts
 on blur. The first touch uses the existing pointer-compatible control path.
 Additional fingers retain their initial targets and deliver raw samples
