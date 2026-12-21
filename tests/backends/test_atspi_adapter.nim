@@ -102,8 +102,8 @@ suite "AT-SPI platform-neutral adapter":
     check nameNode.get.role == atrEntry
     check nameNode.get.name == "Account name"
     check nameNode.get.value == "Ada"
-    check atiText notin nameNode.get.interfaces
-    check atiEditableText notin nameNode.get.interfaces
+    check {atiText, atiEditableText} <= nameNode.get.interfaces
+    check atsEditable in nameNode.get.states
 
     check volumeNode.get.role == atrSlider
     check volumeNode.get.valueNow == some(25.0'f32)
@@ -126,6 +126,39 @@ suite "AT-SPI platform-neutral adapter":
     check node.isSome
     check node.get.role == atrPasswordText
     check node.get.value == "******"
+    check atiText notin node.get.interfaces
+    check atiEditableText notin node.get.interfaces
+    check node.get.textInfo.isNone
+
+  test "text snapshots track live selection and keep read-only edit actions hidden":
+    let ui = initUiRoot()
+    let app = ui.box(fixedStyle(300, 120))
+    ui.pushParent(app)
+    let field = ui.textInput(TextInputParams(value: "A日🙂"), style = fixedStyle(150, 32))
+    let area = ui.textArea(TextAreaParams(value: "read only", readOnly: true),
+      style = fixedStyle(150, 48))
+    ui.popParent()
+    let fieldPath = objectPathFor(field.container.nodeId)
+    let areaPath = objectPathFor(area.container.nodeId)
+    let before = ui.buildAtspiSnapshot(ui.layoutFor(), "Text")
+    field.setSelection(1, 4)
+    let selected = ui.buildAtspiSnapshot(ui.layoutFor(), "Text")
+    check selected.nodeAt(fieldPath).get.textInfo.get.first == 1
+    check selected.nodeAt(fieldPath).get.textInfo.get.last == 4
+    check AtspiChange(kind: ackTextSelection, objectPath: fieldPath) in
+      diffAtspiSnapshots(before, selected)
+    let readOnly = selected.nodeAt(areaPath).get
+    check atiText in readOnly.interfaces
+    check atiEditableText notin readOnly.interfaces
+    check atsReadOnly in readOnly.states
+    let control = ui.accessibleTextControl(field.container.nodeId).get
+    check control.replace(1, 4, "語")
+    check field.value == "A語🙂"
+    discard field.container.emit(keyDownEvent("z", ctrlKey = true))
+    check field.value == "A日🙂"
+    var interaction = initInteractionState()
+    check ui.disposeSubtree(field.container, interaction)
+    check ui.accessibleTextControl(field.container.nodeId).isNone
 
   test "only advertised enabled actions dispatch into the existing UI event path":
     let ui = initUiRoot()

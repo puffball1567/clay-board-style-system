@@ -1,6 +1,6 @@
 import std/os
 
-version       = "0.9.0"
+version       = "0.10.0"
 author        = "Clay Board Style System contributors"
 description   = "A CSS-inspired primitive engine for native GUI toolkits"
 license       = "Apache-2.0"
@@ -708,6 +708,11 @@ task tiledPanel, "Inspect a Tiled map alongside form controls":
   exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
   exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
   exec "env LD_LIBRARY_PATH=native/cosmic_text_bridge/target/release:native/image_bridge/target/release nim c -r -d:release --mm:arc --path:src --nimcache:nimcache/tiled_panel --out:nimcache/tiled_panel_demo examples/tiled_panel.nim"
+
+task touchCanvas, "Pan, zoom and rotate a Canvas with touch or keyboard input":
+  exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"
+  exec "cargo build --locked --release --manifest-path native/image_bridge/Cargo.toml"
+  exec "env LD_LIBRARY_PATH=native/cosmic_text_bridge/target/release:native/image_bridge/target/release nim c -r -d:release --mm:arc --path:src --nimcache:nimcache/touch_canvas --out:nimcache/touch_canvas_demo examples/touch_canvas.nim"
 
 task v08Studio, "Explore color filters, pixel editing and animated curves":
   exec "cargo build --locked --release --manifest-path native/cosmic_text_bridge/Cargo.toml"

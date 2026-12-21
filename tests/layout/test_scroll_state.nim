@@ -369,6 +369,149 @@ suite "retained scroll state":
     check secondWheel[1].target == some(outer)
     check secondWheel[1].event.kind == iekScroll
 
+  test "a touch scroll cancels a press and ends without clicking":
+    var fixture = scrollFixture()
+    var scroll = initScrollState()
+    scroll.syncScrollState(fixture.tree, fixture.styles, fixture.layout)
+    let regions = buildHitRegions(fixture.tree, fixture.layout, fixture.styles, scroll)
+    var input = initInteractionState()
+    discard input.processInput(fixture.tree, regions, touchStartEvent(vec2(12, 20)), scroll)
+    let jitter = input.processInput(fixture.tree, regions, touchMoveEvent(vec2(12, 18)), scroll)
+    check jitter.anyIt(it.event.kind == iekTouchMove)
+    check scroll.scrollOffset(fixture.root).y == 0
+    check input.pressedTarget == some(fixture.first)
+    let moved = input.processInput(fixture.tree, regions, touchMoveEvent(vec2(12, 10)), scroll)
+    check moved.anyIt(it.event.kind == iekTouchCancel and it.target == some(fixture.first))
+    check moved.anyIt(it.event.kind == iekScroll and it.target == some(fixture.root))
+    check not moved.anyIt(it.event.kind in {iekDragStart, iekClick})
+    check scroll.scrollOffset(fixture.root).y == 10
+    check scroll.metricsFor(fixture.root).get.scrolling
+    check input.pressedTarget.isNone
+    let ended = input.processInput(fixture.tree, regions, touchEndEvent(vec2(12, 5)), scroll)
+    check scroll.scrollOffset(fixture.root).y == 15
+    check ended.mapIt(it.event.kind) == @[iekScroll, iekScrollEnd]
+    check not scroll.metricsFor(fixture.root).get.scrolling
+
+  test "an ancestor touch-action restriction applies in full and subtree hit testing":
+    var fixture = scrollFixture()
+    fixture.styles.styles[fixture.root.nodeIndex].visual.touchAction = taPanX
+    var scroll = initScrollState()
+    scroll.syncScrollState(fixture.tree, fixture.styles, fixture.layout)
+    let point = vec2(12, 20)
+    let regions = buildHitRegions(fixture.tree, fixture.layout, fixture.styles, scroll)
+    let partial = buildHitRegionsForSubtree(
+      fixture.tree, fixture.layout, fixture.styles, fixture.first, scroll)
+    check hitTest(regions, point).get.blockedTouchPan == {tpaVertical}
+    check hitTest(partial, point).get.blockedTouchPan == {tpaVertical}
+    var input = initInteractionState()
+    discard input.processInput(fixture.tree, regions, touchStartEvent(point), scroll)
+    let moved = input.processInput(fixture.tree, regions, touchMoveEvent(vec2(12, 10)), scroll)
+    check moved.anyIt(it.event.kind == iekTouchMove)
+    check not moved.anyIt(it.event.kind in {iekScroll, iekTouchCancel})
+    check scroll.scrollOffset(fixture.root).y == 0
+
+  test "inertia decelerates independently of the frame step and ends once":
+    var fixture = scrollFixture()
+    var scroll = initScrollState()
+    scroll.syncScrollState(fixture.tree, fixture.styles, fixture.layout)
+    scroll.entries[fixture.root.nodeIndex].content.h = 1000
+    let regions = buildHitRegions(fixture.tree, fixture.layout, fixture.styles, scroll)
+    var input = initInteractionState(touchInertia = true)
+    template send(value: InputEvent; time: uint64): seq[DispatchResult] =
+      block:
+        var sample = value
+        sample.timestamp = time
+        input.processInput(fixture.tree, regions, sample, scroll)
+    discard send(touchStartEvent(vec2(12, 25)), 100_000_000)
+    discard send(touchMoveEvent(vec2(12, 10)), 120_000_000)
+    check send(touchEndEvent(vec2(12, 10)), 130_000_000).len == 0
+    check scroll.scrollOffset(fixture.root).y == 15
+    check scroll.metricsFor(fixture.root).get.scrolling
+    check input.advanceTouchInertia(fixture.tree, scroll, 140_000_000).len == 0
+    var whole = input
+    var wholeScroll = scroll
+    let early = input.advanceTouchInertia(fixture.tree, scroll, 230_000_000)
+    check early.mapIt(it.event.kind) == @[iekScroll]
+    check abs(scroll.scrollOffset(fixture.root).y - 72) < 0.0001
+    let last = input.advanceTouchInertia(fixture.tree, scroll, 500_000_000)
+    check last.mapIt(it.event.kind) == @[iekScroll, iekScrollEnd]
+    check whole.advanceTouchInertia(fixture.tree, wholeScroll, 500_000_000).
+      mapIt(it.event.kind) == @[iekScroll, iekScrollEnd]
+    check abs(scroll.scrollOffset(fixture.root).y - 93.125) < 0.0001
+    check abs(wholeScroll.scrollOffset(fixture.root).y -
+      scroll.scrollOffset(fixture.root).y) < 0.0001
+    check not scroll.metricsFor(fixture.root).get.scrolling
+    check input.nextTouchInertiaDeadline.isNone
+    check input.advanceTouchInertia(fixture.tree, scroll, 600_000_000).len == 0
+
+  test "the edge, a new touch, blur, and modal focus all stop inertia":
+    for reason in ["edge", "touch", "pause", "blur", "modal"]:
+      var fixture = scrollFixture()
+      var scroll = initScrollState()
+      scroll.syncScrollState(fixture.tree, fixture.styles, fixture.layout)
+      let regions = buildHitRegions(fixture.tree, fixture.layout, fixture.styles, scroll)
+      var input = initInteractionState(touchInertia = true)
+      template send(value: InputEvent; time: uint64): seq[DispatchResult] =
+        block:
+          var sample = value
+          sample.timestamp = time
+          input.processInput(fixture.tree, regions, sample, scroll)
+      discard send(touchStartEvent(vec2(12, 25)), 100_000_000)
+      discard send(touchMoveEvent(vec2(12, 10)), 120_000_000)
+      let ended = send(touchEndEvent(vec2(12, 10)),
+        if reason == "pause": 220_000_000'u64 else: 130_000_000'u64)
+      if reason == "edge":
+        check input.advanceTouchInertia(fixture.tree, scroll, 150_000_000).
+          mapIt(it.event.kind) == @[iekScroll, iekScrollEnd]
+        check scroll.scrollOffset(fixture.root).y == 20
+      elif reason == "touch":
+        let next = send(touchStartEvent(vec2(12, 12), deviceId = 2), 140_000_000)
+        check next[0].event.kind == iekScrollEnd
+        check next.anyIt(it.event.kind == iekTouchStart)
+        check scroll.scrollOffset(fixture.root).y == 15
+      elif reason == "blur":
+        let stopped = input.cancelTouchContacts(fixture.tree, regions, 140_000_000, addr scroll)
+        check stopped.mapIt(it.event.kind) == @[iekScrollEnd]
+        check scroll.scrollOffset(fixture.root).y == 15
+      elif reason == "modal":
+        fixture.tree.setFocusScope(some(fixture.first))
+        check input.advanceTouchInertia(fixture.tree, scroll, 140_000_000).
+          mapIt(it.event.kind) == @[iekScrollEnd]
+        check scroll.scrollOffset(fixture.root).y == 15
+      else:
+        check ended.mapIt(it.event.kind) == @[iekScrollEnd]
+        check scroll.scrollOffset(fixture.root).y == 15
+      check not scroll.metricsFor(fixture.root).get.scrolling
+      check input.nextTouchInertiaDeadline.isNone
+      check input.advanceTouchInertia(fixture.tree, scroll, 500_000_000).len == 0
+
+  test "a touch drag can start on an outer scroller at an inner boundary":
+    var tree = initTree()
+    let outer = tree.addBox()
+    let inner = tree.addBox(parent = some(outer))
+    let regions = [HitRegion(node: inner, rect: rect(0, 0, 100, 40))]
+    var scroll = initScrollState()
+    scroll.entries = @[
+      ScrollMetrics(active: true, node: some(outer), enabledY: true,
+        viewport: size(100, 100), content: size(100, 140)),
+      ScrollMetrics(active: true, node: some(inner), enabledY: true,
+        viewport: size(100, 40), content: size(100, 50), offset: vec2(0, 10))
+    ]
+    for behavior in [obAuto, obContain]:
+      var input = initInteractionState()
+      scroll.entries[inner.nodeIndex].overscrollY = behavior
+      discard scroll.setScrollOffset(outer, vec2(0, 0))
+      discard scroll.setScrolling(outer, false)
+      discard input.processInput(tree, regions, touchStartEvent(vec2(10, 20)), scroll)
+      let moved = input.processInput(tree, regions, touchMoveEvent(vec2(10, 12)), scroll)
+      check moved.anyIt(it.event.kind == iekTouchCancel)
+      check scroll.scrollOffset(inner).y == 10
+      check scroll.scrollOffset(outer).y == (if behavior == obAuto: 8'f32 else: 0'f32)
+      let canceled = input.cancelTouchContacts(tree, regions, 40, addr scroll)
+      check canceled.anyIt(it.event.kind == iekScrollEnd) == (behavior == obAuto)
+      check not scroll.metricsFor(outer).get.scrolling
+      check input.activeTouchCount == 0
+
   test "dragging near a viewport edge scrolls and ends its scroll session":
     var tree = initTree()
     let viewport = tree.addBox(id = "viewport")

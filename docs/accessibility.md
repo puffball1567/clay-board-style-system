@@ -34,17 +34,24 @@ but never D-Bus object paths.
 
 ## Capability Advertising
 
-An adapter must not advertise an interface before all methods required by that
-interface have consumers. The current AT-SPI adapter advertises:
+The AT-SPI adapter advertises interfaces based on the operations available on
+each object:
 
 - `Accessible` for semantic objects;
 - `Application` for the synthetic application root;
-- `Component` where layout bounds are available; and
-- `Action` where CBSS can route `activate` into the existing event registry.
+- `Component` where layout bounds are available;
+- `Action` where CBSS can route `activate` into the existing event registry;
+- `Text` for reading plain text and inspecting or moving the caret and
+  selection in text inputs and textareas; and
+- `EditableText` for inserting, deleting, replacing, cutting, copying, or
+  pasting text in enabled, writable controls.
 
-Text, EditableText, and Value data already exist in the neutral snapshot, but
-their AT-SPI interfaces remain unadvertised until their complete operation
-surfaces are implemented. Disabled or insensitive nodes reject actions.
+Password fields expose their protected role and masked value.
+Read-only fields expose `Text`. Disabled fields allow text queries and reject
+selection changes and edits. The text transport uses character offsets over
+UTF-8 and reports changes to text, caret and selection after a snapshot refresh.
+Text geometry, range scrolling, rich text attributes and the numeric `Value`
+interface remain open.
 
 ## Focus And Modal Behavior
 
@@ -127,6 +134,6 @@ the same explicitly polled GLib context as the UI thread; they do not mutate the
 retained tree from a background D-Bus thread.
 
 Linux CI starts an isolated accessibility bus and uses an external `gdbus`
-client to inspect Application, Accessible, Action, and Component behavior under
-ARC and ORC. The same lifecycle runs under Valgrind. This protocol integration
-does not replace manual validation with Orca and other assistive technologies.
+client to exercise Application, Accessible, Action, Component, Text, and
+EditableText under ARC and ORC. The same lifecycle runs under Valgrind.
+Manual validation with Orca and other assistive technologies remains open.

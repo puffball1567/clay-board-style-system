@@ -33,6 +33,15 @@ type
   FieldsetRegister* = proc(setter: DisabledSetter) {.closure.}
   ClipboardTextProvider* = proc(): string {.closure.}
   ClipboardTextWriter* = proc(text: string) {.closure.}
+  AccessibleTextState* = object
+    text*: string
+    caret*, first*, last*: int ## UTF-8 byte offsets.
+    editable*: bool
+
+  AccessibleTextControl* = object
+    snapshot*: proc(): AccessibleTextState {.closure.}
+    select*: proc(first, last: int): bool {.closure.}
+    replace*: proc(first, last: int; text: string): bool {.closure.}
   PopupCloser* = proc(target: Option[NodeId]): bool {.closure.}
   ComponentRetention* = ref RootObj
   ComponentUnmountCallback* = proc(component: ComponentRetention) {.nimcall.}
@@ -101,6 +110,7 @@ type
     clipboardTextWriter*: ClipboardTextWriter
     clipboardTextCache: string
     clipboardTextCached: bool
+    accessibleTextControls: Table[NodeId, AccessibleTextControl]
     popupClosers*: seq[PopupCloserBinding]
     mountedComponents: seq[MountedComponentBinding]
     animations: AnimationClock
@@ -193,6 +203,19 @@ proc initUiRoot*(): UiRoot =
 proc invalidate*(root: UiRoot; domain: DirtyDomain) =
   if not root.isNil:
     root.pendingInvalidation.markDirty(domain)
+
+proc registerAccessibleTextControl*(
+    root: UiRoot; target: NodeId; control: AccessibleTextControl
+) =
+  if root.tree.isValid(target):
+    root.accessibleTextControls[target] = control
+
+proc accessibleTextControl*(root: UiRoot; target: NodeId): Option[AccessibleTextControl] =
+  if root.tree.isValid(target) and root.tree.isWithinFocusScope(target) and
+      not root.tree.isInert(target) and not root.tree.isAccessibleHidden(target) and
+      root.tree.semanticInfo(target).role != arPasswordText and
+      target in root.accessibleTextControls:
+    result = some(root.accessibleTextControls[target])
 
 proc invalidate*(root: UiRoot; domains: set[DirtyDomain]) =
   if not root.isNil:
@@ -1148,6 +1171,7 @@ proc disposeSubtree*(
     root.validationDependencies.del source
   for id in removedIds:
     root.validationRefreshActive.excl id
+    root.accessibleTextControls.del id
 
   for id in removedIds:
     let surface = root.tree.nodes[id.nodeIndex].renderSurfaceId
@@ -1252,6 +1276,7 @@ proc defaultContextMenuPanelStyle(root: UiRoot): UiStyle =
 proc syncDefaultContextMenuStyle*(root: UiRoot) =
   if root.defaultContextMenuNode.isNone:
     return
+  root.tree.setAccessibleHidden(root.defaultContextMenuNode.get, not root.defaultContextMenuOpen)
   let sheet = styleSheet([
     rule(target(root.defaultContextMenuNode.get), root.defaultContextMenuPanelStyle().declarations, priority = 5000)
   ])
@@ -1363,7 +1388,8 @@ proc bindRenderSurfaceEvents(root: UiRoot; node: NodeHandle; surface: RenderSurf
       let handled = target.root.surfaces.dispatchSurfaceInput(
         surface,
         event.event,
-        captured = pointerCaptured
+        captured = if event.event.isSecondaryTouch: event.touchCaptured
+          else: pointerCaptured
       )
       case event.event.kind
       of iekPointerDown, iekTouchStart:
@@ -1770,6 +1796,13 @@ proc syncRenderSurfaces*(
           surface, root.canvases[surface].revision
         )
 
+proc pumpSurfaceInputDeadlines*(root: UiRoot; nowNs: uint64) =
+  if root.surfaces.nextSurfaceInputDeadline().isSome:
+    root.surfaces.runSurfaceInputDeadlines(nowNs, proc(node: NodeId): bool =
+      root.tree.isValid(node) and root.tree.isWithinFocusScope(node) and
+        not root.tree.isInert(node)
+    )
+
 proc runRenderSurfaceFrames*(root: UiRoot; nowSeconds: float64): int {.discardable.} =
   result = root.surfaces.runSurfaceFrames(nowSeconds)
   if result == 0:
@@ -1967,10 +2000,15 @@ proc defaultContextMenuItemDisabledStyle(): UiStyle =
   ])
 
 proc dispatchDefaultContextMenuAction(root: UiRoot; item: ContextMenuItem): bool =
+  if not root.defaultContextMenuOpen:
+    return false
   if item.disabled or root.defaultContextMenuTarget.isNone:
     discard root.closeDefaultContextMenu()
     return true
   let target = root.defaultContextMenuTarget.get
+  if not root.tree.isValid(target) or not root.tree.isWithinFocusScope(target) or
+      root.tree.isInert(target) or esDisabled in root.tree.nodes[target.nodeIndex].states:
+    return root.closeDefaultContextMenu()
   case item.action
   of cmaCut:
     discard root.events.emit(root.tree, target, cutEvent())
@@ -2025,6 +2063,13 @@ proc activateDefaultContextMenuAt*(root: UiRoot; point: Vec2): bool =
     return false
   root.dispatchDefaultContextMenuAction(root.defaultContextMenuItems[index.get])
 
+proc bindDefaultContextMenuItem(node: NodeHandle; item: ContextMenuItem) =
+  let activate = proc(event: DispatchResult): EventOutcome =
+    if node.root.dispatchDefaultContextMenuAction(item): handledEvent()
+    else: ignoredEvent()
+  node.root.events.addInternalEventHandler(node.id, iekPointerDown, activate)
+  node.root.events.addInternalEventHandler(node.id, iekClick, activate)
+
 proc mountDefaultContextMenu*(
     root: UiRoot;
     parent: NodeHandle;
@@ -2037,20 +2082,12 @@ proc mountDefaultContextMenu*(
   root.syncDefaultContextMenuStyle()
   for item in items:
     let node = root.text(result, item.label, defaultContextMenuItemStyle(), groups = ["context-menu-item"])
+    root.tree.setAccessibleRole(node.id, arButton)
     root.applyHoverStyle(node, defaultContextMenuItemHoverStyle(), priority = 5001)
     root.applyStateStyle(node, {esDisabled}, defaultContextMenuItemDisabledStyle(), priority = 5001)
     root.tree.setState(node.id, esDisabled, item.disabled)
     root.defaultContextMenuItemNodes.add node.id
-    let captured = item
-    root.events.addInternalEventHandler(node.id, iekPointerDown, proc(event: DispatchResult): EventOutcome =
-      if menu.root.dispatchDefaultContextMenuAction(captured):
-        handledEvent()
-      else:
-        ignoredEvent()
-    )
-    root.events.addInternalEventHandler(node.id, iekClick, proc(event: DispatchResult): EventOutcome =
-      handledEvent()
-    )
+    node.bindDefaultContextMenuItem(item)
 
   root.events.addInternalEventHandler(result.id, iekKeyDown, proc(event: DispatchResult): EventOutcome =
     if event.event.key.isSome and event.event.key.get == "Escape":

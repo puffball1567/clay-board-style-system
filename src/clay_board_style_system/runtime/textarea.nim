@@ -4,6 +4,7 @@ import ../core/[color, computed_style, declaration, geometry, node, rule, select
 import ../input/events
 import ../text/text_engine
 import ./form
+import ./touch_text_selection
 import ./ui_root
 import ./validation
 
@@ -87,6 +88,7 @@ type
     caretStyleIndex*: Option[int]
     textNodeStyleIndex*: Option[int]
     selectionStyleIndex*: Option[int]
+    touchSelection: TouchSelectionChrome
     selectionVisible*: bool
     caretLinesDirty*: bool
     cachedCaretLines*: seq[TextAreaVisualLine]
@@ -998,6 +1000,7 @@ proc syncCaretStyle(area: TextAreaHandle; caret: TextCaretResult) =
     area.state.caretStyleIndex = some(area.root.componentStyles.len - 1)
 
 proc hideSelectionStyle(area: TextAreaHandle) =
+  area.state.touchSelection.syncTouchSelection(area.container, [none(Vec2), none(Vec2)])
   if not area.state.selectionVisible:
     return
   area.state.selectionVisible = false
@@ -1025,6 +1028,14 @@ proc syncSelectionStyle(area: TextAreaHandle; lines: seq[TextAreaVisualLine]) =
   let bounds = area.state.selectionBounds()
   let show = area.state.focused and bounds.first != bounds.last
   let visibleHeight = area.visibleTextHeight()
+  var handles: array[2, Option[Vec2]]
+  if show and area.state.touchSelection.enabled:
+    for index, position in [bounds.first, bounds.last]:
+      let caret = caretSampleAt(lines, position)
+      let y = caret.y - area.state.scrollY + caret.height * 0.75'f32
+      if y >= 0 and (visibleHeight.isNone or y < visibleHeight.get):
+        handles[index] = some(vec2(area.state.textLeftInset + caret.x, area.state.textTopInset + y))
+  area.state.touchSelection.syncTouchSelection(area.container, handles)
   var fragments: seq[tuple[left, right, top, height: float32]] = @[]
   if show:
     traceSelection(
@@ -1396,6 +1407,38 @@ proc setSelection*(area: TextAreaHandle; first, last: int) =
   area.root.tree.setAttribute(area.container.id, "selection-end", $area.state.selectionEnd)
   area.root.tree.setAttribute(area.container.id, "scroll-y", $area.state.scrollY)
 
+proc registerAccessibleText(area: TextAreaHandle) =
+  area.root.registerAccessibleTextControl(area.container.id, AccessibleTextControl(
+    snapshot: proc(): AccessibleTextState =
+      AccessibleTextState(text: area.state.value, caret: area.state.caret,
+        first: area.state.selectionStart, last: area.state.selectionEnd,
+        editable: not (area.state.disabled or area.state.readOnly)),
+    select: proc(first, last: int): bool =
+      if area.state.disabled:
+        return false
+      area.setSelection(first, last)
+      true,
+    replace: proc(first, last: int; text: string): bool =
+      let previous = area.state.value
+      if area.state.disabled or area.state.readOnly or first < 0 or last < first or last > previous.len:
+        return false
+      let remaining = area.state.effectiveMaxLength() - (previous.len - (last - first))
+      let inserted = text.truncateAtRuneBoundary(max(0, remaining))
+      if text.len > 0 and inserted.len == 0:
+        return false
+      if previous[first ..< last] == inserted:
+        return true
+      area.state.selectionStart = first
+      area.state.selectionEnd = last
+      area.state.clampSelection()
+      area.state.caret = area.state.selectionEnd
+      if inserted.len != 0:
+        area.insertText(inserted, emitValue = true)
+      elif area.deleteSelection():
+        area.emitValueEvents()
+      true
+  ))
+
 proc moveCaretToPoint*(area: TextAreaHandle; local: Vec2; extendSelection = false) =
   if not area.container.valid():
     return
@@ -1479,6 +1522,8 @@ proc blur*(area: TextAreaHandle) =
   if not area.container.valid():
     return
   area.state.focused = false
+  area.state.touchSelection.enabled = false
+  area.state.touchSelection.dragAnchor = none(int)
   area.container.removeState(esFocus)
   area.state.collapseSelection()
   area.state.composingText = ""
@@ -1740,6 +1785,7 @@ proc textArea*(
   result.syncScrollbarStyle(result.caretLines())
 
   let area = result
+  area.registerAccessibleText()
   let ownDisabled = params.disabled
   root.registerFieldsetTarget(proc(disabled: bool) =
     area.setDisabled(ownDisabled or disabled)
@@ -1757,7 +1803,11 @@ proc textArea*(
     if button in [0, 1] and event.local.isSome:
       area.focus()
       area.state.selecting = true
-      area.moveCaretToPoint(event.local.get, extendSelection = event.event.shiftKey)
+      if event.event.pointer.isNone or event.event.pointer.get.device != pdkTouch or
+          not area.state.touchSelection.beginHandleDrag(event.local.get, area.state.selectionBounds()):
+        area.state.touchSelection.enabled = false
+        area.state.touchSelection.dragAnchor = none(int)
+        area.moveCaretToPoint(event.local.get, extendSelection = event.event.shiftKey)
       discard event.capturePointer()
     ignoredEvent()
   )
@@ -1766,6 +1816,8 @@ proc textArea*(
       area.state.selecting = false
       return stoppedEvent()
     if area.state.selecting and event.local.isSome:
+      if area.state.touchSelection.dragAnchor.isSome:
+        area.state.selectionStart = area.state.touchSelection.dragAnchor.get
       area.moveCaretToPoint(event.local.get, extendSelection = true)
     ignoredEvent()
   )
@@ -1774,17 +1826,29 @@ proc textArea*(
       area.state.selecting = false
       return stoppedEvent()
     if area.state.selecting and event.local.isSome:
+      if area.state.touchSelection.dragAnchor.isSome:
+        area.state.selectionStart = area.state.touchSelection.dragAnchor.get
       area.moveCaretToPoint(event.local.get, extendSelection = true)
     ignoredEvent()
   )
   root.events.addInternalEventHandler(area.container.id, iekPointerUp, proc(event: DispatchResult): EventOutcome =
     area.state.selecting = false
+    area.state.touchSelection.dragAnchor = none(int)
     discard event.releasePointer()
     ignoredEvent()
   )
   root.events.addInternalEventHandler(area.container.id, iekPointerCancel, proc(event: DispatchResult): EventOutcome =
     area.state.selecting = false
+    area.state.touchSelection.dragAnchor = none(int)
     discard event.releasePointer()
+    ignoredEvent()
+  )
+  root.events.addInternalEventHandler(area.container.id, iekContextMenu, proc(event: DispatchResult): EventOutcome =
+    if event.event.pointer.isSome and event.event.pointer.get.device == pdkTouch:
+      area.state.touchSelection.enabled = true
+      let bounds = if area.state.hasSelection(): area.state.selectionBounds()
+        else: touchSelectionBounds(area.state.value, area.state.caret)
+      area.setSelection(bounds.first, bounds.last)
     ignoredEvent()
   )
   root.events.addInternalEventHandler(area.container.id, iekDragEnd, proc(event: DispatchResult): EventOutcome =

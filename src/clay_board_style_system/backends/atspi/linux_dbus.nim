@@ -1,11 +1,11 @@
 when not defined(linux):
   {.error: "The Linux AT-SPI D-Bus transport is available only on Linux.".}
 
-import std/[math, options, os, strutils, tables]
+import std/[math, options, os, strutils, tables, unicode]
 
-import ../../core/geometry
+import ../../core/[dirty_domain, geometry]
 import ../../runtime/ui_root
-import ./adapter
+import ./[adapter, text_offsets]
 
 const
   glibLibrary = "libglib-2.0.so(|.0)"
@@ -16,6 +16,8 @@ const
   applicationInterface* = "org.a11y.atspi.Application"
   actionInterface* = "org.a11y.atspi.Action"
   componentInterface* = "org.a11y.atspi.Component"
+  textInterface* = "org.a11y.atspi.Text"
+  editableTextInterface* = "org.a11y.atspi.EditableText"
   objectEventInterface* = "org.a11y.atspi.Event.Object"
 
   registryName = "org.a11y.atspi.Registry"
@@ -84,6 +86,37 @@ const
     <method name="SetSize"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
     <method name="ScrollTo"><arg direction="in" type="u"/><arg direction="out" type="b"/></method>
     <method name="ScrollToPoint"><arg direction="in" type="u"/><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+  </interface>
+  <interface name="org.a11y.atspi.Text">
+    <property name="version" type="u" access="read"/>
+    <property name="CharacterCount" type="i" access="read"/>
+    <property name="CaretOffset" type="i" access="read"/>
+    <method name="GetText"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="out" type="s"/></method>
+    <method name="GetStringAtOffset"><arg direction="in" type="i"/><arg direction="in" type="u"/><arg direction="out" type="s"/><arg direction="out" type="i"/><arg direction="out" type="i"/></method>
+    <method name="GetTextAtOffset"><arg direction="in" type="i"/><arg direction="in" type="u"/><arg direction="out" type="s"/><arg direction="out" type="i"/><arg direction="out" type="i"/></method>
+    <method name="GetTextBeforeOffset"><arg direction="in" type="i"/><arg direction="in" type="u"/><arg direction="out" type="s"/><arg direction="out" type="i"/><arg direction="out" type="i"/></method>
+    <method name="GetTextAfterOffset"><arg direction="in" type="i"/><arg direction="in" type="u"/><arg direction="out" type="s"/><arg direction="out" type="i"/><arg direction="out" type="i"/></method>
+    <method name="GetCharacterAtOffset"><arg direction="in" type="i"/><arg direction="out" type="i"/></method>
+    <method name="GetAttributeValue"><arg direction="in" type="i"/><arg direction="in" type="s"/><arg direction="out" type="s"/></method>
+    <method name="GetAttributes"><arg direction="in" type="i"/><arg direction="out" type="a{ss}"/><arg direction="out" type="i"/><arg direction="out" type="i"/></method>
+    <method name="GetAttributeRun"><arg direction="in" type="i"/><arg direction="in" type="b"/><arg direction="out" type="a{ss}"/><arg direction="out" type="i"/><arg direction="out" type="i"/></method>
+    <method name="GetDefaultAttributes"><arg direction="out" type="a{ss}"/></method>
+    <method name="GetDefaultAttributeSet"><arg direction="out" type="a{ss}"/></method>
+    <method name="SetCaretOffset"><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+    <method name="GetNSelections"><arg direction="out" type="i"/></method>
+    <method name="GetSelection"><arg direction="in" type="i"/><arg direction="out" type="i"/><arg direction="out" type="i"/></method>
+    <method name="AddSelection"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+    <method name="SetSelection"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+    <method name="RemoveSelection"><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+  </interface>
+  <interface name="org.a11y.atspi.EditableText">
+    <property name="version" type="u" access="read"/>
+    <method name="SetTextContents"><arg direction="in" type="s"/><arg direction="out" type="b"/></method>
+    <method name="InsertText"><arg direction="in" type="i"/><arg direction="in" type="s"/><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+    <method name="CopyText"><arg direction="in" type="i"/><arg direction="in" type="i"/></method>
+    <method name="CutText"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+    <method name="DeleteText"><arg direction="in" type="i"/><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
+    <method name="PasteText"><arg direction="in" type="i"/><arg direction="out" type="b"/></method>
   </interface>
 </node>
 """
@@ -346,6 +379,10 @@ proc interfaceNames*(node: AtspiNode): seq[string] =
     result.add actionInterface
   if atiComponent in node.interfaces:
     result.add componentInterface
+  if atiText in node.interfaces:
+    result.add textInterface
+  if atiEditableText in node.interfaces:
+    result.add editableTextInterface
 
 proc roleCode*(role: AtspiRole): uint32 =
   case role
@@ -406,6 +443,11 @@ proc stateCode(state: AtspiState): uint32 =
   of atsShowing: 25
   of atsVisible: 30
   of atsInvalid: 36
+  of atsEditable: 7
+  of atsMultiLine: 17
+  of atsSingleLine: 26
+  of atsSelectableText: 38
+  of atsReadOnly: 43
 
 proc stateName(state: AtspiState): string =
   case state
@@ -420,6 +462,11 @@ proc stateName(state: AtspiState): string =
   of atsShowing: "showing"
   of atsVisible: "visible"
   of atsInvalid: "invalid-entry"
+  of atsEditable: "editable"
+  of atsMultiLine: "multi-line"
+  of atsSingleLine: "single-line"
+  of atsSelectableText: "selectable-text"
+  of atsReadOnly: "read-only"
 
 proc stateCodes*(states: set[AtspiState]): seq[uint32] =
   for state in AtspiState:
@@ -462,10 +509,13 @@ proc interfaceArray(node: AtspiNode): ptr GVariant =
   arrayVariant("s", values)
 
 proc stateArray(node: AtspiNode): ptr GVariant =
-  var values: seq[ptr GVariant]
-  for code in node.states.stateCodes():
-    values.add g_variant_new_uint32(code)
-  arrayVariant("u", values)
+  # libatspi decodes GetState as two 32-bit words of a single state bitset.
+  var words: array[2, uint32]
+  for state in node.states:
+    let code = state.stateCode()
+    let word = (code div 32).int
+    words[word] = words[word] or (1'u32 shl (code mod 32))
+  arrayVariant("u", [g_variant_new_uint32(words[0]), g_variant_new_uint32(words[1])])
 
 proc childrenArray(transport: LinuxAtspiTransport;
     node: AtspiNode): ptr GVariant =
@@ -681,6 +731,127 @@ proc returnComponentMethod(transport: LinuxAtspiTransport; node: AtspiNode;
   else:
     invocation.replyError("Unsupported Component method: " & methodName)
 
+proc liveTextControl(transport: LinuxAtspiTransport; node: AtspiNode):
+    Option[AccessibleTextControl] =
+  if node.source.isSome and atiText in node.interfaces:
+    result = transport.ui.accessibleTextControl(node.source.get)
+
+proc returnTextMethod(transport: LinuxAtspiTransport; node: AtspiNode;
+    methodName: string; parameters: ptr GVariant; invocation: ptr GDBusMethodInvocation) =
+  let control = transport.liveTextControl(node)
+  let state = if control.isSome: control.get.atspiTextState() else: none(AccessibleTextState)
+  if state.isNone:
+    invocation.replyError("Text is no longer available")
+    return
+  let current = state.get
+  let text = current.text.indexAtspiText()
+  let selection = text.selection(current)
+  let hasSelection = selection.first != selection.last
+  template arg(index: int): int = parameters.childInt(index).int
+  template respond(value: bool) = invocation.reply(output(g_variant_new_boolean(value.int32)))
+  proc select(first, last: int): bool =
+    let bounds = text.byteRange(first, last)
+    if bounds.isSome and not control.get.select.isNil and
+        control.get.select(bounds.get.first, bounds.get.last):
+      transport.ui.invalidate(node.source.get, {ddStyle, ddLayout, ddPaint})
+      return true
+  case methodName
+  of "GetText":
+    invocation.reply(output(g_variant_new_string(text.slice(arg(0), arg(1)).cstring)))
+  of "GetCharacterAtOffset":
+    invocation.reply(output(g_variant_new_int32(text.characterAt(arg(0)))))
+  of "GetAttributeValue":
+    invocation.reply(output(g_variant_new_string("")))
+  of "GetAttributes", "GetAttributeRun":
+    # CBSS text fields expose one plain-text run.
+    let inRange = arg(0) >= 0 and arg(0) < text.count
+    invocation.reply(tupleVariant([arrayVariant("{ss}", []),
+      g_variant_new_int32(if inRange: 0 else: -1),
+      g_variant_new_int32(if inRange: text.count.int32 else: -1)]))
+  of "GetDefaultAttributes", "GetDefaultAttributeSet":
+    invocation.reply(output(arrayVariant("{ss}", [])))
+  of "GetStringAtOffset", "GetTextAtOffset", "GetTextBeforeOffset", "GetTextAfterOffset":
+    let unit = parameters.childUInt(1).int
+    let offset = if arg(0) == -2: text.characterOffset(current.caret) else: arg(0)
+    let shift = case methodName
+      of "GetTextBeforeOffset": -1
+      of "GetTextAfterOffset": 1
+      else: 0
+    let segment = if methodName == "GetStringAtOffset": text.segment(offset, unit)
+      elif unit <= 6: text.segment(offset, (unit + 1) div 2, shift,
+        endDelimited = unit > 0 and unit mod 2 == 0)
+      else: ("", -1, -1)
+    invocation.reply(tupleVariant([g_variant_new_string(segment[0].cstring),
+      g_variant_new_int32(segment[1].int32), g_variant_new_int32(segment[2].int32)]))
+  of "SetCaretOffset":
+    respond(arg(0) >= 0 and select(arg(0), arg(0)))
+  of "GetNSelections":
+    invocation.reply(output(g_variant_new_int32(hasSelection.int32)))
+  of "GetSelection":
+    let available = arg(0) == 0 and hasSelection
+    invocation.reply(tupleVariant([
+      g_variant_new_int32(if available: selection.first.int32 else: -1),
+      g_variant_new_int32(if available: selection.last.int32 else: -1)]))
+  of "AddSelection":
+    respond(not hasSelection and arg(0) != arg(1) and select(arg(0), arg(1)))
+  of "SetSelection":
+    respond(arg(0) == 0 and hasSelection and select(arg(1), arg(2)))
+  of "RemoveSelection":
+    let caret = text.characterOffset(current.caret)
+    respond(arg(0) == 0 and hasSelection and select(caret, caret))
+  else:
+    invocation.replyError("Unsupported Text method: " & methodName)
+
+proc returnEditableTextMethod(transport: LinuxAtspiTransport; node: AtspiNode;
+    methodName: string; parameters: ptr GVariant; invocation: ptr GDBusMethodInvocation) =
+  let control = transport.liveTextControl(node)
+  let state = if control.isSome: control.get.atspiTextState() else: none(AccessibleTextState)
+  if state.isNone or atiEditableText notin node.interfaces or not state.get.editable or
+      control.get.replace.isNil:
+    invocation.replyError("Text editing is no longer available")
+    return
+  let text = state.get.text.indexAtspiText()
+  template arg(index: int): int = parameters.childInt(index).int
+  proc replace(first, last: int; value: string): bool =
+    let bounds = text.byteRange(first, last)
+    if bounds.isSome and '\0' notin value and value.validateUtf8() == -1 and
+        control.get.replace(bounds.get.first, bounds.get.last, value):
+      transport.ui.invalidate(node.source.get, {ddStyle, ddLayout, ddPaint})
+      return true
+  var changed: bool
+  case methodName
+  of "SetTextContents":
+    let value = parameters.child(0)
+    defer: g_variant_unref(value)
+    changed = replace(0, text.count, value.variantString())
+  of "InsertText":
+    let argument = parameters.child(1)
+    defer: g_variant_unref(argument)
+    let value = argument.variantString()
+    let requested = arg(2)
+    if requested >= -1:
+      var length = if requested == -1: value.len else: min(requested, value.len)
+      while length < value.len and length > 0 and (ord(value[length]) and 0xc0) == 0x80:
+        dec length
+      changed = length > 0 and replace(arg(0), arg(0), value[0 ..< length])
+  of "CopyText", "CutText":
+    let copied = text.slice(arg(0), arg(1))
+    if copied.len > 0 and (methodName == "CopyText" or replace(arg(0), arg(1), "")):
+      transport.ui.writeClipboardText(copied)
+      changed = true
+    if methodName == "CopyText":
+      invocation.reply()
+      return
+  of "DeleteText":
+    changed = arg(0) != arg(1) and replace(arg(0), arg(1), "")
+  of "PasteText":
+    let value = transport.ui.clipboardText()
+    changed = value.len > 0 and replace(arg(0), arg(0), value)
+  else:
+    invocation.replyError("Unsupported EditableText method: " & methodName)
+    return
+  invocation.reply(output(g_variant_new_boolean(changed.int32)))
+
 proc methodCall(connection: ptr GDBusConnection;
     sender, objectPath, interfaceName, methodName: cstring;
     parameters: ptr GVariant; invocation: ptr GDBusMethodInvocation;
@@ -710,6 +881,10 @@ proc methodCall(connection: ptr GDBusConnection;
       transport.returnComponentMethod(
         node.get, methodName.cstringValue(), parameters, invocation
       )
+    of textInterface:
+      transport.returnTextMethod(node.get, methodName.cstringValue(), parameters, invocation)
+    of editableTextInterface:
+      transport.returnEditableTextMethod(node.get, methodName.cstringValue(), parameters, invocation)
     else:
       invocation.replyError("Unknown accessibility interface")
   except Exception as error:
@@ -754,6 +929,20 @@ proc getProperty(connection: ptr GDBusConnection;
       of "NActions": g_variant_new_int32(node.get.actions.len.int32)
       else: nil
     of componentInterface:
+      if property == "version": g_variant_new_uint32(1) else: nil
+    of textInterface:
+      if property == "version":
+        return g_variant_new_uint32(1)
+      let control = transport.liveTextControl(node.get)
+      let state = if control.isSome: control.get.atspiTextState() else: none(AccessibleTextState)
+      if state.isNone:
+        return nil
+      let text = state.get.text.indexAtspiText()
+      case property
+      of "CharacterCount": g_variant_new_int32(text.count.int32)
+      of "CaretOffset": g_variant_new_int32(text.characterOffset(state.get.caret).int32)
+      else: nil
+    of editableTextInterface:
       if property == "version": g_variant_new_uint32(1) else: nil
     else:
       nil
@@ -982,6 +1171,32 @@ proc emitChanges(transport: LinuxAtspiTransport; previous: AtspiSnapshot;
       transport.emitEvent(change.objectPath, "ChildrenChanged", "reorder")
     of ackSetPosition:
       transport.emitEvent(change.objectPath, "AttributesChanged", "set-position")
+    of ackText, ackCaret, ackTextSelection:
+      if current.isNone or old.isNone or
+          current.get.textInfo.isNone or old.get.textInfo.isNone:
+        continue
+      let before = old.get.textInfo.get
+      let after = current.get.textInfo.get
+      let previousText = before.text.indexAtspiText()
+      let currentText = after.text.indexAtspiText()
+      case change.kind
+      of ackText:
+        let edit = changedText(previousText, currentText)
+        if edit.removedCount > 0:
+          transport.emitEvent(change.objectPath, "TextChanged", "delete",
+            edit.offset.int32, edit.removedCount.int32, g_variant_new_string(edit.removed.cstring))
+        if edit.insertedCount > 0:
+          transport.emitEvent(change.objectPath, "TextChanged", "insert",
+            edit.offset.int32, edit.insertedCount.int32, g_variant_new_string(edit.inserted.cstring))
+      of ackCaret:
+        let caret = currentText.characterOffset(after.caret)
+        if caret != previousText.characterOffset(before.caret):
+          transport.emitEvent(change.objectPath, "TextCaretMoved", "", caret.int32)
+      of ackTextSelection:
+        if currentText.selection(after) != previousText.selection(before):
+          transport.emitEvent(change.objectPath, "TextSelectionChanged", "")
+      else:
+        discard
 
 proc validAtspiSnapshot*(snapshot: AtspiSnapshot): bool =
   if snapshot.nodes.len == 0 or snapshot.nodes[0].objectPath != atspiRootPath:
@@ -995,7 +1210,9 @@ proc validAtspiSnapshot*(snapshot: AtspiSnapshot): bool =
     atiAccessible,
     atiAction,
     atiApplication,
-    atiComponent
+    atiComponent,
+    atiText,
+    atiEditableText
   }
   var indexByPath = initTable[string, int]()
   for index, node in snapshot.nodes:
@@ -1005,6 +1222,11 @@ proc validAtspiSnapshot*(snapshot: AtspiSnapshot): bool =
         not (node.interfaces <= supportedInterfaces) or
         ((atiAction in node.interfaces) != (node.actions.len > 0)) or
         ((atiComponent in node.interfaces) != node.bounds.isSome) or
+        ((atiText in node.interfaces) != node.textInfo.isSome) or
+        (atiEditableText in node.interfaces and
+          (node.textInfo.isNone or not node.textInfo.get.editable)) or
+        (node.textInfo.isSome and (node.role notin {atrEntry, atrText} or node.source.isNone or
+          '\0' in node.textInfo.get.text or node.textInfo.get.text.validateUtf8() != -1)) or
         (node.objectPath != atspiRootPath and
           (atiApplication in node.interfaces or node.role == atrApplication)):
       return false

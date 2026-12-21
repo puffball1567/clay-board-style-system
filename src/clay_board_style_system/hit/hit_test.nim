@@ -8,6 +8,9 @@ import ../layout/scrollbar_geometry
 import ../layout/transform_geometry
 
 type
+  TouchPanAxis* = enum
+    tpaHorizontal, tpaVertical
+
   HitRegionKind* = enum
     hrContent,
     hrScrollbarTrackX,
@@ -26,6 +29,7 @@ type
     scrollbarThumb*: Option[Rect]
     shape*: Option[TransformedRect]
     clipShapes*: seq[TransformedRect]
+    blockedTouchPan*: set[TouchPanAxis]
 
   HitTestResult* = object
     node*: NodeId
@@ -34,6 +38,14 @@ type
     kind*: HitRegionKind
     scrollbarTrack*: Option[Rect]
     scrollbarThumb*: Option[Rect]
+    blockedTouchPan*: set[TouchPanAxis]
+
+proc blockedPan(action: TouchAction): set[TouchPanAxis] =
+  case action
+  of taNoneTouch, taPinchZoom: {tpaHorizontal, tpaVertical}
+  of taPanX: {tpaVertical}
+  of taPanY: {tpaHorizontal}
+  of taAutoTouch, taManipulation: {}
 
 proc isScrollbar*(kind: HitRegionKind): bool =
   kind != hrContent
@@ -63,7 +75,8 @@ proc buildHitRegions*(layout: LayoutResult; styles: ResolvedTree): seq[HitRegion
         rect: item.rect,
         localOrigin: some(vec2(item.rect.x, item.rect.y)),
         zIndex: item.zIndex * 100000 + index,
-        cursor: visual.cursor
+        cursor: visual.cursor,
+        blockedTouchPan: visual.touchAction.blockedPan
       )
 
 proc hidesContents(style: ComputedStyle): bool =
@@ -90,6 +103,7 @@ proc addHitRegions(
     inheritedClip: Option[Rect];
     inheritedClipShapes: seq[TransformedRect];
     inheritedTransform: Affine2D;
+    inheritedPanBlocks: set[TouchPanAxis];
     output: var seq[HitRegion]
 ) =
   let boxIndex = boxIndices.boxIndexFor(id)
@@ -99,6 +113,7 @@ proc addHitRegions(
   let style {.cursor.} = styles.styles[id.nodeIndex]
   if not style.visual.visible or style.layout.display == dkNone:
     return
+  let panBlocks = inheritedPanBlocks + style.visual.touchAction.blockedPan
 
   let nodeRect = item.rect.translated(translation)
   let worldTransform = inheritedTransform * resolvedTransform(
@@ -117,7 +132,8 @@ proc addHitRegions(
       zIndex: item.zIndex * 100000 + boxIndex,
       cursor: tree.inheritedCursor(styles, id),
       shape: some(nodeShape),
-      clipShapes: inheritedClipShapes
+      clipShapes: inheritedClipShapes,
+      blockedTouchPan: panBlocks
     )
 
   if style.hidesContents:
@@ -141,7 +157,7 @@ proc addHitRegions(
   for child in tree.nodes[id.nodeIndex].children:
     addHitRegions(
       tree, layout, boxIndices, styles, scroll, child, childTranslation,
-      childClip, childClipShapes, worldTransform, output
+      childClip, childClipShapes, worldTransform, panBlocks, output
     )
 
   if tree.nodes[id.nodeIndex].kind == nkBox and
@@ -201,7 +217,7 @@ proc buildHitRegions*(
     withLayoutBoxIndices(layout, tree.nodes.len, boxIndices):
       addHitRegions(
         tree, layout, boxIndices, styles, scroll, tree.root.get, vec2(0, 0),
-        none(Rect), @[], identityAffine2D(), result
+        none(Rect), @[], identityAffine2D(), {}, result
       )
 
 proc buildHitRegionsForSubtree*(
@@ -221,9 +237,15 @@ proc buildHitRegionsForSubtree*(
       tree, layout, boxIndices, styles, scroll, root
     )
     if context.visible:
+      var panBlocks: set[TouchPanAxis]
+      var ancestor = tree.nodes[root.nodeIndex].parent
+      while ancestor.isSome:
+        let node = ancestor.get.nodeIndex
+        panBlocks = panBlocks + styles.styles[node].visual.touchAction.blockedPan
+        ancestor = tree.nodes[node].parent
       addHitRegions(
         tree, layout, boxIndices, styles, scroll, root, context.translation,
-        context.clip, context.clipShapes, context.transform, result
+        context.clip, context.clipShapes, context.transform, panBlocks, result
       )
 
 proc buildHitRegionsForSubtree*(
@@ -257,6 +279,16 @@ proc isBetterHit(candidate, current: HitRegion): bool =
   let candidateArea = candidate.rect.w * candidate.rect.h
   candidateArea < currentArea or (candidateArea == currentArea and candidate.zIndex > current.zIndex)
 
+proc localPoint*(region: HitRegion; point: Vec2): Vec2 =
+  ## Convert a window point, including points outside a captured region.
+  let untransformed =
+    if region.shape.isSome and region.shape.get.inverseTransform.isSome:
+      region.shape.get.inverseTransform.get.transformPoint(point)
+    else:
+      point
+  let origin = region.localOrigin.get(vec2(region.rect.x, region.rect.y))
+  vec2(untransformed.x - origin.x, untransformed.y - origin.y)
+
 proc hitTest*(regions: openArray[HitRegion]; point: Vec2): Option[HitTestResult] =
   var best: Option[HitRegion]
   for region in regions:
@@ -277,21 +309,14 @@ proc hitTest*(regions: openArray[HitRegion]; point: Vec2): Option[HitTestResult]
 
   if best.isSome:
     let region = best.get
-    let localPoint =
-      if region.shape.isSome and region.shape.get.inverseTransform.isSome:
-        region.shape.get.inverseTransform.get.transformPoint(point)
-      else:
-        point
-    let origin =
-      if region.localOrigin.isSome: region.localOrigin.get
-      else: vec2(region.rect.x, region.rect.y)
     return some(HitTestResult(
       node: region.node,
-      local: vec2(localPoint.x - origin.x, localPoint.y - origin.y),
+      local: region.localPoint(point),
       cursor: region.cursor,
       kind: region.kind,
       scrollbarTrack: region.scrollbarTrack,
-      scrollbarThumb: region.scrollbarThumb
+      scrollbarThumb: region.scrollbarThumb,
+      blockedTouchPan: region.blockedTouchPan
     ))
   none(HitTestResult)
 

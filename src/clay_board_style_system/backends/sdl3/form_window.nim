@@ -9,7 +9,8 @@ import ../../input/events
 import ../../layout/[layout, scroll_state]
 import ../../runtime/[focus, gamepad_navigation, render_surface, text_focus, ui_root]
 import ../../text/[cosmic_text_engine, font_registry, text_engine]
-import ./[renderer, text_event_guard]
+import ../../vendor/sdl3
+import ./[renderer, text_event_guard, touch_editing, touch_pan_queue]
 
 type
   FormInput = object
@@ -18,10 +19,11 @@ type
     focusChangedAt: uint64
     blurred: bool
     navigation: GamepadNavigation
+    editing: TouchEditing
 
 proc dispatch(
     state: var FormInput; ui: UiRoot; regions: openArray[HitRegion];
-    event: Sdl3Event
+    event: Sdl3Event; viewport: Size
 ) =
   let target = state.interaction.focusedTarget
   if event.isQueuedTextControlEvent and
@@ -38,39 +40,72 @@ proc dispatch(
   of sekBlur:
     state.blurred = true
     state.navigation.reset()
+    state.editing.reset()
+    discard ui.closeDefaultContextMenu()
+    let canceled = state.interaction.cancelTouchContacts(
+      ui.tree, regions, event.timestamp, addr ui.scroll)
+    discard ui.handleEvents(state.interaction, canceled)
+    let pens = state.interaction.cancelPenContacts(ui.tree, regions,
+      event.timestamp, addr ui.scroll)
+    discard ui.handleEvents(state.interaction, pens)
     emitFocused(InputEvent(kind: iekBlur))
   of sekFocus:
     ui.invalidateClipboardText()
     if state.blurred:
       state.blurred = false
       emitFocused(InputEvent(kind: iekFocus))
-  of sekPointerMove, sekPointerDown, sekPointerUp, sekPointerCancel, sekWheel:
+  of sekPointerMove, sekPointerDown, sekPointerUp, sekPointerCancel, sekWheel,
+      sekTouchStart, sekTouchMove, sekTouchEnd, sekTouchCancel,
+      sekPenProximityIn, sekPenProximityOut, sekPenButtonDown, sekPenButtonUp:
+    if state.blurred and (event.kind in {sekTouchStart, sekTouchMove, sekTouchEnd, sekTouchCancel} or
+        (event.pointer.isSome and event.pointer.get.device in {pdkPenUnknown, pdkPenDirect, pdkPenIndirect})):
+      return
     let input =
       if event.kind == sekWheel:
-        wheelEvent(vec2(event.wheelMouseX, event.wheelMouseY), event.scrollDelta())
+        var wheel = wheelEvent(vec2(event.wheelMouseX, event.wheelMouseY), event.scrollDelta())
+        wheel.timestamp = event.timestamp
+        some(wheel)
       else:
-        event.pointerInputEvent().get
+        event.pointerInputEvent()
+    if input.isNone:
+      return
+    let pointerInput = input.get
+    if state.editing.dispatchTextMenu(ui, pointerInput) or
+        state.editing.trackTextHold(state.interaction, ui, regions, viewport, pointerInput):
+      return
+    if event.kind in {sekTouchMove, sekTouchEnd, sekTouchCancel} and
+        not state.interaction.hasTouchContact(pointerInput):
+      return
+    let startsPress = event.kind == sekPointerDown or
+      (event.kind == sekTouchStart and state.interaction.canStartPrimaryTouch)
     var hitTarget = none(NodeId)
-    if event.kind == sekPointerDown:
-      let hit = hitTest(regions, input.position.get)
+    if startsPress:
+      let hit = hitTest(regions, pointerInput.position.get)
       if hit.isSome:
         hitTarget = some(hit.get.node)
       if ui.closeOpenPopups(hitTarget):
+        let stopped = state.interaction.stopTouchInertia(ui.tree, ui.scroll, event.timestamp)
+        discard ui.handleEvents(state.interaction, stopped)
         return
     var dispatches = state.interaction.processInput(
-      ui.tree, regions, input, ui.scroll
+      ui.tree, regions, pointerInput, ui.scroll
     )
     ui.normalizeTextControlDispatches(regions, dispatches)
     discard ui.handleEvents(state.interaction, dispatches)
-    if event.kind == sekPointerDown:
-      let textHit = ui.textControlHitAtPoint(regions, input.position.get)
+    if startsPress:
+      let textHit = ui.textControlHitAtPoint(regions, pointerInput.position.get)
       ui.normalizeTextControlFocus(state.interaction,
         if textHit.isSome: some(textHit.get.node) else: hitTarget)
+      if event.kind == sekTouchStart and textHit.isSome:
+        state.editing.beginTextHold(ui, textHit.get.node, pointerInput)
   of sekGamepad:
     if not state.blurred:
       discard ui.dispatchGamepad(state.interaction, state.navigation, event.gamepad)
   of sekKeyDown:
-    if event.key == "Tab" and not event.ctrl and not event.alt and not event.meta:
+    if event.key == "Escape" and ui.closeDefaultContextMenu():
+      state.editing.reset()
+    elif event.key == "Tab" and not event.ctrl and not event.alt and not event.meta:
+      discard ui.closeDefaultContextMenu()
       discard ui.moveTextControlFocus(state.interaction, if event.shift: -1 else: 1)
     elif not textFocused or not event.isPrintableTextKey:
       # The text controls already implement clipboard and editing shortcuts.
@@ -102,7 +137,7 @@ proc runFormWindow*(
     resizable = true; clearColor = rgb(1, 1, 1);
     afterEvent: proc(event: Sdl3Event) = nil;
     captureFirstFrame: proc(layout: LayoutResult; frame: Sdl3CapturedFrame): bool = nil;
-    gamepads = false
+    gamepads = false; palmRejection = prDisabled
 ) =
   ## Owns SDL and the text engine until the window closes. Use on the main
   ## thread with no other SDL host active. The loop sleeps between event batches.
@@ -131,15 +166,26 @@ proc runFormWindow*(
   ui.configureClipboardTextProvider(proc(): string = clipboardText(1_048_576))
   ui.configureClipboardTextWriter(proc(text: string) = discard setClipboardText(text))
 
-  var state = FormInput(interaction: initInteractionState())
+  var state = FormInput(interaction: initInteractionState(
+    touchInertia = true, palmRejection = palmRejection))
   defer:
+    discard ui.closeDefaultContextMenu()
     if not state.blurred:
       discard ui.setFocus(state.interaction, none(NodeId))
     ui.surfaces.unmountAllSurfaces()
   discard ui.reconcileFocus(state.interaction)
   var capture = not captureFirstFrame.isNil
+  var regions: seq[HitRegion]
   while true:
+    let ticks = SDL3.getTicksNS()
     let viewport = renderer.windowSize()
+    discard state.editing.pumpTextHold(state.interaction, ui, regions, viewport, ticks)
+    if ui.defaultContextMenuTarget.isSome and
+        not ui.tree.isWithinFocusScope(ui.defaultContextMenuTarget.get):
+      discard ui.closeDefaultContextMenu()
+    ui.pumpSurfaceInputDeadlines(ticks)
+    let scrolled = state.interaction.advanceTouchInertia(ui.tree, ui.scroll, ticks)
+    discard ui.handleEvents(state.interaction, scrolled)
     discard ui.takeFrameRequest()
     discard ui.consumeInvalidation()
     var diagnostics: Diagnostics
@@ -153,7 +199,7 @@ proc runFormWindow*(
     ui.syncRenderSurfaces(styles, layout, renderer.pixelScale())
     let now = getMonoTime()
     discard ui.runRenderSurfaceFrames(now.ticks.float64 / 1e9)
-    let regions = buildHitRegions(ui.tree, layout, styles, ui.scroll)
+    regions = buildHitRegions(ui.tree, layout, styles, ui.scroll)
     if capture:
       renderer.requestFrameCapture()
     renderer.render(ui.buildPaintCommands(styles, layout), cosmic, fonts, clearColor)
@@ -175,19 +221,40 @@ proc runFormWindow*(
         return
 
     var event: Sdl3Event
+    var timeout = -1
     if ui.surfaces.needsSurfaceFrame() or ui.hasPendingInvalidation():
-      let timeout = max(0, 17 - int((getMonoTime() - now).inMilliseconds))
+      timeout = max(0, 17 - int((getMonoTime() - now).inMilliseconds))
+    var inputDeadline = ui.surfaces.nextSurfaceInputDeadline()
+    for deadline in [state.interaction.nextTouchInertiaDeadline(), state.editing.nextTextHold()]:
+      if deadline.isSome and (inputDeadline.isNone or deadline.get < inputDeadline.get):
+        inputDeadline = deadline
+    if inputDeadline.isSome:
+      let current = SDL3.getTicksNS()
+      let remaining = if inputDeadline.get > current: inputDeadline.get - current else: 0'u64
+      let waitMs = remaining div 1_000_000 + uint64(remaining mod 1_000_000 != 0)
+      let inputTimeout = min(waitMs, int32.high.uint64).int
+      timeout = if timeout < 0: inputTimeout else: min(timeout, inputTimeout)
+    if timeout >= 0:
       if not renderer.waitEventTimeout(event, timeout):
         continue
     elif not renderer.waitEvent(event):
       continue
     while true:
       if event.kind == sekQuit:
+        let canceled = state.interaction.cancelTouchContacts(
+          ui.tree, regions, event.timestamp, addr ui.scroll)
+        discard ui.handleEvents(state.interaction, canceled)
+        let pens = state.interaction.cancelPenContacts(ui.tree, regions,
+          event.timestamp, addr ui.scroll)
+        discard ui.handleEvents(state.interaction, pens)
         return
       if event.kind == sekPointerMove:
         renderer.setCursor(cursorAt(regions, vec2(event.x, event.y)))
+      var nextEvent: Sdl3Event
+      let hasNext = afterEvent.isNil and
+        renderer.coalesceOwnedTouchPan(state.interaction, event, nextEvent)
       let serial = state.interaction.focusSerial
-      state.dispatch(ui, regions, event)
+      state.dispatch(ui, regions, event, viewport)
       if not afterEvent.isNil:
         afterEvent(event)
       discard ui.reconcilePointerCapture(state.interaction)
@@ -197,5 +264,7 @@ proc runFormWindow*(
         state.focusChangedAt = max(state.focusChangedAt, event.timestamp)
         state.composition = none(NodeId)
         discard renderer.clearTextComposition()
-      if not renderer.pollEvent(event):
+      if hasNext:
+        event = nextEvent
+      elif not renderer.pollEvent(event):
         break

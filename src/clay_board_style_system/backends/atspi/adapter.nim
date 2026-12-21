@@ -1,4 +1,4 @@
-import std/[options, tables]
+import std/[options, tables, unicode]
 
 import ../../core/[geometry, node]
 import ../../input/events
@@ -43,7 +43,12 @@ type
     atsSensitive,
     atsShowing,
     atsVisible,
-    atsInvalid
+    atsInvalid,
+    atsEditable,
+    atsMultiLine,
+    atsSingleLine,
+    atsSelectableText,
+    atsReadOnly
 
   AtspiInterface* = enum
     atiAccessible,
@@ -73,6 +78,7 @@ type
     interfaces*: set[AtspiInterface]
     actions*: seq[string]
     bounds*: Option[Rect]
+    textInfo*: Option[AccessibleTextState]
 
   AtspiSnapshot* = object
     applicationName*: string
@@ -89,7 +95,10 @@ type
     ackState,
     ackBounds,
     ackChildren,
-    ackSetPosition
+    ackSetPosition,
+    ackText,
+    ackCaret,
+    ackTextSelection
 
   AtspiChange* = object
     kind*: AtspiChangeKind
@@ -170,8 +179,14 @@ proc interfacesFor(node: AccessibleNode; actions: openArray[string]): set[AtspiI
     result.incl atiComponent
   if actions.len > 0:
     result.incl atiAction
-  # Value/Text/EditableText stay unadvertised until their complete AT-SPI
-  # method surfaces have consumers. The snapshot may still carry those values.
+  # Numeric values stay in the snapshot until there is a Value interface.
+
+proc atspiTextState*(control: AccessibleTextControl): Option[AccessibleTextState] =
+  if control.snapshot.isNil:
+    return
+  let state = control.snapshot()
+  if '\0' notin state.text and state.text.validateUtf8() == -1:
+    result = some(state)
 
 proc buildAtspiSnapshot*(
     ui: UiRoot;
@@ -196,7 +211,7 @@ proc buildAtspiSnapshot*(
   for semantic in semanticNodes:
     let actions = actionsFor(semantic.role)
     let source = ui.tree.nodes[semantic.node.nodeIndex]
-    result.nodes.add AtspiNode(
+    var node = AtspiNode(
       source: some(semantic.node),
       objectPath: objectPathFor(semantic.node),
       parentPath:
@@ -219,6 +234,20 @@ proc buildAtspiSnapshot*(
       actions: actions,
       bounds: semantic.bounds
     )
+    let control = ui.accessibleTextControl(semantic.node)
+    if control.isSome and semantic.role in {arTextBox, arTextArea}:
+      node.textInfo = control.get.atspiTextState()
+      if node.textInfo.isSome:
+        node.interfaces.incl atiText
+        node.states.incl (if semantic.role == arTextArea: atsMultiLine else: atsSingleLine)
+        if atsEnabled in node.states:
+          node.states.incl atsSelectableText
+          if node.textInfo.get.editable and not control.get.replace.isNil:
+            node.interfaces.incl atiEditableText
+            node.states.incl atsEditable
+          else:
+            node.states.incl atsReadOnly
+    result.nodes.add node
 
   var indexByPath = initTable[string, int]()
   for index, node in result.nodes:
@@ -263,6 +292,16 @@ proc diffAtspiSnapshots*(previous, current: AtspiSnapshot): seq[AtspiChange] =
       result.add AtspiChange(kind: ackChildren, objectPath: path)
     if old.positionInSet != node.positionInSet or old.setSize != node.setSize:
       result.add AtspiChange(kind: ackSetPosition, objectPath: path)
+    if old.textInfo.isSome and node.textInfo.isSome:
+      let before = old.textInfo.get
+      let after = node.textInfo.get
+      if before.text != after.text:
+        result.add AtspiChange(kind: ackText, objectPath: path)
+      if before.caret != after.caret or before.text != after.text:
+        result.add AtspiChange(kind: ackCaret, objectPath: path)
+      if (before.first != before.last or after.first != after.last) and
+          ((before.first, before.last) != (after.first, after.last) or before.text != after.text):
+        result.add AtspiChange(kind: ackTextSelection, objectPath: path)
 
   for path in previousByPath.keys:
     if not currentByPath.hasKey(path):

@@ -75,6 +75,10 @@ type
     onUpdate*: RenderSurfaceUpdateCallback
     onResize*: RenderSurfaceResizeCallback
     onInput*: RenderSurfaceInputCallback
+    inputDeadline*: proc(): Option[uint64] {.closure.}
+      ## Optional one-shot input deadline in the host input timestamp clock.
+    onInputDeadline*: proc(nowNs: uint64) {.closure.}
+    onInputCanceled*: proc() {.closure.}
     onGamepad*: proc(event: GamepadEvent): bool {.closure.}
     onFrame*: RenderSurfaceFrameCallback
     onVisibility*: RenderSurfaceVisibilityCallback
@@ -102,6 +106,7 @@ type
     nextId: uint64
     entries: Table[RenderSurfaceId, RenderSurfaceEntry]
     runnableFrames: HashSet[RenderSurfaceId]
+    inputDeadlines: Table[RenderSurfaceId, uint64]
 
 proc `==`*(a, b: RenderSurfaceId): bool {.borrow.}
 proc `<`*(a, b: RenderSurfaceId): bool {.borrow.}
@@ -114,7 +119,8 @@ proc initRenderSurfaceRegistry*(): RenderSurfaceRegistry =
   RenderSurfaceRegistry(
     nextId: 1'u64,
     entries: initTable[RenderSurfaceId, RenderSurfaceEntry](),
-    runnableFrames: initHashSet[RenderSurfaceId]()
+    runnableFrames: initHashSet[RenderSurfaceId](),
+    inputDeadlines: initTable[RenderSurfaceId, uint64]()
   )
 
 proc validFinite(value: float32): bool =
@@ -241,8 +247,12 @@ proc syncRunnableFrame(
 ) =
   if id notin registry.entries:
     registry.runnableFrames.excl id
+    registry.inputDeadlines.del(id)
     return
   let entry = registry.entries[id]
+  if registry.inputDeadlines.len > 0 and
+      (not entry.effectiveVisible or entry.state != rssMounted):
+    registry.inputDeadlines.del(id)
   if entry.frameRequested and entry.effectiveVisible and
       entry.state == rssMounted:
     registry.runnableFrames.incl id
@@ -435,6 +445,44 @@ proc dispatchSurfaceGamepad*(
     return false
   entry.descriptor.callbacks.onGamepad(event)
 
+proc syncInputDeadline(registry: var RenderSurfaceRegistry; id: RenderSurfaceId) =
+  if id in registry.entries:
+    let entry = registry.entries[id]
+    let callbacks = entry.descriptor.callbacks
+    if entry.state == rssMounted and entry.effectiveVisible and
+        not callbacks.inputDeadline.isNil and not callbacks.onInputDeadline.isNil:
+      let next = callbacks.inputDeadline()
+      if next.isSome:
+        registry.inputDeadlines[id] = next.get
+        return
+  registry.inputDeadlines.del(id)
+
+proc nextSurfaceInputDeadline*(registry: RenderSurfaceRegistry): Option[uint64] =
+  for deadline in registry.inputDeadlines.values:
+    if result.isNone or deadline < result.get:
+      result = some(deadline)
+
+proc runSurfaceInputDeadlines*(
+    registry: var RenderSurfaceRegistry; nowNs: uint64;
+    permitsInput: proc(node: NodeId): bool {.closure.} = nil
+) =
+  var pending: seq[RenderSurfaceId]
+  for id in registry.inputDeadlines.keys:
+    pending.add id
+  pending.sort()
+  for id in pending:
+    if id notin registry.inputDeadlines:
+      continue
+    let entry = registry.entries[id]
+    if not permitsInput.isNil and (entry.node.isNone or not permitsInput(entry.node.get)):
+      registry.inputDeadlines.del(id)
+      if not entry.descriptor.callbacks.onInputCanceled.isNil:
+        entry.descriptor.callbacks.onInputCanceled()
+    elif registry.inputDeadlines[id] <= nowNs:
+      registry.inputDeadlines.del(id)
+      entry.descriptor.callbacks.onInputDeadline(nowNs)
+      registry.syncInputDeadline(id)
+
 proc dispatchSurfaceInput*(
     registry: var RenderSurfaceRegistry;
     id: RenderSurfaceId;
@@ -459,13 +507,15 @@ proc dispatchSurfaceInput*(
       ).contains(position)
     if not captured and not inside:
       return false
-  entry.descriptor.callbacks.onInput(RenderSurfaceInput(
+  result = entry.descriptor.callbacks.onInput(RenderSurfaceInput(
     surface: id,
     event: event,
     localPosition: localPosition,
     inside: inside,
     captured: captured
   ))
+  if not entry.descriptor.callbacks.inputDeadline.isNil:
+    registry.syncInputDeadline(id)
 
 proc loseSurfaceDevice*(
     registry: var RenderSurfaceRegistry;

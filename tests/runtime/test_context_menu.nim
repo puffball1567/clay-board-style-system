@@ -69,6 +69,25 @@ suite "default context menu":
     check pasted == "from-clipboard"
     check not ui.defaultContextMenuOpen
 
+  test "the Copy item exposes a button action while the menu is open":
+    let ui = initUiRoot()
+    let root = ui.box()
+    let target = ui.box(parent = some(root))
+    var copies = 0
+    target.onCopy = proc(event: DispatchResult): EventOutcome =
+      inc copies
+      handledEvent()
+    let menu = ui.mountDefaultContextMenu(root)
+    let copy = NodeHandle(root: ui, id: ui.defaultContextMenuItemNodes[1])
+    check ui.tree.semanticInfo(menu.nodeId).hidden
+    check ui.tree.semanticInfo(copy.nodeId).role == arButton
+    check ui.showDefaultContextMenu(some(target.nodeId), vec2(20, 30))
+    check not ui.tree.semanticInfo(menu.nodeId).hidden
+    check copy.emit(iekClick)
+    check not copy.emit(iekClick)
+    check copies == 1
+    check ui.tree.semanticInfo(menu.nodeId).hidden
+
   test "disabled default context menu item closes without dispatching":
     let ui = initUiRoot()
     let root = ui.box()

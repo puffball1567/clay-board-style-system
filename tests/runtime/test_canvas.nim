@@ -3,6 +3,57 @@ import std/[math, options, unittest]
 import clay_board_style_system
 import clay_board_style_system/generated/default_properties
 
+suite "Canvas stroke interpolation":
+  test "Canvas-local events interpolate location, pressure and time":
+    let ui = initUiRoot()
+    let view = ui.canvas(newCanvas2D())
+    let bounds = rect(100, 20, 60, 60)
+    ui.surfaces.mountSurface(view.surface, view.node.nodeId,
+      renderSurfacePlacement(bounds, bounds))
+    var stroke = initCanvasStrokeInterpolator(spacing = 5)
+    var samples: seq[CanvasStrokeSample]
+    view.canvas.onInput = proc(canvas: Canvas2D; input: RenderSurfaceInput): bool =
+      for sample in stroke.strokeSamples(input):
+        samples.add sample
+      true
+    var pen = PointerData(device: pdkPenDirect, deviceId: 2, axes: {paPressure},
+      pressure: 0.25, contact: true)
+    var down = pointerDownEvent(vec2(100, 30), 0, some(pen))
+    down.timestamp = 10
+    check ui.surfaces.dispatchSurfaceInput(view.surface, down)
+    pen.pressure = 0.75
+    var motion = pointerMoveEvent(vec2(110, 30), some(pen))
+    motion.timestamp = 30
+    check ui.surfaces.dispatchSurfaceInput(view.surface, motion)
+    require samples.len == 3
+    check samples[0].phase == cspBegin
+    check samples[1] == CanvasStrokeSample(phase: cspMove, position: vec2(5, 10),
+      pressure: 0.5, timestamp: 20)
+    check samples[2].position == vec2(10, 10)
+    check ui.surfaces.dispatchSurfaceInput(view.surface, InputEvent(kind: iekBlur))
+    check ui.surfaces.dispatchSurfaceInput(view.surface, motion)
+    check samples.len == 3
+
+  test "large travel is bounded and another contact cannot end the stroke":
+    var stroke = initCanvasStrokeInterpolator(spacing = 1)
+    var input = RenderSurfaceInput(event: touchStartEvent(vec2(0, 0), deviceId = 1),
+      localPosition: some(vec2(0, 0)))
+    for sample in stroke.strokeSamples(input):
+      check sample.phase == cspBegin
+    input.event = touchEndEvent(vec2(0, 0), deviceId = 2)
+    for sample in stroke.strokeSamples(input):
+      check false
+    input.event = touchEndEvent(vec2(50_000, 0), deviceId = 1)
+    input.localPosition = some(vec2(50_000, 0))
+    var count = 0
+    var endpoint: CanvasStrokeSample
+    for sample in stroke.strokeSamples(input):
+      inc count
+      endpoint = sample
+    check count == maxCanvasStrokeSamplesPerEvent
+    check endpoint.phase == cspEnd
+    check endpoint.position == vec2(50_000, 0)
+
 proc resolveUi(ui: UiRoot): tuple[styles: ResolvedTree, layout: LayoutResult] =
   var diagnostics: Diagnostics
   result.styles = resolveTreeStyles(
@@ -12,6 +63,44 @@ proc resolveUi(ui: UiRoot): tuple[styles: ResolvedTree, layout: LayoutResult] =
   result.layout = computeLayout(ui.tree, result.styles, size(320, 200))
 
 suite "standard canvas surface":
+  test "hiding a Canvas or moving focus into a modal disarms its long press":
+    let ui = initUiRoot()
+    let page = ui.box()
+    let scene = ui.canvas(newCanvas2D(), parent = some(page))
+    let modal = ui.box(parent = some(page))
+    let bounds = rect(0, 0, 80, 60)
+    ui.surfaces.mountSurface(scene.surface, scene.node.nodeId,
+      renderSurfacePlacement(bounds, bounds))
+    var held = 0
+    scene.canvas.onTouchGesture = proc(canvas: Canvas2D; gesture: TouchGesture) =
+      if gesture.kind == tgLongPress:
+        inc held
+    proc press(id, stamp: uint64) =
+      var input = touchStartEvent(vec2(10, 10), deviceId = id)
+      input.timestamp = stamp
+      check ui.surfaces.dispatchSurfaceInput(scene.surface, input)
+      check ui.surfaces.nextSurfaceInputDeadline == some(stamp + defaultLongPressDelayNs)
+
+    press(1, 10)
+    discard ui.surfaces.setSurfaceVisible(scene.surface, false)
+    check ui.surfaces.nextSurfaceInputDeadline.isNone
+    ui.pumpSurfaceInputDeadlines(10 + defaultLongPressDelayNs)
+    check held == 0
+
+    discard ui.surfaces.setSurfaceVisible(scene.surface, true)
+    press(2, 20)
+    ui.tree.setFocusScope(some(modal.nodeId))
+    ui.pumpSurfaceInputDeadlines(30)
+    check ui.surfaces.nextSurfaceInputDeadline.isNone
+    ui.tree.setFocusScope(none(NodeId))
+    ui.pumpSurfaceInputDeadlines(20 + defaultLongPressDelayNs)
+    check held == 0
+
+    press(3, 40)
+    ui.pumpSurfaceInputDeadlines(40 + defaultLongPressDelayNs)
+    check held == 1
+    check ui.surfaces.nextSurfaceInputDeadline.isNone
+
   test "unstyled raster surfaces use their pixel dimensions as intrinsic size":
     let ui = initUiRoot()
     let raster = newRasterSurface(31, 17)
